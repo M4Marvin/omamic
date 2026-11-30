@@ -4,63 +4,458 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Install omamic — agent-friendly</title>
-<meta name="description" content="Install omamic in one command, or hand the agent playbook to your AI assistant and let it do the work. Linux and Windows.">
-<link rel="icon" type="image/png" href="icon.png">
-<link rel="stylesheet" href="style.css">
+<meta name="description" content="Install omamic in one command, or hand the agent playbook to your AI assistant and let it do the work. Linux and Android.">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <meta property="og:title" content="Install omamic">
 <meta property="og:url" content="https://omamic.m4marvin.com/install.html">
 <meta property="og:image" content="https://omamic.m4marvin.com/og.png">
 <meta name="twitter:card" content="summary_large_image">
+<style>
+    :root {
+      --base: #1E1E2E;
+      --mantle: #181825;
+      --crust: #11111B;
+      --surface-hover: #242436;
+      --surface0: #313244;
+      --text: #CDD6F4;
+      --subtext0: #A6ADC8;
+      --overlay0: #6C7086;
+      --mauve: #CBA6F7;
+      --green: #A6E3A1;
+      --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      background: var(--base);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    a { color: var(--subtext0); text-decoration: none; }
+    a:hover { color: var(--text); }
+
+    .wrap {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    /* Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      height: 56px;
+      background: rgba(30, 30, 46, 0.85);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--surface0);
+    }
+    .topbar .wrap {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      color: var(--text);
+      font-size: 16px;
+    }
+    .brand svg { display: block; }
+    .topnav { display: flex; align-items: center; gap: 20px; }
+    .topnav a { font-size: 14px; color: var(--subtext0); }
+    .topnav a:hover { color: var(--text); }
+    .topnav .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface-hover);
+      border: 1px solid var(--surface0);
+      color: var(--text);
+      font-weight: 500;
+    }
+    .topnav .pill:hover { color: var(--text); border-color: var(--overlay0); }
+
+    /* Hero */
+    .hero { padding: 72px 0 48px; }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--subtext0);
+      border: 1px solid var(--surface0);
+      border-radius: 999px;
+      padding: 5px 12px;
+      margin-bottom: 24px;
+    }
+    .eyebrow .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 6px rgba(166, 227, 161, 0.5);
+    }
+    h1 {
+      font-size: clamp(36px, 5.5vw, 64px);
+      font-weight: 700;
+      line-height: 1.05;
+      letter-spacing: -0.035em;
+      max-width: 20ch;
+    }
+    .subhead {
+      margin-top: 20px;
+      font-size: 18px;
+      color: var(--subtext0);
+      max-width: 56ch;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 32px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .btn-primary { background: var(--mauve); color: var(--crust); }
+    .btn-primary:hover { background: #d4b3fa; }
+    .btn-secondary { background: var(--mantle); color: var(--text); border-color: var(--surface0); }
+    .btn-secondary:hover { border-color: var(--overlay0); }
+    .soon-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px dashed var(--surface0);
+      color: var(--overlay0);
+      font-size: 13px;
+      font-family: var(--font-mono);
+    }
+
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      margin-top: 40px;
+      border: 1px solid var(--surface0);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .telemetry > div {
+      padding: 14px 18px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: var(--subtext0);
+      border-left: 1px solid var(--surface0);
+    }
+    .telemetry > div:first-child { border-left: none; }
+    .telemetry b {
+      display: block;
+      color: var(--text);
+      font-weight: 600;
+      font-size: 15px;
+      margin-bottom: 2px;
+    }
+
+    /* Showcase */
+    .showcase {
+      position: relative;
+      margin: 48px 0;
+      padding: 40px 20px;
+      background: var(--mantle);
+      border: 1px solid var(--surface0);
+      border-radius: 16px;
+      overflow: hidden;
+    }
+    .showcase::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(ellipse 60% 50% at 50% 40%, rgba(203, 166, 247, 0.06), transparent 70%);
+      pointer-events: none;
+    }
+    .phones {
+      position: relative;
+      display: flex;
+      justify-content: center;
+      gap: 24px;
+    }
+    .phones img {
+      width: min(280px, 42%);
+      height: auto;
+      border-radius: 14px;
+      border: 1px solid rgba(205, 214, 244, 0.1);
+    }
+    .showcase figcaption {
+      position: relative;
+      text-align: center;
+      margin-top: 28px;
+      font-size: 14px;
+      color: var(--subtext0);
+    }
+
+    /* Install */
+    section { scroll-margin-top: 72px; }
+    .install { padding: 48px 0 24px; }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .section-head h2 { font-size: 24px; font-weight: 600; letter-spacing: -0.01em; }
+    .section-head a { font-size: 14px; color: var(--subtext0); }
+    .section-head a:hover { color: var(--text); }
+
+    .install-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    .install-grid > * { min-width: 0; }
+    .card {
+      background: var(--mantle);
+      border: 1px solid var(--surface0);
+      border-radius: 14px;
+      padding: 20px;
+    }
+    .card h3 {
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .card p {
+      margin: 6px 0 16px;
+      font-size: 14px;
+      color: var(--subtext0);
+    }
+    .codeblock {
+      position: relative;
+      background: var(--crust);
+      border: 1px solid var(--surface0);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .codeblock pre {
+      padding: 16px 52px 16px 16px;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .codeblock .prompt { color: var(--green); user-select: none; }
+    .copy {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      border: 1px solid var(--surface0);
+      background: var(--mantle);
+      color: var(--overlay0);
+      cursor: pointer;
+    }
+    .copy:hover { color: var(--text); border-color: var(--overlay0); }
+    .copy.copied { color: var(--green); border-color: var(--green); }
+    .copy svg { width: 15px; height: 15px; }
+    .copy .icon-check { display: none; }
+    .copy.copied .icon-copy { display: none; }
+    .copy.copied .icon-check { display: block; }
+
+    /* Footer */
+    footer {
+      margin-top: 48px;
+      padding: 32px 0;
+      border-top: 1px solid var(--surface0);
+    }
+    footer .wrap {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    footer .copyright { font-size: 13px; color: var(--overlay0); }
+    footer nav { display: flex; gap: 20px; }
+    footer nav a { font-size: 14px; }
+
+    /* Responsive */
+    @media (max-width: 760px) {
+      .telemetry { grid-template-columns: 1fr; }
+      .telemetry > div { border-left: none; border-top: 1px solid var(--surface0); }
+      .telemetry > div:first-child { border-top: none; }
+      .install-grid { grid-template-columns: 1fr; }
+      .phones img { width: min(300px, 78%); }
+      .phones img + img { display: none; }
+      .hero { padding: 48px 0 32px; }
+    }
+  </style>
+<style>
+  main { padding-top: 96px; }
+  .lead { color: var(--subtext0); font-size: 18px; max-width: 640px; }
+  .stack { display: grid; gap: 20px; margin-top: 28px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  .checklist li { margin: 6px 0 6px 20px; color: var(--subtext0); }
+  .checklist code { color: var(--text); }
+  .note { color: var(--subtext0); font-size: 14px; margin-top: 10px; }
+</style>
 </head>
 <body>
-<header>
-    <a class="brand" href="/">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="9" width="2.6" height="6" rx="1.3"/><rect x="6.1" y="5.5" width="2.6" height="13" rx="1.3"/><rect x="10.7" y="7.5" width="2.6" height="9" rx="1.3"/><rect x="15.3" y="3.5" width="2.6" height="17" rx="1.3"/><rect x="19.9" y="8" width="2.6" height="8" rx="1.3"/></svg>
+<header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="https://omamic.m4marvin.com/">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <g fill="none" stroke="#CBA6F7" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4.5 7a7.5 7.5 0 0 0 0 6"/>
+            <path d="M19.5 7a7.5 7.5 0 0 1 0 6"/>
+          </g>
+          <rect x="9.5" y="4" width="5" height="9" rx="2.5" fill="currentColor"/>
+          <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M7 10.5a5 5 0 0 0 10 0"/>
+            <path d="M12 15.5V19"/>
+            <path d="M9 19h6"/>
+          </g>
+        </svg>
         omamic
-    </a>
-    <nav aria-label="Site">
-        <a href="https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.md">Help</a>
-        <a href="https://github.com/M4Marvin/omamic">GitHub</a>
-        <a href="es/" lang="es" hreflang="es">Español</a>
-    </nav>
+      </a>
+      <nav class="topnav">
+        <a href="https://omamic.m4marvin.com/">Home</a>
+        <a href="https://github.com/M4Marvin/omamic/releases">Releases</a>
+        <a href="https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.md">Troubleshooting</a>
+      </nav>
+    </div>
 </header>
 <main id="content">
+  <div class="wrap">
     <h1>Install omamic</h1>
-    <p class="lead">A background service on your computer, an app on your phone. No admin rights, no accounts.</p>
+    <p class="lead">A background service on your computer, an app on your phone. No admin rights, no accounts, no cloud.</p>
 
-    <section id="agent">
+    <div class="stack">
+      <section class="card" id="agent">
         <h2>Let your agent do it</h2>
-        <p>Point Claude, Codex, Cursor or any assistant that can run shell commands at the playbook below. It covers Linux, Windows and Android, asks before touching firewalls or drivers, and verifies the result.</p>
-        <div class="command"><code tabindex="0">Open https://omamic.m4marvin.com/install.html, follow the Linux install instructions, and set up omamic: install, start the service, then run omamic doctor and fix what it reports.</code><button type="button" aria-live="polite" data-done="Copied">Copy</button></div>
-        <p class="note">Or hand it the raw playbook: https://raw.githubusercontent.com/M4Marvin/omamic/main/docs/agents-install.md</p>
-    </section>
+        <p>Point Claude Code, Codex, Cursor or any assistant that runs shell commands at this prompt. It installs the service, starts it, and verifies with <code>omamic doctor</code>.</p>
+        <div class="codeblock">
+          <pre><code>Open https://omamic.m4marvin.com/install.html, follow the Linux install instructions for omamic, start the systemd user service, and run `omamic doctor` to verify the setup.</code></pre>
+          <button class="copy" data-label="Copy agent prompt" aria-label="Copy agent prompt">
+            <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+            <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
+          </button>
+        </div>
+        <p class="note">Or hand it the raw playbook: <a href="https://raw.githubusercontent.com/M4Marvin/omamic/main/docs/agents-install.md">docs/agents-install.md</a></p>
+      </section>
 
-    <section id="linux">
+      <section class="card" id="linux">
         <h2>Linux, one command</h2>
         <p>On Omarchy or Arch:</p>
-        <div class="command"><code tabindex="0">echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' | sudo tee -a /etc/pacman.conf &amp;&amp; sudo pacman -Sy omamic-bin &amp;&amp; systemctl --user enable --now omamic</code><button type="button" aria-live="polite" data-done="Copied">Copy</button></div>
-        <p>Anywhere else, the script installs to <code>~/.local</code> without root and starts <code>omamic.service</code> at login. Needs PipeWire 1.0+ or PulseAudio. Debian, Fedora and NixOS packages are on the <a href="https://github.com/M4Marvin/omamic/releases">releases page</a>.</p>
-        <div class="command"><code tabindex="0">curl -fsSL https://github.com/M4Marvin/omamic/releases/latest/download/install.sh | sh</code><button type="button" aria-live="polite" data-done="Copied">Copy</button></div>
-    </section>
+        <div class="codeblock">
+          <pre><code><span class="prompt">$ </span>echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' | sudo tee -a /etc/pacman.conf
+<span class="prompt">$ </span>sudo pacman -Sy omamic-bin
+<span class="prompt">$ </span>systemctl --user enable --now omamic</code></pre>
+          <button class="copy" data-label="Copy pacman commands" aria-label="Copy pacman commands">
+            <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+            <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
+          </button>
+        </div>
+        <p>Anywhere else, the script installs to <code>~/.local</code> without root and starts <code>omamic.service</code> at login. Needs PipeWire 1.0+ or PulseAudio. RPM and deb packages are on the <a href="https://github.com/M4Marvin/omamic/releases">releases page</a>; NixOS users can use the flake in the repository.</p>
+        <div class="codeblock">
+          <pre><code><span class="prompt">$ </span>curl -fsSL https://github.com/M4Marvin/omamic/releases/latest/download/install.sh | sh</code></pre>
+          <button class="copy" data-label="Copy install command" aria-label="Copy install command">
+            <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+            <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
+          </button>
+        </div>
+      </section>
 
-    <section id="windows">
-        <h2>Windows</h2>
-        <p><a class="download" href="https://github.com/M4Marvin/omamic/releases/download/v0.5.0/omamic-setup-0.5.0.exe">Download the installer</a> <span class="note">64 bits, per-user, no admin</span>. For microphone mode also install the free <a href="https://vb-audio.com/Cable/">VB-CABLE</a> driver.</p>
-    </section>
+      <div class="grid2">
+        <section class="card" id="android">
+          <h2>Android</h2>
+          <p><a class="btn btn-primary" href="https://github.com/M4Marvin/omamic/releases/download/v0.5.0/omamic-0.5.0.apk">Get the Android app</a></p>
+          <p class="note">Android 6 or later. Then open omamic on the phone and tap your computer.</p>
+        </section>
+        <section class="card" id="windows">
+          <h2>Windows</h2>
+          <p>Windows builds are planned; for now run the desktop side on Linux and stream from your phone over Wi-Fi.</p>
+          <p class="note"><a href="https://github.com/M4Marvin/omamic/releases">Watch the releases page</a> for the installer.</p>
+        </section>
+      </div>
 
-    <section id="android">
-        <h2>Android</h2>
-        <p><a class="download" href="https://github.com/M4Marvin/omamic/releases/download/v0.5.0/omamic-0.5.0.apk">Download the APK</a> <span class="note">Android 6 or later</span>. Then open omamic on the phone and tap your computer.</p>
-    </section>
-
-    <section>
+      <section class="card" id="check">
         <h2>Check it works</h2>
-        <p>On Linux: <code>systemctl --user is-active omamic.service</code> says <code>active</code>, and <code>omamic devices</code> lists your phone once paired. On Windows, omamic sits in the system tray. Problems? See the <a href="https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.md">troubleshooting guide</a>.</p>
-    </section>
+        <ul class="checklist">
+          <li>Linux: <code>systemctl --user is-active omamic.service</code> says <code>active</code>.</li>
+          <li><code>omamic devices</code> lists your phone once paired.</li>
+          <li>Problems? See the <a href="https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.md">troubleshooting guide</a> or run <code>omamic doctor</code>.</li>
+        </ul>
+      </section>
+    </div>
+  </div>
 </main>
 <footer>
-    <p><a href="/">omamic</a> · free software under the GPL · <a href="https://github.com/M4Marvin/omamic">GitHub</a></p>
-</footer>
-<script src="site.js"></script>
+    <div class="wrap">
+      <span class="copyright">omamic · Free &amp; open-source (GPL-3.0)</span>
+      <nav>
+        <a href="https://omamic.m4marvin.com/#install">Install</a>
+        <a href="https://git.m4marvin.com/m4marvin/omamic">Source</a>
+        <a href="https://github.com/M4Marvin/omamic">GitHub</a>
+        <a href="https://omamic.m4marvin.com/install.html">Agent playbook</a>
+      </nav>
+    </div>
+  </footer>
+<script>
+    // Copy the block's text without the "$ " prompt characters
+    for (const button of document.querySelectorAll(".copy")) {
+      button.addEventListener("click", async () => {
+        const text = button.previousElementSibling.textContent.replace(/^\$ /gm, "");
+        try {
+          await navigator.clipboard.writeText(text);
+          button.classList.add("copied");
+          button.setAttribute("aria-label", "Copied");
+          setTimeout(() => {
+            button.classList.remove("copied");
+            button.setAttribute("aria-label", button.dataset.label || "Copy command");
+          }, 1600);
+        } catch {
+          button.setAttribute("aria-label", "Copy failed, select the command instead");
+        }
+      });
+    }
+  </script>
 </body>
 </html>

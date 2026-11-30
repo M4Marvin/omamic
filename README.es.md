@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
-  <img alt="omamic" src="docs/images/banner-light.svg" width="100%">
+  <img alt="omamic" src="https://resume.m4marvin.com/banner-light.svg" width="100%">
 </picture>
 
 [English](README.md) | Español
@@ -15,8 +15,8 @@ Omarchy corre en cualquier máquina, pero no todo escritorio tiene micrófono—
     <th>Ajustes</th>
   </tr>
   <tr>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/home.png" width="300" alt="Pantalla de inicio con el micrófono y Escuchar activados"></td>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/settings.png" width="300" alt="Ajustes con supresión de ruido RNNoise y procesamiento de voz"></td>
+    <td><img src="https://resume.m4marvin.com/home.png" width="300" alt="Pantalla de inicio con el micrófono y Escuchar activados"></td>
+    <td><img src="https://resume.m4marvin.com/settings.png" width="300" alt="Ajustes con supresión de ruido RNNoise y procesamiento de voz"></td>
   </tr>
 </table>
 

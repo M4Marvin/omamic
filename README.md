@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
-  <img alt="omamic" src="docs/images/banner-light.svg" width="100%">
+  <img alt="omamic" src="https://resume.m4marvin.com/banner-light.svg" width="100%">
 </picture>
 
 English | [Español](README.es.md)
@@ -25,8 +25,8 @@ Omarchy runs everywhere, but not every desktop has a mic—and most non-Mac lapt
     <th>Settings</th>
   </tr>
   <tr>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/home.png" width="300" alt="Home screen with the microphone and Listen turned on"></td>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/settings.png" width="300" alt="Settings with RNNoise noise suppression and voice processing"></td>
+    <td><img src="https://resume.m4marvin.com/home.png" width="300" alt="Home screen with the microphone and Listen turned on"></td>
+    <td><img src="https://resume.m4marvin.com/settings.png" width="300" alt="Settings with RNNoise noise suppression and voice processing"></td>
   </tr>
 </table>
 

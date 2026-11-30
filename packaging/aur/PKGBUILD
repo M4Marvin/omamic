@@ -13,7 +13,7 @@ provides=('omamic')
 conflicts=('omamic')
 source_x86_64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-aarch64.tar.gz")
-sha256sums_x86_64=('3406eb81bd2179bfc4bd44f036de35e25438f6f9f4ee2d49db4b2a107d272912')
+sha256sums_x86_64=('1794ef1fdaabd93b0424427253ca7896fbfc9e91184af6de0e173c4ed680de06')
 sha256sums_aarch64=('49780e98c521cb19a98955bd3114fa8ac6a648aece3344cc0ebbd3a2f3199ad0')
 
 package() {

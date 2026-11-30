@@ -1,0 +1,26 @@
+# Maintainer: omamic contributors
+# AUR package built from the GitHub release tarball. After bumping pkgver,
+# run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
+pkgname=omamic-bin
+pkgver=0.5.0
+pkgrel=1
+pkgdesc='Use your Android phone as a microphone and listen to your computer'
+arch=('x86_64' 'aarch64')
+url='https://github.com/M4Marvin/omamic'
+license=('GPL-3.0-or-later')
+depends=('pipewire' 'libpulse' 'glibc' 'gcc-libs')
+provides=('omamic')
+conflicts=('omamic')
+source_x86_64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-x86_64.tar.gz")
+source_aarch64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-aarch64.tar.gz")
+sha256sums_x86_64=('132642ef4116bfa5458acf5a4a419839b0eefafa157622bb99ccad2cf7114e93')
+sha256sums_aarch64=('49780e98c521cb19a98955bd3114fa8ac6a648aece3344cc0ebbd3a2f3199ad0')
+
+package() {
+  cd "omamic-$pkgver-linux-$CARCH"
+  install -Dm755 bin/omamic "$pkgdir/usr/bin/omamic"
+  install -Dm644 share/omamic/DeepFilterNet3_onnx.tar.gz -t "$pkgdir/usr/share/omamic"
+  install -Dm644 share/licenses/omamic/* -t "$pkgdir/usr/share/licenses/$pkgname"
+  sed 's|%h/.local/bin|/usr/bin|' share/systemd/user/omamic.service |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/omamic.service"
+}

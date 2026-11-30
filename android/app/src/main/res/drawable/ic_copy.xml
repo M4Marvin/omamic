@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from design/icons/copy.svg by to-drawables.mjs — edit the source, not this file. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+  <path
+      android:pathData="M15.5 4L6.121 4C5.828 4 5.682 4 5.527 4.064C5.371 4.129 5.268 4.232 5.061 4.439L4.439 5.061C4.232 5.268 4.129 5.371 4.064 5.527C4 5.682 4 5.828 4 6.121L4 15.5"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+  <path
+      android:pathData="M14 8L17.5 8C18.679 8 19.268 8 19.634 8.366C20 8.732 20 9.322 20 10.5L20 17.5C20 18.679 20 19.268 19.634 19.634C19.268 20 18.679 20 17.5 20L10.5 20C9.322 20 8.732 20 8.366 19.634C8 19.268 8 18.679 8 17.5L8 10.5C8 9.322 8 8.732 8.366 8.366C8.732 8 9.322 8 10.5 8Z"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+</vector>

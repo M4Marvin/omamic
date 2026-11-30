@@ -1,0 +1,228 @@
+use super::{MIC_SINK, Result, Server};
+use crate::audio::{CAPACITY, Captured};
+use crate::server::CaptureRoute;
+use libpulse_binding as pulse;
+use omamic_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
+use omamic_core::wake::Wake;
+use pulse::callbacks::ListResult;
+use pulse::def::BufferAttr;
+use pulse::sample::{Format, Spec};
+use pulse::stream::{FlagSet as StreamFlags, PeekResult, State as StreamState, Stream};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Sink {
+    endpoint: Endpoint,
+    monitor: String,
+}
+
+/// Every sink except omamic's own, whose monitors carry the phone's audio.
+fn sinks(server: &mut Server) -> Result<Vec<Sink>> {
+    server.wait(|context, answer| {
+        let mut found = Vec::new();
+        context
+            .introspect()
+            .get_sink_info_list(move |item| match item {
+                ListResult::Item(sink) => {
+                    if let (Some(name), Some(monitor)) = (&sink.name, &sink.monitor_source_name)
+                        && !name.starts_with("omamic.")
+                        && let Some(endpoint) = Endpoint::new(
+                            name.to_string(),
+                            sink.description.as_deref().unwrap_or_default().to_owned(),
+                        )
+                    {
+                        found.push(Sink {
+                            endpoint,
+                            monitor: monitor.to_string(),
+                        });
+                    }
+                }
+                _ => *answer.borrow_mut() = Some(std::mem::take(&mut found)),
+            });
+    })
+}
+
+pub fn outputs(server: &mut Server) -> Result<Vec<Endpoint>> {
+    Ok(sinks(server)?
+        .into_iter()
+        .map(|sink| sink.endpoint)
+        .take(MAX_ENDPOINTS)
+        .collect())
+}
+
+pub struct Capture {
+    stream: Rc<RefCell<Stream>>,
+    follows: bool,
+    /// Set while the default output is omamic's own microphone sink, which
+    /// would send the phone's voice back to its speaker.
+    muted: Rc<Cell<bool>>,
+    fault: Arc<AtomicBool>,
+    resolved: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl Capture {
+    pub fn open(server: &mut Server, route: &Route, wake: Wake) -> Result<(Self, CaptureRoute)> {
+        let (resolved, _) = tokio::sync::watch::channel(None);
+        let device = match route {
+            Route::Mirror { name: None } => "@DEFAULT_MONITOR@".into(),
+            Route::Mirror { name: Some(name) } => {
+                let sink = sinks(server)?
+                    .into_iter()
+                    .find(|sink| sink.endpoint.name == *name)
+                    .ok_or("the chosen output is gone")?;
+                resolved.send_replace(Some(sink.endpoint.name));
+                sink.monitor
+            }
+        };
+        let follows = matches!(route, Route::Mirror { name: None });
+        let spec = Spec {
+            format: Format::F32le,
+            rate: omamic_core::pcm::RATE,
+            channels: 2,
+        };
+        let Some(stream) = Stream::new(&mut server.context, "omamic Playback Capture", &spec, None)
+        else {
+            return Err("PulseAudio capture stream".into());
+        };
+        let mut capture = Self {
+            stream: Rc::new(RefCell::new(stream)),
+            follows,
+            muted: Rc::default(),
+            fault: Arc::default(),
+            resolved,
+        };
+        let opened = capture.connect(server, &device, wake).and_then(|samples| {
+            if follows {
+                capture.follow(server.default_sink()?);
+            }
+            Ok(samples)
+        });
+        match opened {
+            Ok(samples) => {
+                let route = CaptureRoute {
+                    samples,
+                    fault: capture.fault.clone(),
+                    resolved: capture.resolved.subscribe(),
+                };
+                Ok((capture, route))
+            }
+            Err(error) => {
+                capture.close();
+                server.finish();
+                Err(error)
+            }
+        }
+    }
+
+    fn connect(
+        &mut self,
+        server: &mut Server,
+        device: &str,
+        wake: Wake,
+    ) -> Result<rtrb::Consumer<Captured>> {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(CAPACITY);
+        let reader = Rc::downgrade(&self.stream);
+        let muted = self.muted.clone();
+        let fault_wake = wake.clone();
+        let mut stream = self.stream.borrow_mut();
+        stream.set_read_callback(Some(Box::new(move |_| {
+            let Some(stream) = reader.upgrade() else {
+                return;
+            };
+            let mut stream = stream.borrow_mut();
+            let at = std::time::Instant::now();
+            while let Ok(peeked) = stream.peek() {
+                match peeked {
+                    PeekResult::Empty => break,
+                    PeekResult::Data(bytes) if !muted.get() => {
+                        for frame in crate::audio::stereo(bytes) {
+                            if producer.push(Captured::new(frame, at)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    PeekResult::Hole(_) | PeekResult::Data(_) => (),
+                }
+                if stream.discard().is_err() {
+                    break;
+                }
+            }
+            wake.signal();
+        })));
+        let watched = Rc::downgrade(&self.stream);
+        let fault = self.fault.clone();
+        stream.set_state_callback(Some(Box::new(move || {
+            let Some(stream) = watched.upgrade() else {
+                return;
+            };
+            let Ok(stream) = stream.try_borrow() else {
+                return;
+            };
+            if matches!(
+                stream.get_state(),
+                StreamState::Failed | StreamState::Terminated
+            ) {
+                fault.store(true, Ordering::Release);
+                fault_wake.signal();
+            }
+        })));
+        let attr = BufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: 512 * 8,
+        };
+        let mut flags = StreamFlags::START_CORKED | StreamFlags::ADJUST_LATENCY;
+        if !self.follows {
+            flags |= StreamFlags::DONT_MOVE;
+        }
+        stream.connect_record(Some(device), Some(&attr), flags)?;
+        drop(stream);
+        let ready = self.stream.clone();
+        server.settle(|| ready.borrow().get_state() == StreamState::Ready)?;
+        Ok(consumer)
+    }
+
+    /// Publishes the default output the server has moved this capture to.
+    pub fn follow(&self, default: Option<String>) {
+        if !self.follows {
+            return;
+        }
+        let own = default.as_deref() == Some(MIC_SINK);
+        self.muted.set(own);
+        let default = default.filter(|_| !own);
+        self.resolved.send_if_modified(|current| {
+            let changed = *current != default;
+            *current = default;
+            changed
+        });
+    }
+
+    pub fn set_active(&mut self, server: &mut Server, active: bool) -> Result<()> {
+        let stream = self.stream.clone();
+        let applied = server.wait(move |_, answer| {
+            let done = move |success| *answer.borrow_mut() = Some(success);
+            let mut stream = stream.borrow_mut();
+            if active {
+                stream.uncork(Some(Box::new(done)));
+            } else {
+                stream.cork(Some(Box::new(done)));
+            }
+        })?;
+        if applied {
+            Ok(())
+        } else {
+            Err("PulseAudio refused to change the capture".into())
+        }
+    }
+
+    pub fn close(self) {
+        let mut stream = self.stream.borrow_mut();
+        stream.set_read_callback(None);
+        stream.set_state_callback(None);
+        let _ = stream.disconnect();
+    }
+}

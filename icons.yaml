@@ -1,0 +1,22 @@
+product: omamic — an Android phone becomes a wireless microphone (and speaker) for the desktop; used while streaming, presenting and gaming
+personality: [calm, precise, friendly]
+sizes: [20, 24]
+dir: design/icons
+avoid: [letters or numbers inside icons, hands or people]
+
+# soft preset: Catppuccin Mocha is soft-pastel — squircle corners, round caps,
+# a light 1.5 stroke that sits quietly beside 14sp text.
+dna:
+  style: outline
+  stroke: 1.5
+  grid: 24
+  padding: 1
+  keylines: { circle: 20, square: 18, portrait: [16, 20], landscape: [20, 16] }
+  corners: { family: squircle, radius: { large: 5, small: 2.5 }, largeThreshold: 8 }
+  caps: round
+  joins: round
+  angles: [0, 45, 90]
+  detail: low
+  minGap: 2
+  badge: { position: bottom-right, size: 8, gap: 2 }
+  duotoneOpacity: 0.4

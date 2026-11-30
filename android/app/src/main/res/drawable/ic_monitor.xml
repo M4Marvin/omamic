@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from design/icons/monitor.svg by to-drawables.mjs — edit the source, not this file. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+  <path
+      android:pathData="M12 3L18.5 3C19.679 3 20.268 3 20.634 3.366C21 3.732 21 4.322 21 5.5L21 14.5C21 15.679 21 16.268 20.634 16.634C20.268 17 19.679 17 18.5 17L5.5 17C4.322 17 3.732 17 3.366 16.634C3 16.268 3 15.679 3 14.5L3 5.5C3 4.322 3 3.732 3.366 3.366C3.732 3 4.322 3 5.5 3Z"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+  <path
+      android:pathData="M12 17v4"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+  <path
+      android:pathData="M8 21h8"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+</vector>

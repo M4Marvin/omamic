@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from design/icons/headphones.svg by to-drawables.mjs — edit the source, not this file. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+  <path
+      android:pathData="M5 14v-1a7 7 0 0 1 14 0v1"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+  <path
+      android:pathData="M5 14C5.707 14 6.061 14 6.28 14.22C6.5 14.439 6.5 14.793 6.5 15.5L6.5 18.5C6.5 19.207 6.5 19.561 6.28 19.78C6.061 20 5.707 20 5 20C4.293 20 3.939 20 3.72 19.78C3.5 19.561 3.5 19.207 3.5 18.5L3.5 15.5C3.5 14.793 3.5 14.439 3.72 14.22C3.939 14 4.293 14 5 14Z"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+  <path
+      android:pathData="M19 14C19.707 14 20.061 14 20.28 14.22C20.5 14.439 20.5 14.793 20.5 15.5L20.5 18.5C20.5 19.207 20.5 19.561 20.28 19.78C20.061 20 19.707 20 19 20C18.293 20 17.939 20 17.72 19.78C17.5 19.561 17.5 19.207 17.5 18.5L17.5 15.5C17.5 14.793 17.5 14.439 17.72 14.22C17.939 14 18.293 14 19 14Z"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+</vector>

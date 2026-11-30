@@ -1,0 +1,15 @@
+[Unit]
+Description=omamic microphone
+After=pipewire.service pulseaudio.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=@BINDIR@/omamic
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from design/icons/usb.svg by to-drawables.mjs — edit the source, not this file. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+  <path
+      android:pathData="M7 8.5L9 8.5C9.707 8.5 10.061 8.5 10.28 8.72C10.5 8.939 10.5 9.293 10.5 10L10.5 14C10.5 14.707 10.5 15.061 10.28 15.28C10.061 15.5 9.707 15.5 9 15.5L5 15.5C4.293 15.5 3.939 15.5 3.72 15.28C3.5 15.061 3.5 14.707 3.5 14L3.5 10C3.5 9.293 3.5 8.939 3.72 8.72C3.939 8.5 4.293 8.5 5 8.5Z"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+  <path
+      android:pathData="M10.5 12h9"
+      android:strokeColor="#FFFFFF"
+      android:strokeWidth="1.5"
+      android:strokeLineCap="round"
+      android:strokeLineJoin="round"
+      android:fillColor="#00000000"/>
+</vector>

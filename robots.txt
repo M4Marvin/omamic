@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://m4marvin.github.io/omamic/sitemap.xml

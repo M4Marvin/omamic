@@ -1,0 +1,11 @@
+# omamic
+
+> omamic turns an Android phone into a wireless microphone (and speaker) for a Linux or Windows PC over Wi-Fi or USB. Local-only, encrypted, no accounts, no cloud. Free software, GPL-3.0-or-later.
+
+Agent-facing resources:
+
+- [Agent install playbook](https://raw.githubusercontent.com/M4Marvin/omamic/main/docs/agents-install.md): step-by-step, machine-readable instructions for installing and verifying omamic on Linux, Windows and Android. Start here when asked to install omamic.
+- [Install page](https://m4marvin.github.io/omamic/install.html): human version of the same, with one-line install for Linux.
+- [Releases](https://github.com/M4Marvin/omamic/releases/latest): install.sh, .deb, .rpm, Windows setup, Android APK.
+- [Troubleshooting](https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.md) ([es](https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.es.md))
+- [Source](https://github.com/M4Marvin/omamic): Rust desktop service (`omamic`), Kotlin Android app, NixOS flake.

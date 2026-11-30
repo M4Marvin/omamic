@@ -1,5 +1,5 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://resume.m4marvin.com/banner-dark.svg">
   <img alt="omamic" src="https://resume.m4marvin.com/banner-light.svg" width="100%">
 </picture>
 

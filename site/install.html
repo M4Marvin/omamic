@@ -330,6 +330,8 @@
   main { padding-top: 96px; }
   .lead { color: var(--subtext0); font-size: 18px; max-width: 640px; }
   .stack { display: grid; gap: 20px; margin-top: 28px; }
+  /* keep long code lines from blowing the grid out past the page wrap */
+  .stack > * { min-width: 0; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
   @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
   .checklist li { margin: 6px 0 6px 20px; color: var(--subtext0); }

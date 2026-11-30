@@ -7,7 +7,11 @@
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
+		Cache-Control "max-age=300"
 	}
+	# assets are versioned with ?v= in the HTML, so they can cache long
+	@png path *.png
+	header @png Cache-Control "max-age=31536000, immutable"
 
 	redir /install /install.html 302
 }

@@ -1,138 +1,488 @@
-<!doctype html>
-<html lang="es">
+<!DOCTYPE html>
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>omamic | Usa tu teléfono Android como micrófono para PC (Linux y Windows)</title>
-<meta name="description" content="omamic convierte tu teléfono o celular Android en micrófono inalámbrico y altavoz para una PC con Linux o Windows, por Wi-Fi o USB. Gratis y de código abierto.">
-<link rel="canonical" href="https://omamic.m4marvin.com/es/">
-<link rel="alternate" hreflang="en" href="https://omamic.m4marvin.com/">
-<link rel="alternate" hreflang="es" href="https://omamic.m4marvin.com/es/">
-<link rel="alternate" hreflang="x-default" href="https://omamic.m4marvin.com/">
-<link rel="icon" type="image/png" href="../icon.png">
-<link rel="stylesheet" href="../style.css">
-<meta property="og:type" content="website">
-<meta property="og:locale" content="es_ES">
-<meta property="og:title" content="omamic">
-<meta property="og:description" content="Usa tu teléfono Android como micrófono y altavoz de tu PC con Linux o Windows.">
-<meta property="og:url" content="https://omamic.m4marvin.com/es/">
-<meta property="og:image" content="https://omamic.m4marvin.com/featureGraphic.png">
-<meta name="twitter:card" content="summary_large_image">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>omamic — The best Linux mic is already in your pocket</title>
+  <meta name="description" content="Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Works over Wi-Fi or USB, stays completely on your local network, zero accounts.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#1E1E2E">
+  <link rel="icon" type="image/svg+xml" href="https://omamic.m4marvin.com/favicon.svg?v=1">
+  <link rel="icon" type="image/png" href="https://omamic.m4marvin.com/icon.png">
+  <link rel="canonical" href="https://omamic.m4marvin.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="omamic">
+  <meta property="og:title" content="omamic — The best Linux mic is already in your pocket">
+  <meta property="og:description" content="Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Works over Wi-Fi or USB, stays completely on your local network, zero accounts.">
+  <meta property="og:url" content="https://omamic.m4marvin.com/">
+  <meta property="og:image" content="https://resume.m4marvin.com/og.png?v=2">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="omamic — The best Linux mic is already in your pocket. Android app screenshot on a dark Catppuccin background.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="omamic — The best Linux mic is already in your pocket">
+  <meta name="twitter:description" content="Convierte tu teléfono Android en un micrófono nítido y sin ruido. Solo local, libre y de código abierto.">
+  <meta name="twitter:image" content="https://resume.m4marvin.com/og.png?v=2">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "omamic",
+    "description": "Turn an Android phone into a crisp, noise-free microphone for a Linux PC, over Wi-Fi or USB. Free and open source.",
+    "url": "https://omamic.m4marvin.com/",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Android, Linux",
+    "softwareVersion": "0.5.0",
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "downloadUrl": "https://omamic.m4marvin.com/install.html",
+    "screenshot": "https://resume.m4marvin.com/phone-home.png",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+  }
+  </script>
+  <style>
+    :root {
+      --base: #1E1E2E;
+      --mantle: #181825;
+      --crust: #11111B;
+      --surface-hover: #242436;
+      --surface0: #313244;
+      --text: #CDD6F4;
+      --subtext0: #A6ADC8;
+      --overlay0: #6C7086;
+      --mauve: #CBA6F7;
+      --green: #A6E3A1;
+      --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      background: var(--base);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    a { color: var(--subtext0); text-decoration: none; }
+    a:hover { color: var(--text); }
+
+    .wrap {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    /* Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      height: 56px;
+      background: rgba(30, 30, 46, 0.85);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--surface0);
+    }
+    .topbar .wrap {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      color: var(--text);
+      font-size: 16px;
+    }
+    .brand svg { display: block; }
+    .topnav { display: flex; align-items: center; gap: 20px; }
+    .topnav a { font-size: 14px; color: var(--subtext0); }
+    .topnav a:hover { color: var(--text); }
+    .topnav .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface-hover);
+      border: 1px solid var(--surface0);
+      color: var(--text);
+      font-weight: 500;
+    }
+    .topnav .pill:hover { color: var(--text); border-color: var(--overlay0); }
+
+    /* Hero */
+    .hero { padding: 72px 0 48px; }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--subtext0);
+      border: 1px solid var(--surface0);
+      border-radius: 999px;
+      padding: 5px 12px;
+      margin-bottom: 24px;
+    }
+    .eyebrow .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 6px rgba(166, 227, 161, 0.5);
+    }
+    h1 {
+      font-size: clamp(36px, 5.5vw, 64px);
+      font-weight: 700;
+      line-height: 1.05;
+      letter-spacing: -0.035em;
+      max-width: 20ch;
+    }
+    .subhead {
+      margin-top: 20px;
+      font-size: 18px;
+      color: var(--subtext0);
+      max-width: 56ch;
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 32px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .btn-primary { background: var(--mauve); color: var(--crust); }
+    .btn-primary:hover { background: #d4b3fa; }
+    .btn-secondary { background: var(--mantle); color: var(--text); border-color: var(--surface0); }
+    .btn-secondary:hover { border-color: var(--overlay0); }
+    .soon-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px dashed var(--surface0);
+      color: var(--overlay0);
+      font-size: 13px;
+      font-family: var(--font-mono);
+    }
+
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      margin-top: 40px;
+      border: 1px solid var(--surface0);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .telemetry > div {
+      padding: 14px 18px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: var(--subtext0);
+      border-left: 1px solid var(--surface0);
+    }
+    .telemetry > div:first-child { border-left: none; }
+    .telemetry b {
+      display: block;
+      color: var(--text);
+      font-weight: 600;
+      font-size: 15px;
+      margin-bottom: 2px;
+    }
+
+    /* Showcase */
+    .showcase {
+      position: relative;
+      margin: 48px 0;
+      padding: 40px 20px;
+      background: var(--mantle);
+      border: 1px solid var(--surface0);
+      border-radius: 16px;
+      overflow: hidden;
+    }
+    .showcase::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(ellipse 60% 50% at 50% 40%, rgba(203, 166, 247, 0.06), transparent 70%);
+      pointer-events: none;
+    }
+    .phones {
+      position: relative;
+      display: flex;
+      justify-content: center;
+      gap: 24px;
+    }
+    .phones img {
+      width: min(280px, 42%);
+      height: auto;
+      border-radius: 14px;
+      border: 1px solid rgba(205, 214, 244, 0.1);
+    }
+    .showcase figcaption {
+      position: relative;
+      text-align: center;
+      margin-top: 28px;
+      font-size: 14px;
+      color: var(--subtext0);
+    }
+
+    /* Install */
+    section { scroll-margin-top: 72px; }
+    .install { padding: 48px 0 24px; }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .section-head h2 { font-size: 24px; font-weight: 600; letter-spacing: -0.01em; }
+    .section-head a { font-size: 14px; color: var(--subtext0); }
+    .section-head a:hover { color: var(--text); }
+
+    .install-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    .install-grid > * { min-width: 0; }
+    .card {
+      background: var(--mantle);
+      border: 1px solid var(--surface0);
+      border-radius: 14px;
+      padding: 20px;
+    }
+    .card h3 {
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .card p {
+      margin: 6px 0 16px;
+      font-size: 14px;
+      color: var(--subtext0);
+    }
+    .codeblock {
+      position: relative;
+      background: var(--crust);
+      border: 1px solid var(--surface0);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .codeblock pre {
+      padding: 16px 52px 16px 16px;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .codeblock .prompt { color: var(--green); user-select: none; }
+    .copy {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      border: 1px solid var(--surface0);
+      background: var(--mantle);
+      color: var(--overlay0);
+      cursor: pointer;
+    }
+    .copy:hover { color: var(--text); border-color: var(--overlay0); }
+    .copy.copied { color: var(--green); border-color: var(--green); }
+    .copy svg { width: 15px; height: 15px; }
+    .copy .icon-check { display: none; }
+    .copy.copied .icon-copy { display: none; }
+    .copy.copied .icon-check { display: block; }
+
+    /* Footer */
+    footer {
+      margin-top: 48px;
+      padding: 32px 0;
+      border-top: 1px solid var(--surface0);
+    }
+    footer .wrap {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    footer .copyright { font-size: 13px; color: var(--overlay0); }
+    footer nav { display: flex; gap: 20px; }
+    footer nav a { font-size: 14px; }
+
+    /* Responsive */
+    @media (max-width: 760px) {
+      .telemetry { grid-template-columns: 1fr; }
+      .telemetry > div { border-left: none; border-top: 1px solid var(--surface0); }
+      .telemetry > div:first-child { border-top: none; }
+      .install-grid { grid-template-columns: 1fr; }
+      .phones img { width: min(300px, 78%); }
+      .phones img + img { display: none; }
+      .hero { padding: 48px 0 32px; }
+    }
+  </style>
 </head>
 <body>
-<header>
-    <a class="brand" href="/">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="9" width="2.6" height="6" rx="1.3"/><rect x="6.1" y="5.5" width="2.6" height="13" rx="1.3"/><rect x="10.7" y="7.5" width="2.6" height="9" rx="1.3"/><rect x="15.3" y="3.5" width="2.6" height="17" rx="1.3"/><rect x="19.9" y="8" width="2.6" height="8" rx="1.3"/></svg>
+
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="https://omamic.m4marvin.com/">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <g fill="none" stroke="#CBA6F7" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4.5 7a7.5 7.5 0 0 0 0 6"/>
+            <path d="M19.5 7a7.5 7.5 0 0 1 0 6"/>
+          </g>
+          <rect x="9.5" y="4" width="5" height="9" rx="2.5" fill="currentColor"/>
+          <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M7 10.5a5 5 0 0 0 10 0"/>
+            <path d="M12 15.5V19"/>
+            <path d="M9 19h6"/>
+          </g>
+        </svg>
         omamic
-    </a>
-    <nav aria-label="Sitio">
-        <a href="../install.html">Instalar</a>
-        <a href="https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.es.md">Ayuda</a>
-        <a href="https://github.com/M4Marvin/omamic">GitHub</a>
-        <a href="../" lang="en" hreflang="en">English</a>
-    </nav>
-</header>
-<main id="content">
-    <div class="intro">
-        <div>
-            <h1>Usa tu teléfono Android como micrófono para tu PC</h1>
-            <p class="lead">omamic envía el micrófono de tu teléfono Android a una computadora con Linux o Windows, y también puede reproducir en el teléfono lo que suena en la computadora. Funciona por tu Wi-Fi o por cable USB.</p>
-            <div class="actions">
-                <a class="button" href="#instalar">Instalar omamic 0.5.0</a>
-                <span class="note">Gratis y de código abierto, para Linux y Windows.</span>
-            </div>
+      </a>
+      <nav class="topnav">
+        <a href="#install">Install</a>
+        <a href="https://omamic.m4marvin.com/install.html#android">APK</a>
+        <a class="pill" href="https://git.m4marvin.com/m4marvin/omamic">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          Source
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <span class="eyebrow"><span class="dot"></span>Android + Linux · Local-only · Free forever</span>
+        <h1>The best Linux mic is already in your pocket.</h1>
+        <p class="subhead">Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Works over Wi-Fi or USB, stays completely on your local network, and requires zero accounts.</p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#install">Install on Linux</a>
+          <a class="btn btn-secondary" href="https://omamic.m4marvin.com/install.html#android">Get the Android app</a>
+          <span class="soon-pill">Windows soon</span>
         </div>
-        <img src="../home.png" width="540" height="1200" alt="La app de omamic conectada a una computadora, con el micrófono y la escucha activados">
+        <div class="telemetry">
+          <div><b>Kills background noise</b>Cuts out mechanical keyboards, PC fans, and room echo in real time.</div>
+          <div><b>Works in every app</b>Shows up like a regular mic in Meet, Discord, OBS, and dictation tools.</div>
+          <div><b>Listen on your phone</b>Stream desktop audio back to your phone so you can use your own headphones.</div>
+          <div><b>Stays on your network</b>No cloud, no sign-ups, no subscriptions. Just your phone talking to your computer.</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <figure class="showcase">
+        <div class="phones">
+          <img src="https://resume.m4marvin.com/phone-home.png" alt="omamic Android app home screen: mute, noise suppression, EQ and monitor controls" width="540" height="1200">
+          <img src="https://resume.m4marvin.com/phone-settings.png" alt="omamic Android app settings screen" width="540" height="1200">
+        </div>
+        <figcaption>Control everything from your phone — mute with one tap, clean up background noise, tune your voice, and adjust desktop volume from one screen.</figcaption>
+      </figure>
     </div>
 
-    <section id="instalar">
-        <h2>Instalar</h2>
-        <p>Hace falta omamic en la computadora y en el teléfono.</p>
-        <div class="platforms">
-            <div>
-                <h3 class="gnu">Linux</h3>
-                <div class="command"><code tabindex="0">curl -fsSL https://github.com/M4Marvin/omamic/releases/latest/download/install.sh | sh</code><button type="button" aria-live="polite" data-done="Copiado">Copiar</button></div>
-                <p>Se instala en <code>~/.local</code> sin root y arranca al iniciar sesión. Necesita PipeWire 1.0 o posterior, o PulseAudio. También hay <a href="https://github.com/M4Marvin/omamic/releases/latest">paquetes .deb y .rpm</a> y un módulo de NixOS.</p>
-            </div>
-            <div>
-                <h3 class="clippy" data-says="Parece que estás instalando un micrófono. ¿Necesitas ayuda?">Windows</h3>
-                <p><a class="download" href="https://github.com/M4Marvin/omamic/releases/download/v0.5.0/omamic-setup-0.5.0.exe">Descargar el instalador</a> <span class="note">64 bits</span></p>
-                <p>Para usar el teléfono como micrófono, Windows necesita además el controlador gratuito <a href="https://vb-audio.com/Cable/">VB-CABLE</a>. Escuchar la computadora en el teléfono funciona sin él.</p>
-            </div>
-            <div>
-                <h3 class="android">Android</h3>
-                <p><a class="download" href="https://github.com/M4Marvin/omamic/releases/download/v0.5.0/omamic-0.5.0.apk">Descargar el APK</a> <span class="note">Android 6 o posterior</span></p>
-            </div>
+    <section id="install" class="install">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Up and running in a minute</h2>
+          <a href="https://omamic.m4marvin.com/install.html">Full guide &amp; troubleshooting →</a>
         </div>
+        <div class="install-grid">
+          <div class="card">
+            <h3>Arch / Omarchy (pacman)</h3>
+            <p>Install the desktop service, then open the Android app to pair.</p>
+            <div class="codeblock">
+              <pre><code><span class="prompt">$ </span>echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' \
+  | sudo tee -a /etc/pacman.conf
+<span class="prompt">$ </span>sudo pacman -Sy omamic-bin
+<span class="prompt">$ </span>systemctl --user enable --now omamic</code></pre>
+              <button class="copy" data-label="Copy pacman commands" aria-label="Copy pacman commands">
+                <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+                <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Let your coding agent set it up</h3>
+            <p>Paste this into Claude Code, Codex, or Cursor to install and verify everything automatically.</p>
+            <div class="codeblock">
+              <pre><code>Open https://omamic.m4marvin.com/install.html, follow the Linux install instructions for omamic, start the systemd user service, and run `omamic doctor` to verify the setup.</code></pre>
+              <button class="copy" data-label="Copy agent prompt" aria-label="Copy agent prompt">
+                <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+                <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
+  </main>
 
-    <section>
-        <div class="columns">
-            <div>
-                <h2>Se empareja en un minuto</h2>
-                <ol>
-                    <li>Conecta el teléfono y la computadora a la misma red.</li>
-                    <li>Abre omamic en el teléfono y toca tu computadora.</li>
-                    <li>Las dos pantallas muestran un código de seis dígitos. Si coinciden, pulsa <strong>Allow</strong> en la computadora.</li>
-                </ol>
-                <p>Solo se hace una vez. Después el teléfono se reconecta solo cuando la computadora está encendida.</p>
-            </div>
-            <div>
-                <h2>Qué incluye</h2>
-                <ul>
-                    <li>El teléfono aparece como un micrófono normal, así que puedes elegirlo en Discord, OBS, Zoom o una llamada desde el navegador.</li>
-                    <li>La escucha lleva el sonido de la computadora al teléfono, desde la salida que elijas.</li>
-                    <li>Supresión de ruido (RNNoise o DeepFilterNet), nivel automático, puerta de ruido y ecualizador de tres bandas. Se procesan en la computadora, no en el teléfono.</li>
-                    <li>Audio Opus a 48 kHz por una conexión cifrada. Solo se conectan los teléfonos que hayas aprobado.</li>
-                </ul>
-            </div>
-        </div>
-    </section>
+  <footer>
+    <div class="wrap">
+      <span class="copyright">omamic · Free &amp; open-source (GPL-3.0)</span>
+      <nav>
+        <a href="https://omamic.m4marvin.com/#install">Install</a>
+        <a href="https://git.m4marvin.com/m4marvin/omamic">Source</a>
+        <a href="https://github.com/M4Marvin/omamic">GitHub</a>
+        <a href="https://omamic.m4marvin.com/install.html">Agent playbook</a>
+      </nav>
+    </div>
+  </footer>
 
-    <section>
-        <h2>Preguntas</h2>
-        <div class="questions">
-            <div>
-                <h3>¿En qué se diferencia de WO Mic o AudioRelay?</h3>
-                <p>omamic es de código abierto y todas sus funciones son gratis. Además, en Linux funciona como un servicio nativo para PipeWire y PulseAudio, no solo en Windows.</p>
-            </div>
-            <div>
-                <h3>¿Puedo usarlo por cable USB?</h3>
-                <p>Sí. Conecta el teléfono y activa el anclaje USB en los ajustes de Android. omamic se conecta entonces por el cable.</p>
-            </div>
-            <div>
-                <h3>¿Funciona por internet?</h3>
-                <p>No. El teléfono y la computadora tienen que estar en la misma red local, o unidos por anclaje USB.</p>
-            </div>
-            <div>
-                <h3>¿Necesita root o permisos de administrador?</h3>
-                <p>omamic no. En Linux vive en tu carpeta personal y el instalador de Windows es por usuario. Solo VB-CABLE pide permisos de administrador.</p>
-            </div>
-            <div>
-                <h3>¿Por qué Windows me avisa al abrir el instalador?</h3>
-                <p>El instalador todavía no está firmado, así que SmartScreen no lo conoce. Cada versión trae un archivo <code>SHA256SUMS</code> por si quieres comprobar la descarga.</p>
-            </div>
-            <div>
-                <h3>¿Hay versión para iPhone o macOS?</h3>
-                <p>Todavía no. Hoy es Android de un lado y Linux o Windows del otro.</p>
-            </div>
-            <div>
-                <h3>¿Cuánto cuesta?</h3>
-                <p>Nada. omamic es <span class="gpl" tabindex="0">software libre bajo la GPL<span class="saint"><img src="../ignucius.jpg" width="176" height="176" alt="Richard Stallman vestido de San IGNUcio, con un disco duro como aureola">San IGNUcio bendice tu computadora.<a href="https://commons.wikimedia.org/wiki/File:Saint_Ignucius_blessing_computers.jpg">Foto: Damián Buonamico, CC BY 3.0, recortada</a></span></span>. Si te sirve, puedes <a href="https://ko-fi.com/arturoatomplay">apoyarlo en Ko-fi</a>.</p>
-            </div>
-            <div>
-                <h3>Algo no funciona</h3>
-                <p>La <a href="https://github.com/M4Marvin/omamic/blob/main/docs/troubleshooting.es.md">página de solución de problemas</a> repasa las causas habituales. Si no está ahí, <a href="https://github.com/M4Marvin/omamic/issues">abre un issue</a>.</p>
-            </div>
-        </div>
-    </section>
-</main>
-<footer>
-    <span>omamic es software libre, GPL-3.0-or-later.</span>
-    <a href="https://github.com/M4Marvin/omamic/blob/main/PRIVACY.md">Privacidad</a>
-    <a href="https://github.com/M4Marvin/omamic/releases">Versiones</a>
-    <a href="https://ko-fi.com/arturoatomplay">Ko-fi</a>
-</footer>
-<script src="../site.js"></script>
+  <script>
+    // Copy the block's text without the "$ " prompt characters
+    for (const button of document.querySelectorAll(".copy")) {
+      button.addEventListener("click", async () => {
+        const text = button.previousElementSibling.textContent.replace(/^\$ /gm, "");
+        try {
+          await navigator.clipboard.writeText(text);
+          button.classList.add("copied");
+          button.setAttribute("aria-label", "Copied");
+          setTimeout(() => {
+            button.classList.remove("copied");
+            button.setAttribute("aria-label", button.dataset.label || "Copy command");
+          }, 1600);
+        } catch {
+          button.setAttribute("aria-label", "Copy failed, select the command instead");
+        }
+      });
+    }
+  </script>
 </body>
 </html>

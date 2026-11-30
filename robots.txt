@@ -1,3 +1,4 @@
 User-agent: *
 Allow: /
-Sitemap: https://m4marvin.github.io/omamic/sitemap.xml
+
+Sitemap: https://omamic.m4marvin.com/sitemap.xml

@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://resume.m4marvin.com/banner-dark.svg">
-  <img alt="omamic" src="https://resume.m4marvin.com/banner-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://resume.m4marvin.com/banner-dark.svg?v=2">
+  <img alt="omamic" src="https://resume.m4marvin.com/banner-light.svg?v=2" width="100%">
 </picture>
 
 [English](README.md) | Español

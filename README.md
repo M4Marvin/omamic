@@ -3,7 +3,7 @@
   <img alt="omamic" src="https://resume.m4marvin.com/banner-light.svg?v=2" width="100%">
 </picture>
 
-English | [Español](README.es.md)
+English | [Español](README.es.md) · [Website](https://omamic.m4marvin.com)
 
 This repo is hosted at:
 

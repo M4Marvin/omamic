@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    width: 1200px; height: 630px;
+    background: #1E1E2E;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #CDD6F4;
+    overflow: hidden;
+    position: relative;
+  }
+  .glow {
+    position: absolute; inset: 0;
+    background: radial-gradient(ellipse 55% 70% at 78% 45%, rgba(203,166,247,0.16), transparent 65%),
+                radial-gradient(ellipse 40% 45% at 10% 90%, rgba(166,227,161,0.07), transparent 70%);
+  }
+  .content { position: relative; display: flex; height: 100%; padding: 64px 72px; }
+  .left { flex: 1; display: flex; flex-direction: column; justify-content: center; }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 40px; }
+  .brand span { font-size: 26px; font-weight: 600; color: #CDD6F4; letter-spacing: -0.01em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 10px; align-self: flex-start;
+    font-family: ui-monospace, "JetBrains Mono", Menlo, monospace;
+    font-size: 16px; color: #A6ADC8;
+    border: 1px solid #313244; border-radius: 999px; padding: 8px 18px; margin-bottom: 28px;
+    background: rgba(24,24,37,0.6);
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #A6E3A1; box-shadow: 0 0 8px rgba(166,227,161,0.6); }
+  h1 { font-size: 74px; font-weight: 700; line-height: 1.04; letter-spacing: -0.035em; color: #CDD6F4; max-width: 12ch; }
+  h1 em { font-style: normal; color: #CBA6F7; }
+  .sub { margin-top: 24px; font-size: 24px; line-height: 1.4; color: #A6ADC8; max-width: 26ch; }
+  .phone-wrap { position: relative; width: 320px; display: flex; align-items: center; justify-content: center; }
+  .phone {
+    width: 255px; border-radius: 32px;
+    border: 1px solid rgba(205,214,244,0.14);
+    box-shadow: 0 24px 80px rgba(0,0,0,0.5), 0 0 0 8px rgba(24,24,37,0.8);
+  }
+</style>
+</head>
+<body>
+  <div class="glow"></div>
+  <div class="content">
+    <div class="left">
+      <div class="brand">
+        <svg width="34" height="34" viewBox="0 0 24 24">
+          <g fill="none" stroke="#CBA6F7" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4.5 7a7.5 7.5 0 0 0 0 6"/>
+            <path d="M19.5 7a7.5 7.5 0 0 1 0 6"/>
+          </g>
+          <rect x="9.5" y="4" width="5" height="9" rx="2.5" fill="#CBA6F7"/>
+          <g fill="none" stroke="#CBA6F7" stroke-width="1.8" stroke-linecap="round">
+            <path d="M7 10.5a5 5 0 0 0 10 0"/>
+            <path d="M12 15.5V19"/>
+            <path d="M9 19h6"/>
+          </g>
+        </svg>
+        <span>omamic</span>
+      </div>
+      <div class="pill"><span class="dot"></span>Local-only · Free &amp; open-source</div>
+      <h1>The best <em>Linux mic</em> is already in your pocket.</h1>
+      <p class="sub">Crisp, noise-free audio for calls, Discord &amp; dictation — over Wi-Fi or USB.</p>
+    </div>
+    <div class="phone-wrap">
+      <img class="phone" src="phone-home.png">
+    </div>
+  </div>
+</body>
+</html>

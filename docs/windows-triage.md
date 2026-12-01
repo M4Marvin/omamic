@@ -94,20 +94,32 @@ only remaining instance was the renamed one, so the exact `==` match failed
 and omamic behaved as if VB-CABLE were not installed at all. Any user who has
 reinstalled VB-CABLE, or has it twice, hits this.
 
-**Fix.** Patched locally (uncommitted): strip leading digits, dashes and
-spaces from the interface friendly name before comparing.
+**Fix.** Stop matching names altogether. A name — the interface friendly
+name the driver registers, or the endpoint name users can edit in Sound
+settings — is not identity. omamic now walks the Plug and Play tree instead:
+each active endpoint lives under a `SWD\MMDEVAPI\` device node whose parent
+is the audio adapter, and the adapter reports its driver service as a device
+property (`DEVPKEY_Device_Service`). VB-CABLE installs the service
+`VBAudioVACMME`, which survives reinstalls and Windows' dedup renames and
+is invisible to users. `is_cable()` resolves the endpoint node with
+`CM_Locate_DevNodeW`, reads the parent's service with
+`CM_Get_DevNode_PropertyW` and compares it to `VBAudioVACMME`.
 
-    name.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ' ')
-        == "VB-Audio Virtual Cable"
+Two CfgMgr32 details cost time and are worth recording: the property call
+rejects a null property-type pointer (`CR_INVALID_POINTER`, not the
+documented-but-ignored optional it looks like), and it returns raw property
+data (a `REG_SZ` UTF-16 string), not a `PROPVARIANT`. The first size probe
+must also pass a valid pointer, then returns `CR_BUFFER_SMALL` with the
+length.
 
-Rebuilt (`cargo build --profile dist -p omamic`, 2 min incremental) and
-swapped the exe into the installed app (previous exe kept as
-`omamic.exe.bak`). The next start logged no warning: the virtual microphone
-opened.
+Verified on this machine: the walk resolves both render endpoints to
+`VBAudioVACMME` while other adapters resolve to their own services
+(`HdAudAddService`, `NVHDA`, `SteamStreamingSpeakers`), and omamic
+opened the virtual microphone after the swap.
 
-**Status.** Fixed locally, uncommitted; open upstream. A reinstall of
-VB-CABLE would also have cleared the `2- ` prefix, but that treats the
-symptom on one machine; the matcher should tolerate Windows' naming.
+**Status.** Fixed locally, committed; open upstream. The matcher now
+tolerates Windows' dedup naming, endpoint renames and reinstalls by
+construction instead of by string surgery.
 
 ## 5. The phone hangs on "Connecting…" when the desktop mic is missing
 

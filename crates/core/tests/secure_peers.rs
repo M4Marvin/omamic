@@ -18,6 +18,81 @@ fn identity() -> (Vec<u8>, Vec<u8>) {
     (id.cert.der().to_vec(), id.signing_key.serialize_der())
 }
 
+/// A phone clock fast by two hours mints a certificate that starts in the
+/// desktop's future; the handshake must survive the disagreement.
+#[tokio::test(flavor = "current_thread")]
+async fn phone_clock_drift_does_not_break_the_handshake() -> Result<()> {
+    let mut phone = rcgen::CertificateParams::new(vec!["omamic.local".into()])?;
+    phone.not_before = time::OffsetDateTime::now_utc() + time::Duration::hours(2);
+    let key = rcgen::KeyPair::generate()?;
+    let cert = phone.self_signed(&key)?;
+    let (cert, key) = (cert.der().to_vec(), key.serialize_der());
+    let (desktop_cert, desktop_key) = identity();
+    let server = transport::server_endpoint(
+        transport::server(desktop_cert.clone(), desktop_key)?,
+        "127.0.0.1:0".parse()?,
+    )?;
+    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client(desktop_cert, cert, key)?);
+    round_trip(server, &mut client).await
+}
+
+/// An expired pinned desktop certificate is still the pinned one; the
+/// validity window must not break a reconnecting phone.
+#[tokio::test(flavor = "current_thread")]
+async fn expired_pinned_desktop_does_not_break_the_handshake() -> Result<()> {
+    let mut desktop = rcgen::CertificateParams::new(vec!["omamic.local".into()])?;
+    desktop.not_after = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let key = rcgen::KeyPair::generate()?;
+    let cert = desktop.self_signed(&key)?;
+    let (desktop_cert, desktop_key) = (cert.der().to_vec(), key.serialize_der());
+    let (phone, phone_key) = identity();
+    let server = transport::server_endpoint(
+        transport::server(desktop_cert.clone(), desktop_key)?,
+        "127.0.0.1:0".parse()?,
+    )?;
+    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client(desktop_cert, phone, phone_key)?);
+    round_trip(server, &mut client).await
+}
+
+/// Connects `client` to `server` and requires a datagram round trip. The
+/// server verifies the client cert only after both sides' TLS is done, so a
+/// rejection lands after connect() has already returned; a server that
+/// rejected the certificate closes the connection first, and the echo never
+/// comes.
+async fn round_trip(server: quinn::Endpoint, client: &mut quinn::Endpoint) -> Result<()> {
+    let echo = server.clone();
+    let server_task = tokio::spawn(async move {
+        let connection = echo
+            .accept()
+            .await
+            .expect("the server accepts")
+            .await
+            .expect("the server completes the handshake");
+        let frame = connection.read_datagram().await.expect("the server reads");
+        let _ = connection.send_datagram(frame);
+        // Dropping the connection closes it; hold it open until the client
+        // confirms the echo arrived.
+        let _ = connection.read_datagram().await;
+    });
+    let address = server.local_addr()?;
+    let connection = tokio::time::timeout(Duration::from_secs(5), async {
+        Ok::<_, transport::Error>(client.connect(address, "omamic.local")?.await?)
+    })
+    .await
+    .expect("handshake must not time out")?;
+    let _ = connection.send_datagram(b"ping".to_vec().into());
+    let echoed = tokio::time::timeout(Duration::from_secs(2), connection.read_datagram())
+        .await
+        .expect("the server must verify us and echo before closing");
+    assert_eq!(echoed.expect("the datagram round trip"), b"ping".to_vec());
+    let _ = connection.send_datagram(b"bye".to_vec().into());
+    drop(connection);
+    server_task.await.expect("the server task");
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn callback_burst_yields_to_transport_without_dropping_frames() -> Result<()> {
     let (cert, key) = identity();

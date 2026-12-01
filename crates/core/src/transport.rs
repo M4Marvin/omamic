@@ -1,6 +1,6 @@
 use crate::protocol::{ALPN, MAX_CONTROL, MAX_DATAGRAM, Record};
 use rustls::{
-    RootCertStore,
+    CertificateError, RootCertStore,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
@@ -87,6 +87,25 @@ fn limits() -> Arc<quinn::TransportConfig> {
     Arc::new(c)
 }
 
+/// Whether a certificate rejection is a wall-clock disagreement between the
+/// peers rather than a cryptographic one. Pairing pins the exact certificate
+/// bytes, so a certificate's notBefore and notAfter carry no trust of their
+/// own: a peer whose clock is wrong by hours must still be able to connect,
+/// and the expiry of a self-signed certificate says nothing about whether it
+/// is the pinned one. Signature possession is still verified by the
+/// handshake itself.
+fn clock_drift(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired
+                | CertificateError::ExpiredContext { .. }
+                | CertificateError::NotValidYet
+                | CertificateError::NotValidYetContext { .. }
+        )
+    )
+}
+
 /// Accepts any single self-signed phone certificate and requires TLS proof of
 /// its private key, because a phone may ask to pair at any time. This grants
 /// nothing: the daemon authorizes the pinned certificate after the handshake,
@@ -108,10 +127,16 @@ impl ClientCertVerifier for PhoneVerifier {
         }
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone().into_owned())?;
-        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
-            .build()
-            .map_err(|e| rustls::Error::General(e.to_string()))?
-            .verify_client_cert(cert, chain, now)
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider(),
+        )
+        .build()
+        .map_err(|e| rustls::Error::General(e.to_string()))?;
+        match verifier.verify_client_cert(cert, chain, now) {
+            Err(error) if clock_drift(&error) => Ok(ClientCertVerified::assertion()),
+            result => result,
+        }
     }
     fn verify_tls12_signature(
         &self,
@@ -172,10 +197,16 @@ impl ServerCertVerifier for ProvisionalDesktopVerifier {
         }
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone().into_owned())?;
-        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
-            .build()
-            .map_err(|e| rustls::Error::General(e.to_string()))?
-            .verify_server_cert(cert, chain, name, ocsp, now)
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider(),
+        )
+        .build()
+        .map_err(|e| rustls::Error::General(e.to_string()))?;
+        match verifier.verify_server_cert(cert, chain, name, ocsp, now) {
+            Err(error) if clock_drift(&error) => Ok(ServerCertVerified::assertion()),
+            result => result,
+        }
     }
     fn verify_tls12_signature(
         &self,
@@ -210,12 +241,56 @@ pub fn provisional_client(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientCo
     quic_client(tls)
 }
 
+/// Trusts exactly the pinned desktop certificate and nothing else. The bytes
+/// were pinned when pairing was approved, so no chain, name or wall-clock
+/// check can add anything: a certificate with a perfect validity window is
+/// still not the peer, and the pinned one is still the peer however the
+/// clocks disagree. The handshake proves possession of the certificate's
+/// private key.
+#[derive(Debug)]
+struct PinnedDesktopVerifier {
+    pinned: Vec<u8>,
+}
+impl ServerCertVerifier for PinnedDesktopVerifier {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if !chain.is_empty() || cert.as_ref() != self.pinned.as_slice() {
+            return Err(rustls::Error::General("not the pinned desktop".into()));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &algorithms())
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        algorithms().supported_schemes()
+    }
+}
+
 pub fn client(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(desktop))?;
     let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedDesktopVerifier { pinned: desktop }))
         .with_client_auth_cert(
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),

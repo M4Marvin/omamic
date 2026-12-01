@@ -24,7 +24,9 @@ mod linux {
             check.print();
         }
         if !broken {
-            println!("everything checks out: open the omamic app on your phone and tap this computer");
+            println!(
+                "everything checks out: open the omamic app on your phone and tap this computer"
+            );
         }
         Ok(if broken {
             ExitCode::FAILURE
@@ -118,8 +120,7 @@ mod linux {
 
     /// Whether a system unit is running; querying needs no privileges.
     fn unit_active(unit: &str) -> bool {
-        output("systemctl", &["is-active", unit])
-            .is_some_and(|out| out.status.success())
+        output("systemctl", &["is-active", unit]).is_some_and(|out| out.status.success())
     }
 
     fn service() -> Check {
@@ -144,7 +145,11 @@ mod linux {
                 "running in the foreground; it stops when this terminal closes",
                 "systemctl --user enable --now omamic",
             ),
-            (false, false) => Check::broken(label, "not installed", "follow https://m4marvin.github.io/omamic/install.html"),
+            (false, false) => Check::broken(
+                label,
+                "not installed",
+                "follow https://m4marvin.github.io/omamic/install.html",
+            ),
         }
     }
 
@@ -210,7 +215,9 @@ mod linux {
             .unwrap_or_else(|| {
                 Check::good(
                     "firewall",
-                    format!("none of ufw, firewalld or nftables is active; UDP {PORT} is reachable"),
+                    format!(
+                        "none of ufw, firewalld or nftables is active; UDP {PORT} is reachable"
+                    ),
                 )
             })
     }
@@ -223,9 +230,7 @@ mod linux {
         match std::fs::read_to_string("/etc/ufw/user.rules") {
             Ok(rules) => {
                 let allows = rules.lines().any(|line| {
-                    line.contains(port.as_str())
-                        && line.contains("udp")
-                        && line.contains("allow")
+                    line.contains(port.as_str()) && line.contains("udp") && line.contains("allow")
                 });
                 if allows {
                     Check::good(label, format!("ufw allows UDP {PORT}"))
@@ -248,7 +253,9 @@ mod linux {
     fn firewalld() -> Check {
         let label = "firewall";
         let port = format!("{PORT}/udp");
-        let fix = format!("sudo firewall-cmd --permanent --add-port={port} && sudo firewall-cmd --reload");
+        let fix = format!(
+            "sudo firewall-cmd --permanent --add-port={port} && sudo firewall-cmd --reload"
+        );
         match output("firewall-cmd", &["--query-port", &port]) {
             Some(out) if out.status.success() => {
                 Check::good(label, format!("firewalld allows UDP {PORT}"))
@@ -258,7 +265,11 @@ mod linux {
                 format!("UDP {PORT} appears blocked by firewalld"),
                 fix,
             ),
-            None => Check::doubtful(label, "firewalld is active but firewall-cmd is missing", fix),
+            None => Check::doubtful(
+                label,
+                "firewalld is active but firewall-cmd is missing",
+                fix,
+            ),
         }
     }
 
@@ -281,7 +292,9 @@ mod linux {
             }
             Some(_) => Check::doubtful(
                 label,
-                format!("nftables is active but its ruleset is not readable; UDP {PORT} may be blocked"),
+                format!(
+                    "nftables is active but its ruleset is not readable; UDP {PORT} may be blocked"
+                ),
                 format!("sudo nft list ruleset | grep -F {rule:?} || {fix}"),
             ),
             None => Check::doubtful(label, "nftables is active but nft is missing", fix),
@@ -291,7 +304,10 @@ mod linux {
     fn discovery() -> Check {
         let label = "mDNS discovery";
         if unit_active("avahi-daemon") {
-            return Check::good(label, "avahi is running; omamic publishes _omamic._udp.local.");
+            return Check::good(
+                label,
+                "avahi is running; omamic publishes _omamic._udp.local.",
+            );
         }
         // omamic speaks mDNS itself and never needs avahi: the port being free
         // is as good as the port being served.

@@ -236,7 +236,10 @@ impl Audio {
     pub fn capture(&mut self) -> Option<Captured> {
         self.ends.capture()
     }
-    pub fn listen(&mut self, receiver: Option<Box<Receiver>>) -> omamic_core::transport::Result<()> {
+    pub fn listen(
+        &mut self,
+        receiver: Option<Box<Receiver>>,
+    ) -> omamic_core::transport::Result<()> {
         self.collect();
         self.ends
             .installs

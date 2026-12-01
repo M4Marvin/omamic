@@ -870,7 +870,10 @@ async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
     let agent = start("pulse-voice", Sound::Pulse { script: PULSE }).await;
     let directory = agent.directory.clone();
     assert_eq!(pulse_named(&directory, "sources", "omamic.microphone"), 1);
-    assert_eq!(pulse_named(&directory, "sinks", "omamic.microphone_sink"), 1);
+    assert_eq!(
+        pulse_named(&directory, "sinks", "omamic.microphone_sink"),
+        1
+    );
     let (connection, mut control) = owner(&agent).await;
     let desktop = routes(&mut control, 3).await;
     assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
@@ -1014,7 +1017,10 @@ async fn pulseaudio_refuses_its_own_sink_and_leaves_nothing_behind() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let modules = run(&directory, "pactl", &["list", "short", "modules"]);
-    assert!(!modules.contains("omamic."), "omamic left its devices behind");
+    assert!(
+        !modules.contains("omamic."),
+        "omamic left its devices behind"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -20,7 +20,8 @@ impl Saved {
         let phones: Vec<_> = phones
             .iter()
             .map(|name| {
-                let phone = rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
+                let phone =
+                    rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
                 serde_json::json!({"certificate": phone.cert.der().to_vec(), "name": name})
             })
             .collect();

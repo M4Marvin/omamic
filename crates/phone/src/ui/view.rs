@@ -65,7 +65,10 @@ impl UiView {
     /// The view of the Model, which the shell treats as immutable.
     pub fn of(version: u64, model: &Model) -> Self {
         let status = model.session.status.clone();
-        let state = status.as_ref().map(|s| s.state).unwrap_or(SessionState::Idle);
+        let state = status
+            .as_ref()
+            .map(|s| s.state)
+            .unwrap_or(SessionState::Idle);
         let connected = matches!(state, SessionState::Authenticated | SessionState::Streaming);
         let owner = status
             .as_ref()
@@ -92,7 +95,9 @@ impl UiView {
             owner: owner.map(str::to_string),
             generation: status.as_ref().and_then(|s| s.ownership_generation),
             owned: status.as_ref().is_some_and(|s| s.owned),
-            endpoint: status.as_ref().and_then(|s| s.connected_endpoint.map(|e| e.to_string())),
+            endpoint: status
+                .as_ref()
+                .and_then(|s| s.connected_endpoint.map(|e| e.to_string())),
             paired: model.paired,
             desktop: model.desktop.map(|endpoint| endpoint.to_string()),
             saved: model.saved.clone(),
@@ -104,7 +109,12 @@ impl UiView {
             discovering: model.discovering,
             quiet: model.quiet,
             usb: model.usb.clone(),
-            link: crate::ui::usb::link_of(&model.usb, status.as_ref().and_then(|s| s.connected_endpoint.map(|e| e.to_string()))),
+            link: crate::ui::usb::link_of(
+                &model.usb,
+                status
+                    .as_ref()
+                    .and_then(|s| s.connected_endpoint.map(|e| e.to_string())),
+            ),
             voice_draft: model.voice_draft.clone(),
             voice_pending: model.voice_dirty.clone(),
             message: model.message.clone(),

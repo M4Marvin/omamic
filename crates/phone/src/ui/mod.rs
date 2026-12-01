@@ -5,12 +5,12 @@ mod core;
 mod effect;
 mod event;
 mod model;
-mod update;
-mod usb;
-mod voice;
-mod view;
 #[cfg(test)]
 mod soak;
+mod update;
+mod usb;
+mod view;
+mod voice;
 
 pub use core::*;
 // Link re-exports with the model types.
@@ -18,5 +18,5 @@ pub use effect::*;
 pub use event::*;
 pub use model::*;
 pub use usb::*;
-pub use voice::*;
 pub use view::*;
+pub use voice::*;

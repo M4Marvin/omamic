@@ -342,10 +342,10 @@ mod tests {
         server: &quinn::Endpoint,
         client: &quinn::Endpoint,
     ) -> transport::Result<(quinn::Connection, quinn::Connection)> {
-        let (connecting, accepting) =
-            tokio::join!(client.connect(server.local_addr()?, "omamic.local")?, async {
-                server.accept().await.unwrap().await
-            });
+        let (connecting, accepting) = tokio::join!(
+            client.connect(server.local_addr()?, "omamic.local")?,
+            async { server.accept().await.unwrap().await }
+        );
         Ok((accepting?, connecting?))
     }
 
@@ -376,8 +376,8 @@ mod tests {
             let (cert, key) = id();
             let mut nonce = [0; 8];
             getrandom::fill(&mut nonce)?;
-            let directory =
-                std::env::temp_dir().join(format!("omamic-lease-{:016x}", u64::from_ne_bytes(nonce)));
+            let directory = std::env::temp_dir()
+                .join(format!("omamic-lease-{:016x}", u64::from_ne_bytes(nonce)));
             std::fs::create_dir(&directory)?;
             let identity = Arc::new(Mutex::new(Identity {
                 registry_version: 1,

@@ -74,8 +74,10 @@ mod tests {
     fn route_commit_keeps_stable_names_and_revision() {
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("omamic-settings-{:016x}", u64::from_ne_bytes(nonce)));
+        let dir = std::env::temp_dir().join(format!(
+            "omamic-settings-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("settings.json");
         let settings = Settings {
@@ -100,8 +102,10 @@ mod tests {
     fn settings_from_another_version_fall_back_to_defaults() {
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("omamic-settings-{:016x}", u64::from_ne_bytes(nonce)));
+        let dir = std::env::temp_dir().join(format!(
+            "omamic-settings-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("settings.json");
         fs::write(&path, br#"{"revision":"old","route":{"Removed":{}}}"#).unwrap();

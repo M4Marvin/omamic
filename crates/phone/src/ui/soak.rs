@@ -29,14 +29,24 @@ async fn answer(incoming: quinn::Incoming) -> transport::Result<()> {
     loop {
         let request = control.read().await?;
         let reply = match request.message {
-            Message::GetState {} => Message::Status { revision: 0, running: [None, None] },
-            Message::GetOwnership {} => {
-                Message::Ownership { generation: 0, owner: None, owned: false }
-            }
+            Message::GetState {} => Message::Status {
+                revision: 0,
+                running: [None, None],
+            },
+            Message::GetOwnership {} => Message::Ownership {
+                generation: 0,
+                owner: None,
+                owned: false,
+            },
             Message::Capabilities { .. } => Message::Capabilities { desktop: None },
-            _ => Message::Status { revision: 0, running: [None, None] },
+            _ => Message::Status {
+                revision: 0,
+                running: [None, None],
+            },
         };
-        control.write(&Record::new(request.request_id, reply)).await?;
+        control
+            .write(&Record::new(request.request_id, reply))
+            .await?;
     }
 }
 
@@ -74,7 +84,9 @@ async fn an_idle_connected_core_is_quiet() {
     .unwrap();
 
     let core = UiCore::new();
-    core.process(Event::IdentityLoaded { stored: Some(stored) });
+    core.process(Event::IdentityLoaded {
+        stored: Some(stored),
+    });
     core.process(Event::Connect);
 
     // The connection answers within seconds; assert rather than wait forever.
@@ -98,7 +110,11 @@ async fn an_idle_connected_core_is_quiet() {
     tokio::time::sleep(Duration::from_secs(30)).await;
 
     assert_eq!(core.view().version, version, "the idle view version moved");
-    assert_eq!(core.recorded().len(), ops, "the idle core gained engine ops");
+    assert_eq!(
+        core.recorded().len(),
+        ops,
+        "the idle core gained engine ops"
+    );
     assert!(drain(&core).is_empty(), "the idle core queued effects");
     core.shutdown();
 }

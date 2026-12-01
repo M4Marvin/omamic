@@ -11,8 +11,8 @@ pub mod failure;
 #[cfg(not(target_os = "android"))]
 mod host;
 pub mod identity;
-pub mod ui;
 pub mod pairing;
+pub mod ui;
 
 #[cfg(target_os = "android")]
 use android as platform;
@@ -24,8 +24,8 @@ use std::net::SocketAddr;
 
 /// Re-exports so a Rust UI sees the same names the bindings do.
 pub use engine::{
-    changes_audio_path, is_capture_source, Direction, Engine, SessionState, Settings, Status,
-    StatusUpdate,
+    Direction, Engine, SessionState, Settings, Status, StatusUpdate, changes_audio_path,
+    is_capture_source,
 };
 pub use failure::Failure;
 pub use identity::SavedComputer;
@@ -33,11 +33,11 @@ pub use identity::{
     registry_create, registry_forget, registry_phone, registry_remember, registry_saved,
     registry_select, registry_selected, registry_update_address,
 };
-pub use pairing::{manual_endpoint, Pairing, PairingState};
 pub use omamic_core::protocol::{
     Code, DesktopRoutes, Endpoint, InputSensitivity, Route, Suppression, VoiceRuntime,
     VoiceSettings,
 };
+pub use pairing::{Pairing, PairingState, manual_endpoint};
 
 uniffi::setup_scaffolding!();
 

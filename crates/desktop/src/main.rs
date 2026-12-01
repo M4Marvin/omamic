@@ -2,8 +2,8 @@ mod approval;
 mod audio;
 mod cli;
 mod devices;
-mod doctor;
 mod discovery;
+mod doctor;
 mod identity;
 mod log;
 #[cfg(target_os = "linux")]

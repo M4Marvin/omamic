@@ -19,10 +19,10 @@ use wasapi::{
     Role, SampleType, StreamMode, WaveFormat,
 };
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL,
+    CM_Get_DevNode_PropertyW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
     CR_BUFFER_SMALL, CR_SUCCESS,
 };
-use windows_sys::Win32::Devices::Properties::{DEVPROPTYPE, DEVPKEY_Device_Service};
+use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_Service, DEVPROPTYPE};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
@@ -112,9 +112,8 @@ fn is_cable(device: &wasapi::Device) -> bool {
         .collect();
     let mut node = 0;
     // SAFETY: the node id buffer stays alive for the duration of the call.
-    let located = unsafe {
-        CM_Locate_DevNodeW(&mut node, node_id.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL)
-    };
+    let located =
+        unsafe { CM_Locate_DevNodeW(&mut node, node_id.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
     if located != CR_SUCCESS {
         return false;
     }
@@ -163,9 +162,7 @@ fn adapter_service(node: u32) -> Option<String> {
     }
     // SAFETY: len was set by the call above to the bytes written into buf,
     // which holds that many bytes of UTF-16 data.
-    let units = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr() as *const u16, len as usize / 2)
-    };
+    let units = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, len as usize / 2) };
     String::from_utf16_lossy(units)
         .trim_end_matches('\0')
         .to_string()

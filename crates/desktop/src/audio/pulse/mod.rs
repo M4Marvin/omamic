@@ -63,8 +63,8 @@ impl Server {
         let mut props = Proplist::new().ok_or("PulseAudio properties")?;
         let _ = props.set_str(properties::APPLICATION_NAME, "omamic");
         let _ = props.set_str(properties::APPLICATION_ICON_NAME, "audio-input-microphone");
-        let mut context = Context::new_with_proplist(&mainloop, "omamic", &props)
-            .ok_or("PulseAudio context")?;
+        let mut context =
+            Context::new_with_proplist(&mainloop, "omamic", &props).ok_or("PulseAudio context")?;
         context.connect(None, ContextFlags::NOAUTOSPAWN, None)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {

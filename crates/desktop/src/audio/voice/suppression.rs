@@ -1,6 +1,6 @@
 use super::worker::Result;
-use omamic_core::protocol::{FRAME, Suppression};
 use nnnoiseless::DenoiseState;
+use omamic_core::protocol::{FRAME, Suppression};
 use std::path::PathBuf;
 
 const DEEP_FILTER_MODEL: &str = "DeepFilterNet3_onnx.tar.gz";

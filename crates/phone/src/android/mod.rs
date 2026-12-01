@@ -1,7 +1,7 @@
 //! The Android audio device: the Oboe streams in `oboe_adapter.cpp`, and what
 //! an Android process does for the thread that feeds them.
 use crate::audio::AudioInfo;
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
 
 /// Mirrors `omamicInfo` in `oboe_adapter.h`.
@@ -45,37 +45,41 @@ struct Fns {
 
 fn adapter() -> Option<&'static Fns> {
     static FNS: OnceLock<Option<Fns>> = OnceLock::new();
-    FNS
-        .get_or_init(|| {
-            /// Resolves one adapter entry point. A missing symbol is a build
-            /// of the shell without the audio adapter.
-            ///
-            /// # Safety
-            /// `name` must name a symbol whose real type is exactly `T`.
-            unsafe fn lookup<T: Copy>(name: &'static CStr) -> Option<T> {
-                // SAFETY: dlsym only reads the symbol table; RTLD_DEFAULT
-                // searches the objects the process has already loaded.
-                let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-                if found.is_null() {
-                    return None;
-                }
-                // SAFETY: dlsym found a symbol whose real type is the same
-                // function pointer the caller named; `found` is a pointer
-                // value, so a copy is enough.
-                Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&found) })
+    FNS.get_or_init(|| {
+        /// Resolves one adapter entry point. A missing symbol is a build
+        /// of the shell without the audio adapter.
+        ///
+        /// # Safety
+        /// `name` must name a symbol whose real type is exactly `T`.
+        unsafe fn lookup<T: Copy>(name: &'static CStr) -> Option<T> {
+            // SAFETY: dlsym only reads the symbol table; RTLD_DEFAULT
+            // searches the objects the process has already loaded.
+            let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+            if found.is_null() {
+                return None;
             }
-            // SAFETY: the adapter defines this symbol; a shell without the
-            // audio adapter finds nothing and reports audio unavailable.
-            let open = unsafe { lookup(c"omamic_audio_open") }?;
-            // SAFETY: the adapter defines this symbol.
-            let start = unsafe { lookup(c"omamic_audio_start") }?;
-            // SAFETY: the adapter defines this symbol.
-            let info = unsafe { lookup(c"omamic_audio_info") }?;
-            // SAFETY: the adapter defines this symbol.
-            let close = unsafe { lookup(c"omamic_audio_close") }?;
-            Some(Fns { open, start, info, close })
+            // SAFETY: dlsym found a symbol whose real type is the same
+            // function pointer the caller named; `found` is a pointer
+            // value, so a copy is enough.
+            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&found) })
+        }
+        // SAFETY: the adapter defines this symbol; a shell without the
+        // audio adapter finds nothing and reports audio unavailable.
+        let open = unsafe { lookup(c"omamic_audio_open") }?;
+        // SAFETY: the adapter defines this symbol.
+        let start = unsafe { lookup(c"omamic_audio_start") }?;
+        // SAFETY: the adapter defines this symbol.
+        let info = unsafe { lookup(c"omamic_audio_info") }?;
+        // SAFETY: the adapter defines this symbol.
+        let close = unsafe { lookup(c"omamic_audio_close") }?;
+        Some(Fns {
+            open,
+            start,
+            info,
+            close,
         })
-        .as_ref()
+    })
+    .as_ref()
 }
 
 /// Open Oboe streams that call `omamic_capture` and `omamic_render`.
@@ -99,7 +103,17 @@ impl Device {
         // and the callbacks are realtime-safe and stay live as long as the
         // process does.
         let native = unsafe {
-            (fns.open)(bridge, mic, playback, input, output, source, callbacks.capture, callbacks.render, callbacks.fault)
+            (fns.open)(
+                bridge,
+                mic,
+                playback,
+                input,
+                output,
+                source,
+                callbacks.capture,
+                callbacks.render,
+                callbacks.fault,
+            )
         };
         (!native.is_null()).then_some(Self(native))
     }

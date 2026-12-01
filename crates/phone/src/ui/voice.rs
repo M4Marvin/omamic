@@ -90,7 +90,11 @@ pub fn rebase(
         .filter(|field| differs(actual, draft, *field))
         .collect();
     let take = |field: VoiceField, draft_value: i64, actual_value: i64| -> i64 {
-        if pending.contains(&field) { draft_value } else { actual_value }
+        if pending.contains(&field) {
+            draft_value
+        } else {
+            actual_value
+        }
     };
     let actual_eq = [actual.eq_db[0], actual.eq_db[1], actual.eq_db[2]];
     let eq = (0..3)
@@ -225,10 +229,17 @@ mod tests {
             &draft,
             &[VoiceField::EqLow],
         );
-        assert!(rebased.auto_level, "the computer's auto level shows through");
+        assert!(
+            rebased.auto_level,
+            "the computer's auto level shows through"
+        );
         assert_eq!(rebased.eq[0], 2, "the touched band holds the draft");
         assert_eq!(rebased.eq[1], 4, "the computer's mid shows through");
-        assert_eq!(pending, vec![VoiceField::EqLow], "only the touched band waits");
+        assert_eq!(
+            pending,
+            vec![VoiceField::EqLow],
+            "only the touched band waits"
+        );
     }
 
     #[test]

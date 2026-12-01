@@ -2,7 +2,7 @@
 //! for the shell to run. Engine operations never cross the bridge; a control
 //! thread in here owns the engine, as the Kotlin `SessionService` did. The
 //! shell pulls: nothing in here ever calls into the JVM.
-use super::{view::UiView, Effect, EngineOp, Event, Model, Note, NoteKind, PairingView};
+use super::{Effect, EngineOp, Event, Model, Note, NoteKind, PairingView, view::UiView};
 use crate::{Failure, StatusUpdate};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,7 +14,6 @@ pub struct Batch {
     pub view: UiView,
     pub effects: Vec<Effect>,
 }
-
 
 /// The probe's event name.
 #[cfg(target_os = "android")]
@@ -39,9 +38,15 @@ fn event_name(event: &Event) -> String {
         Event::SetTrusted(v) => format!("SetTrusted({v})"),
         Event::VoiceEdit { .. } => "VoiceEdit".into(),
         Event::Route { revision, .. } => format!("Route({revision})"),
-        Event::IdentityLoaded { stored } => format!("IdentityLoaded({} bytes)", stored.as_ref().map(|b| b.len()).unwrap_or(0)),
+        Event::IdentityLoaded { stored } => format!(
+            "IdentityLoaded({} bytes)",
+            stored.as_ref().map(|b| b.len()).unwrap_or(0)
+        ),
         Event::PrefsLoaded { .. } => "PrefsLoaded".into(),
-        Event::PermissionOutcome { granted, local_network } => format!("PermissionOutcome(granted={granted}, local_network={local_network})"),
+        Event::PermissionOutcome {
+            granted,
+            local_network,
+        } => format!("PermissionOutcome(granted={granted}, local_network={local_network})"),
         Event::RefreshRoutes => "RefreshRoutes".into(),
         Event::ServiceStarted { ok, .. } => format!("ServiceStarted(ok={ok})"),
         Event::ServiceStop => "ServiceStop".into(),
@@ -49,15 +54,29 @@ fn event_name(event: &Event) -> String {
         Event::DevicesRemoved { ids } => format!("DevicesRemoved({} ids)", ids.len()),
         Event::DiscoveryResults { nearby } => format!("DiscoveryResults({} nearby)", nearby.len()),
         Event::DiscoveryFailed { detail } => format!("DiscoveryFailed({detail})"),
-        Event::Discovered { fingerprint, endpoint } => format!("Discovered({fingerprint} at {endpoint})"),
-        Event::UsbChanged { subnets, endpoint } => format!("UsbChanged(subnets={:?}, endpoint={})", subnets.as_ref().map(|s| s.len()), endpoint.is_some()),
+        Event::Discovered {
+            fingerprint,
+            endpoint,
+        } => format!("Discovered({fingerprint} at {endpoint})"),
+        Event::UsbChanged { subnets, endpoint } => format!(
+            "UsbChanged(subnets={:?}, endpoint={})",
+            subnets.as_ref().map(|s| s.len()),
+            endpoint.is_some()
+        ),
         Event::EngineStatus { update } => format!("EngineStatus(v{})", update.version),
         Event::Tick => "Tick".into(),
         Event::EngineClosed => "EngineClosed".into(),
         Event::EngineFailed { failure } => format!("EngineFailed({failure})"),
         Event::PairingUpdate { view } => format!("PairingUpdate(code={:?})", view.code),
-        Event::PairAccepted { fingerprint, endpoint, .. } => format!("PairAccepted({fingerprint} at {endpoint})"),
-        Event::PairingFinished { note } => note.as_ref().map(|n| format!("PairingFinished({:?})", n.kind as i32)).unwrap_or_else(|| "PairingFinished".into()),
+        Event::PairAccepted {
+            fingerprint,
+            endpoint,
+            ..
+        } => format!("PairAccepted({fingerprint} at {endpoint})"),
+        Event::PairingFinished { note } => note
+            .as_ref()
+            .map(|n| format!("PairingFinished({:?})", n.kind as i32))
+            .unwrap_or_else(|| "PairingFinished".into()),
     }
 }
 
@@ -71,7 +90,11 @@ fn event_name(_event: &Event) -> String {
 fn debug_log(text: &str) {
     use std::ffi::CString;
     unsafe extern "C" {
-        fn __android_log_write(priority: libc::c_int, tag: *const libc::c_char, text: *const libc::c_char) -> libc::c_int;
+        fn __android_log_write(
+            priority: libc::c_int,
+            tag: *const libc::c_char,
+            text: *const libc::c_char,
+        ) -> libc::c_int;
     }
     if let Ok(message) = CString::new(text) {
         // SAFETY: both C strings stay live for the synchronous log call.
@@ -172,9 +195,11 @@ impl UiCore {
         let ticker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("omamic-tick".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                let _ = ticker.events.send(Event::Tick);
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let _ = ticker.events.send(Event::Tick);
+                }
             })
             .expect("tick thread");
         Arc::new(Self { shared })
@@ -191,7 +216,10 @@ impl UiCore {
 
     /// The view as it stands, for startup and tests.
     pub fn view(&self) -> UiView {
-        Shared::lock(&self.shared.view).view.clone().unwrap_or_default()
+        Shared::lock(&self.shared.view)
+            .view
+            .clone()
+            .unwrap_or_default()
     }
 
     /// Blocks until a view newer than `seen_view` exists or effects are
@@ -211,7 +239,10 @@ impl UiCore {
             }
             if slot.version > seen_view || !slot.effects.is_empty() {
                 let view = slot.view.clone().unwrap_or_default();
-                return Batch { view, effects: std::mem::take(&mut slot.effects) };
+                return Batch {
+                    view,
+                    effects: std::mem::take(&mut slot.effects),
+                };
             }
             slot = Shared::wait(self.shared.view_changed.wait(slot));
         }
@@ -249,7 +280,9 @@ impl Shared {
     }
 
     /// The condvar's guard back, same deal.
-    fn wait<T>(waited: std::sync::LockResult<std::sync::MutexGuard<'_, T>>) -> std::sync::MutexGuard<'_, T> {
+    fn wait<T>(
+        waited: std::sync::LockResult<std::sync::MutexGuard<'_, T>>,
+    ) -> std::sync::MutexGuard<'_, T> {
         waited.unwrap_or_else(|error| {
             debug_log(&format!("poisoned wait recovered: {error}"));
             error.into_inner()
@@ -274,7 +307,13 @@ impl Shared {
     /// through the one mailbox.
     fn dispatch(&self, event: Event) {
         let name = event_name(&event);
-        if matches!(event, Event::Start | Event::IdentityLoaded { .. } | Event::Pair { .. } | Event::PairingFinished { .. }) {
+        if matches!(
+            event,
+            Event::Start
+                | Event::IdentityLoaded { .. }
+                | Event::Pair { .. }
+                | Event::PairingFinished { .. }
+        ) {
             debug_log(&format!("dispatch {name}"));
         }
         let (before, shell_effects, after) = {
@@ -311,7 +350,9 @@ impl Shared {
             slot.effects.len()
         };
         if pending >= 1024 {
-            debug_log(&format!("ERROR: {pending} effects pending; the pull thread is stuck"));
+            debug_log(&format!(
+                "ERROR: {pending} effects pending; the pull thread is stuck"
+            ));
         } else if pending >= 128 {
             debug_log(&format!("WARNING: {pending} effects pending"));
         }
@@ -344,17 +385,16 @@ impl UiCore {
             return None;
         }
         let view = slot.view.clone().unwrap_or_default();
-        Some(Batch { view, effects: std::mem::take(&mut slot.effects) })
+        Some(Batch {
+            view,
+            effects: std::mem::take(&mut slot.effects),
+        })
     }
 }
 
 /// The engine's owner: opens and closes it, runs each operation on its own
 /// serialized line, and reports every answer back as an event.
-fn control_loop(
-    ops: mpsc::Receiver<EngineOp>,
-    events: mpsc::Sender<Event>,
-    shared: Arc<Shared>,
-) {
+fn control_loop(ops: mpsc::Receiver<EngineOp>, events: mpsc::Sender<Event>, shared: Arc<Shared>) {
     debug_log("control thread up");
     let lifetime: Mutex<Option<EngineHandle>> = Mutex::new(None);
     let identity: Mutex<Option<Vec<u8>>> = Mutex::new(None);
@@ -372,7 +412,11 @@ fn control_loop(
                 debug_log(&format!("SetIdentity {} bytes", stored.len()));
                 *identity.lock().unwrap() = Some(stored)
             }
-            EngineOp::Pair { computer, trusted, name } => {
+            EngineOp::Pair {
+                computer,
+                trusted,
+                name,
+            } => {
                 run_pairing(&identity, &pairing, &events, computer, trusted, name);
             }
             EngineOp::PairConfirm => {
@@ -422,7 +466,10 @@ fn run(
     match op {
         // The pairing ops are intercepted in `control_loop`; they cannot
         // arrive here, and the compiler cannot see that.
-        #[allow(unreachable_patterns, reason = "the pairing ops are handled before `run`")]
+        #[allow(
+            unreachable_patterns,
+            reason = "the pairing ops are handled before `run`"
+        )]
         EngineOp::Pair { .. } | EngineOp::PairConfirm | EngineOp::PairCancel => {}
         EngineOp::Dispose => {}
         EngineOp::Connect => match open(shared, lifetime, identity, events) {
@@ -431,7 +478,12 @@ fn run(
         },
         EngineOp::ConnectAt { endpoint } => {
             let Ok(endpoint) = endpoint.parse() else {
-                fail(events, Failure::Internal { detail: "bad endpoint".into() });
+                fail(
+                    events,
+                    Failure::Internal {
+                        detail: "bad endpoint".into(),
+                    },
+                );
                 return;
             };
             match open(shared, lifetime, identity, events) {
@@ -475,7 +527,9 @@ fn run(
             }
         }
         EngineOp::Address { endpoint } => {
-            let Ok(endpoint) = endpoint.parse() else { return };
+            let Ok(endpoint) = endpoint.parse() else {
+                return;
+            };
             if let Some(engine) = engine(lifetime) {
                 let _ = engine.address(endpoint);
             }
@@ -492,7 +546,11 @@ fn run(
 
 /// The engine, if one is open.
 fn engine(lifetime: &Mutex<Option<EngineHandle>>) -> Option<Arc<crate::Engine>> {
-    lifetime.lock().unwrap().as_ref().map(|handle| Arc::clone(&handle.engine))
+    lifetime
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|handle| Arc::clone(&handle.engine))
 }
 
 /// Opens the engine with the stored identity, as `openEngine` did; a core
@@ -507,7 +565,11 @@ fn open(
     if let Some(handle) = lifetime.as_ref() {
         return Ok(Arc::clone(&handle.engine));
     }
-    let stored = identity.lock().unwrap().clone().ok_or(Failure::NotConnected)?;
+    let stored = identity
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or(Failure::NotConnected)?;
     let engine = crate::Engine::new(crate::registry_phone(stored)?)?;
     let watcher_engine = Arc::clone(&engine);
     let events = events.clone();
@@ -515,7 +577,10 @@ fn open(
         .name("omamic-watch".into())
         .spawn(move || watcher_loop(watcher_engine, events))
         .ok();
-    *lifetime = Some(EngineHandle { engine: Arc::clone(&engine), watcher });
+    *lifetime = Some(EngineHandle {
+        engine: Arc::clone(&engine),
+        watcher,
+    });
     *shared.level.lock().unwrap() = Some(Arc::clone(&engine));
     Ok(engine)
 }
@@ -533,19 +598,16 @@ fn run_pairing(
     let run = (|| -> Result<(), crate::Failure> {
         debug_log(&format!("pairing to {}", computer.endpoint));
         let Ok(endpoint) = computer.endpoint.parse() else {
-            return Err(crate::Failure::Internal { detail: "bad endpoint".into() });
+            return Err(crate::Failure::Internal {
+                detail: "bad endpoint".into(),
+            });
         };
         let stored = identity.lock().unwrap().clone();
         debug_log(&format!("pairing identity present: {}", stored.is_some()));
         let stored = stored.ok_or(crate::Failure::NotConnected)?;
         let phone = crate::registry_phone(stored)?;
-        let pairing = crate::Pairing::new(
-            phone,
-            endpoint,
-            computer.fingerprint.clone(),
-            name,
-            trusted,
-        )?;
+        let pairing =
+            crate::Pairing::new(phone, endpoint, computer.fingerprint.clone(), name, trusted)?;
         *slot.lock().unwrap() = Some(Arc::clone(&pairing));
         let slot = Arc::clone(slot);
         let events = events.clone();
@@ -579,7 +641,11 @@ fn run_pairing(
                                 });
                             }
                         }
-                        crate::PairingState::Accepted { certificate, endpoint, fingerprint } => {
+                        crate::PairingState::Accepted {
+                            certificate,
+                            endpoint,
+                            fingerprint,
+                        } => {
                             let _ = events.send(Event::PairAccepted {
                                 name: computer.name.clone(),
                                 certificate: certificate.clone(),
@@ -657,9 +723,11 @@ fn fail(events: &mpsc::Sender<Event>, failure: Failure) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
     use crate::ui::update::retry_delay;
-    use crate::ui::{Computer, NoteKind, PairingView, ServiceAction, Subnet, UsbEndpoint, VoiceEdit, VoiceField};
+    use crate::ui::{
+        Computer, NoteKind, PairingView, ServiceAction, Subnet, UsbEndpoint, VoiceEdit, VoiceField,
+    };
+    use std::time::{Duration, Instant};
 
     /// The core with its pull. `process` settles: when it returns, the
     /// pump has run the event and everything queued before it, so
@@ -670,7 +738,9 @@ mod tests {
 
     impl TestCore {
         fn new() -> Self {
-            Self { core: UiCore::new() }
+            Self {
+                core: UiCore::new(),
+            }
         }
         fn process(&self, event: Event) {
             self.core.process(event);
@@ -699,14 +769,16 @@ mod tests {
             }
             effects
                 .into_iter()
-                .filter(|effect| !matches!(
-                    effect,
-                    Effect::HoldLocks
-                        | Effect::ReleaseLocks
-                        | Effect::ServiceNotify { .. }
-                        | Effect::ServiceRemoveForeground
-                        | Effect::Discover { start: false, .. }
-                ))
+                .filter(|effect| {
+                    !matches!(
+                        effect,
+                        Effect::HoldLocks
+                            | Effect::ReleaseLocks
+                            | Effect::ServiceNotify { .. }
+                            | Effect::ServiceRemoveForeground
+                            | Effect::Discover { start: false, .. }
+                    )
+                })
                 .collect()
         }
         fn view(&self) -> UiView {
@@ -741,7 +813,8 @@ mod tests {
         static STORED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         STORED
             .get_or_init(|| {
-                let desktop = rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
+                let desktop =
+                    rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
                 crate::registry_remember(
                     crate::registry_create().unwrap(),
                     "Studio".into(),
@@ -760,7 +833,10 @@ mod tests {
         let effects = t.drain();
         assert!(effects.contains(&Effect::LoadIdentity));
         assert!(effects.contains(&Effect::LoadPrefs));
-        assert!(effects.contains(&Effect::Discover { start: true, reconnect: false }));
+        assert!(effects.contains(&Effect::Discover {
+            start: true,
+            reconnect: false
+        }));
     }
 
     #[test]
@@ -768,7 +844,9 @@ mod tests {
         let t = test_core();
         assert_eq!(t.view().version, 0);
         t.process(Event::Start);
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         let ready = t.view();
         assert!(ready.ready, "the view is ready once the identity landed");
         t.process(Event::Visible(true));
@@ -782,14 +860,18 @@ mod tests {
     #[test]
     fn events_from_two_threads_serialize_in_the_one_pipe() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         let version = t.view().version;
         let workers: Vec<_> = (0..2)
             .map(|worker| {
                 let core = Arc::clone(&t.core);
                 std::thread::spawn(move || {
                     for step in 0..25 {
-                        core.process(Event::DeviceName { name: format!("phone {worker}/{step}") });
+                        core.process(Event::DeviceName {
+                            name: format!("phone {worker}/{step}"),
+                        });
                     }
                 })
             })
@@ -800,7 +882,11 @@ mod tests {
         t.settle();
         // Every event ran exactly once: each changed the name, so the
         // version moved fifty times and none was dropped or doubled.
-        assert_eq!(t.view().version, version + 50, "events were lost or doubled");
+        assert_eq!(
+            t.view().version,
+            version + 50,
+            "events were lost or doubled"
+        );
     }
 
     #[test]
@@ -814,7 +900,10 @@ mod tests {
         ];
         assert_eq!(
             delays,
-            (0..5).map(|failures| retry_delay(true, failures)).collect::<Vec<_>>().as_slice()
+            (0..5)
+                .map(|failures| retry_delay(true, failures))
+                .collect::<Vec<_>>()
+                .as_slice()
         );
         assert_eq!(
             Duration::from_secs(60),
@@ -827,9 +916,15 @@ mod tests {
     #[test]
     fn the_tick_reconnects_quietly_when_the_screens_want_it() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
-        let selected = crate::registry_saved(stored()).unwrap()[0].fingerprint.clone();
-        t.process(Event::Select { fingerprint: selected.clone() });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
+        let selected = crate::registry_saved(stored()).unwrap()[0]
+            .fingerprint
+            .clone();
+        t.process(Event::Select {
+            fingerprint: selected.clone(),
+        });
         t.process(Event::DiscoveryResults {
             nearby: vec![computer("Studio", &selected, &["192.0.2.1:47165"])],
         });
@@ -850,7 +945,10 @@ mod tests {
         t.process(Event::Mic(true));
         let view = t.view();
         assert!(
-            matches!(view.message.map(|note| note.kind), Some(NoteKind::MessagePairFirst)),
+            matches!(
+                view.message.map(|note| note.kind),
+                Some(NoteKind::MessagePairFirst)
+            ),
             "an unpaired phone is told to pair first"
         );
         assert!(!view.pending, "nothing is in flight");
@@ -859,25 +957,39 @@ mod tests {
     #[test]
     fn the_microphone_gate_runs_permissions_service_then_engine() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         assert!(t.view().paired);
         t.process(Event::Mic(true));
         assert!(
             t.drain().iter().any(|effect| matches!(
                 effect,
-                Effect::RequestPermissions { microphone: true, .. }
+                Effect::RequestPermissions {
+                    microphone: true,
+                    ..
+                }
             )),
             "the microphone asks for its permission"
         );
-        t.process(Event::PermissionOutcome { granted: true, local_network: false });
+        t.process(Event::PermissionOutcome {
+            granted: true,
+            local_network: false,
+        });
         assert!(
             t.drain().iter().any(|effect| matches!(
                 effect,
-                Effect::ServiceStart { action: ServiceAction::Start, settings: Some(_) }
+                Effect::ServiceStart {
+                    action: ServiceAction::Start,
+                    settings: Some(_)
+                }
             )),
             "the service is started with the pending settings"
         );
-        t.process(Event::ServiceStarted { ok: true, settings: t.view().settings });
+        t.process(Event::ServiceStarted {
+            ok: true,
+            settings: t.view().settings,
+        });
         assert!(
             t.drain().is_empty(),
             "the engine apply runs in-core, never across the bridge"
@@ -895,14 +1007,22 @@ mod tests {
     #[test]
     fn a_denied_permission_clears_the_flight_and_says_so() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         t.process(Event::Mic(true));
         t.drain();
-        t.process(Event::PermissionOutcome { granted: false, local_network: false });
+        t.process(Event::PermissionOutcome {
+            granted: false,
+            local_network: false,
+        });
         assert!(t.drain().is_empty());
         let view = t.view();
         assert!(!view.pending);
-        assert!(matches!(view.message.map(|note| note.kind), Some(NoteKind::PermissionDenied)));
+        assert!(matches!(
+            view.message.map(|note| note.kind),
+            Some(NoteKind::PermissionDenied)
+        ));
     }
 
     fn computer(name: &str, fingerprint: &str, endpoints: &[&str]) -> Computer {
@@ -918,8 +1038,12 @@ mod tests {
     #[test]
     fn pairing_runs_in_core_and_pins_the_accepted_computer() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
-        t.process(Event::DeviceName { name: "Pixel".into() });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
+        t.process(Event::DeviceName {
+            name: "Pixel".into(),
+        });
         // The pairing op never crosses the bridge.
         // A local UDP socket nobody answers: the pairing dials it and hangs
         // for its whole 5 s timeout, so the real pairing thread stays quiet
@@ -943,7 +1067,10 @@ mod tests {
                 confirm: false,
             },
         });
-        assert_eq!(t.view().pairing.as_ref().unwrap().code.as_deref(), Some("123456"));
+        assert_eq!(
+            t.view().pairing.as_ref().unwrap().code.as_deref(),
+            Some("123456")
+        );
         // Acceptance pins the computer and connects, in-core.
         t.process(Event::PairAccepted {
             name: "Studio".into(),
@@ -957,16 +1084,24 @@ mod tests {
             "only the identity save crosses the bridge: {accepted:?}"
         );
         assert!(
-            t.recorded().iter().any(|op| matches!(op, EngineOp::Connect)),
+            t.recorded()
+                .iter()
+                .any(|op| matches!(op, EngineOp::Connect)),
             "the connect ran in-core"
         );
         let view = t.view();
         assert!(view.paired && view.selected.as_deref() == Some(&"b".repeat(64)));
-        assert!(matches!(view.message.map(|note| note.kind), Some(NoteKind::PairedWith)));
+        assert!(matches!(
+            view.message.map(|note| note.kind),
+            Some(NoteKind::PairedWith)
+        ));
         assert!(view.pairing.is_none());
         // The registry kept the new computer; the saved list is on the view.
         assert!(
-            t.view().saved.iter().any(|computer| computer.name == "Studio"),
+            t.view()
+                .saved
+                .iter()
+                .any(|computer| computer.name == "Studio"),
             "the accepted computer is saved"
         );
     }
@@ -974,9 +1109,13 @@ mod tests {
     #[test]
     fn discovery_orders_tether_endpoints_and_stores_new_addresses() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         t.process(Event::Select {
-            fingerprint: crate::registry_saved(stored()).unwrap()[0].fingerprint.clone(),
+            fingerprint: crate::registry_saved(stored()).unwrap()[0]
+                .fingerprint
+                .clone(),
         });
         // The tether is up; the shell reports its subnets and what it found.
         t.process(Event::UsbChanged {
@@ -984,7 +1123,11 @@ mod tests {
             endpoint: None,
         });
         let nearby = vec![
-            computer("Studio", &"c".repeat(64), &["192.168.1.5:47165", "192.168.42.7:47165"]),
+            computer(
+                "Studio",
+                &"c".repeat(64),
+                &["192.168.1.5:47165", "192.168.42.7:47165"],
+            ),
             computer("Old", &"d".repeat(64), &["192.168.1.9:47165"]),
         ];
         t.process(Event::DiscoveryResults { nearby });
@@ -998,7 +1141,9 @@ mod tests {
             "incompatible computers are split out"
         );
         assert!(
-            view.nearby.iter().any(|computer| computer.fingerprint == "c".repeat(64)),
+            view.nearby
+                .iter()
+                .any(|computer| computer.fingerprint == "c".repeat(64)),
             "the selected computer stays in the list"
         );
     }
@@ -1006,11 +1151,20 @@ mod tests {
     #[test]
     fn the_tether_address_moves_the_session_and_the_wired_one_is_kept() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
-        let selected = crate::registry_saved(stored()).unwrap()[0].fingerprint.clone();
-        t.process(Event::Select { fingerprint: selected.clone() });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
+        let selected = crate::registry_saved(stored()).unwrap()[0]
+            .fingerprint
+            .clone();
+        t.process(Event::Select {
+            fingerprint: selected.clone(),
+        });
         // Discovery saw the computer on Wi-Fi.
-        t.process(Event::UsbChanged { subnets: Some(vec![]), endpoint: None });
+        t.process(Event::UsbChanged {
+            subnets: Some(vec![]),
+            endpoint: None,
+        });
         t.process(Event::DiscoveryResults {
             nearby: vec![computer("Studio", &selected, &["192.168.1.5:47165"])],
         });
@@ -1048,7 +1202,9 @@ mod tests {
     #[test]
     fn the_voice_card_edits_rebase_against_the_computer() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         let mut status = status_fixture();
         let mut routes = crate::DesktopRoutes {
             voice_runtime: None,
@@ -1064,25 +1220,27 @@ mod tests {
                 eq_db: [0, 0, 0],
                 input_sensitivity: crate::InputSensitivity::Off,
             },
-            suppression_algorithms: vec![
-                crate::Suppression::None,
-                crate::Suppression::Rnnoise,
-            ],
+            suppression_algorithms: vec![crate::Suppression::None, crate::Suppression::Rnnoise],
         };
         status.desktop_routes = Some(routes.clone());
         t.process(Event::EngineStatus {
-            update: crate::StatusUpdate { version: 1, status: status.clone() },
+            update: crate::StatusUpdate {
+                version: 1,
+                status: status.clone(),
+            },
         });
         // The person turns RNNoise on.
         t.process(Event::VoiceEdit {
             edit: VoiceEdit::Suppression(crate::Suppression::Rnnoise),
         });
-        assert!(t.drain().is_empty(), "the engine call never crosses the bridge");
         assert!(
-            t.recorded().iter().any(|op| matches!(
-                op,
-                EngineOp::Voice { revision: 7, .. }
-            )),
+            t.drain().is_empty(),
+            "the engine call never crosses the bridge"
+        );
+        assert!(
+            t.recorded()
+                .iter()
+                .any(|op| matches!(op, EngineOp::Voice { revision: 7, .. })),
             "the edit went to the engine at the routes' revision"
         );
         assert_eq!(
@@ -1106,11 +1264,17 @@ mod tests {
     #[test]
     fn the_service_notification_actions_drive_the_same_toggles() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         let ops = t.recorded().len();
         t.process(Event::ServiceMute);
         // Muting without a running microphone does nothing.
-        assert_eq!(t.recorded().len(), ops, "no microphone direction, no mute op");
+        assert_eq!(
+            t.recorded().len(),
+            ops,
+            "no microphone direction, no mute op"
+        );
         t.process(Event::ServiceStop);
         // A stop without audio is still a clean stop request, in-core.
         assert!(
@@ -1126,7 +1290,9 @@ mod tests {
     #[test]
     fn the_screens_mute_applies_while_the_microphone_direction_is_on() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         t.process(Event::Mic(true));
         t.drain();
         // Both mutes go back to back without settling between: the pump is
@@ -1159,7 +1325,9 @@ mod tests {
     #[test]
     fn the_mute_needs_the_microphone_direction() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         t.process(Event::Mute(true));
         assert!(t.drain().is_empty(), "no microphone direction, no mute");
     }
@@ -1167,7 +1335,9 @@ mod tests {
     #[test]
     fn the_engine_answer_lands_in_the_view() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         let status = crate::engine::Status {
             state: crate::SessionState::Authenticated,
             desktop: "192.0.2.1:47165".parse().unwrap(),
@@ -1184,7 +1354,10 @@ mod tests {
         );
         // A strictly older status is dropped, as `newest` did.
         t.process(Event::EngineStatus {
-            update: crate::StatusUpdate { version: 0, status: status_fixture() },
+            update: crate::StatusUpdate {
+                version: 0,
+                status: status_fixture(),
+            },
         });
         assert!(t.drain().is_empty(), "no effects for a stale status");
     }
@@ -1192,11 +1365,16 @@ mod tests {
     #[test]
     fn a_reading_folds_without_bumping_the_version() {
         let t = test_core();
-        t.process(Event::IdentityLoaded { stored: Some(stored()) });
+        t.process(Event::IdentityLoaded {
+            stored: Some(stored()),
+        });
         let mut status = status_fixture();
         status.rtt_ms = Some(40.0);
         t.process(Event::EngineStatus {
-            update: crate::StatusUpdate { version: 1, status: status.clone() },
+            update: crate::StatusUpdate {
+                version: 1,
+                status: status.clone(),
+            },
         });
         assert_eq!(
             t.view().status.as_ref().unwrap().rtt_ms,
@@ -1214,7 +1392,10 @@ mod tests {
             let mut fresh = status;
             fresh.rtt_ms = Some(42.0);
             core.process(Event::EngineStatus {
-                update: crate::StatusUpdate { version: 2, status: fresh },
+                update: crate::StatusUpdate {
+                    version: 2,
+                    status: fresh,
+                },
             });
         });
         let batch = t.core.next_batch(seen);
@@ -1240,8 +1421,14 @@ mod tests {
             desktop: "192.0.2.1:47165".parse().unwrap(),
             connected_endpoint: Some("192.0.2.1:47165".parse().unwrap()),
             desired: crate::Settings::default(),
-            microphone: crate::Direction { running: false, error: None },
-            listening: crate::Direction { running: false, error: None },
+            microphone: crate::Direction {
+                running: false,
+                error: None,
+            },
+            listening: crate::Direction {
+                running: false,
+                error: None,
+            },
             owner: None,
             ownership_generation: None,
             owned: false,

@@ -9,7 +9,9 @@ use std::str::FromStr;
 impl Subnet {
     /// Whether a tether subnet contains a socket address.
     pub fn contains_socket(&self, endpoint: SocketAddr) -> bool {
-        let IpAddr::V4(ip) = endpoint.ip() else { return false };
+        let IpAddr::V4(ip) = endpoint.ip() else {
+            return false;
+        };
         let value = u32::from(ip);
         let mask = if self.prefix == 0 {
             0
@@ -28,7 +30,9 @@ impl Subnet {
         }
         let mut value = 0u32;
         for octet in octets {
-            let Ok(octet) = octet.parse::<u8>() else { return false };
+            let Ok(octet) = octet.parse::<u8>() else {
+                return false;
+            };
             value = (value << 8) | u32::from(octet);
         }
         let mask = if self.prefix == 0 {
@@ -42,18 +46,16 @@ impl Subnet {
 
 /// The link the connected endpoint rides, as `ComputerCard` classified it.
 pub fn link_of(usb: &crate::ui::UsbView, endpoint: Option<String>) -> Link {
-    let Some(subnets) = &usb.subnets else { return Link::None };
+    let Some(subnets) = &usb.subnets else {
+        return Link::None;
+    };
     if subnets.is_empty() {
         return Link::Wifi;
     }
     let on_tether = endpoint
         .and_then(|endpoint| SocketAddr::from_str(&endpoint).ok())
         .is_some_and(|address| subnets.iter().any(|subnet| subnet.contains_socket(address)));
-    if on_tether {
-        Link::Usb
-    } else {
-        Link::Tethered
-    }
+    if on_tether { Link::Usb } else { Link::Tethered }
 }
 
 /// Puts endpoints that answer over USB first, as `UsbRoutes.prefer` did.
@@ -61,7 +63,11 @@ pub fn prefer(mut computers: Vec<Computer>, subnets: &[Subnet]) -> Vec<Computer>
     for computer in &mut computers {
         let mut endpoints = computer.endpoints.clone();
         endpoints.sort_by_key(|endpoint| {
-            if subnets.iter().any(|subnet| subnet.contains(endpoint)) { 0 } else { 1 }
+            if subnets.iter().any(|subnet| subnet.contains(endpoint)) {
+                0
+            } else {
+                1
+            }
         });
         endpoints.dedup();
         if let Some(endpoint) = endpoints.first() {
@@ -108,7 +114,10 @@ mod tests {
     fn tether_endpoints_sort_first() {
         let tether = subnet("192.168.42.10", 24);
         let ordered = prefer(
-            vec![computer("Studio", &["192.168.1.5:47165", "192.168.42.7:47165"])],
+            vec![computer(
+                "Studio",
+                &["192.168.1.5:47165", "192.168.42.7:47165"],
+            )],
             &[tether],
         );
         assert_eq!(ordered[0].endpoint, "192.168.42.7:47165");

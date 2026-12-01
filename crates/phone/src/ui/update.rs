@@ -721,7 +721,14 @@ fn publish(model: &mut Model, update: crate::StatusUpdate, effects: &mut Vec<Eff
     }
     model.session.pending = false;
     model.session.audio_pending = false;
-    model.session.error = None;
+    // The engine's standing verdict is the session's. Without adopting it
+    // here, a refusal the computer already explained never reaches the UI:
+    // the banner dies with the next status and the orb keeps spinning.
+    model.session.error = status.error.clone();
+    model.session.direction_errors = [
+        status.microphone.error.clone(),
+        status.listening.error.clone(),
+    ];
     let desired = status.desired.clone();
     model.settings = desired.clone();
     let has_audio = status.microphone.running || status.listening.running;

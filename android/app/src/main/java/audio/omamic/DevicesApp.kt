@@ -115,8 +115,13 @@ internal fun DevicesApp(
     }
     // The session failure, once per view: banners render inline, toasts snackbar,
     // dialogs wait for a decision. Quiet hides everything but while connected.
+    // A refusal the computer explained per direction is more specific than
+    // its generic verdict; prefer it for the banner. The listening direction
+    // speaks for itself in its card.
     val failure =
-        ui.session.error?.takeUnless { ui.quiet && !status.connected }
+        (ui.session.directionErrors[0]?.takeIf { it.kind != FailureKind.HIDDEN }
+            ?: ui.session.error)
+            ?.takeUnless { ui.quiet && !status.connected }
     var dialogFailure by remember { mutableStateOf<Failure?>(null) }
     val sessionFailure = view?.error
     val toastText = failure?.takeIf { it.kind == FailureKind.TOAST }?.text?.resolve()

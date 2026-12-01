@@ -18,6 +18,11 @@ use wasapi::{
     AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks, Direction, Handle,
     Role, SampleType, StreamMode, WaveFormat,
 };
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_DevNode_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL,
+    CR_BUFFER_SMALL, CR_SUCCESS,
+};
+use windows_sys::Win32::Devices::Properties::{DEVPROPTYPE, DEVPKEY_Device_Service};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
@@ -90,12 +95,81 @@ impl Drop for Com {
     }
 }
 
-/// Matches the adapter VB-CABLE's driver installs, not an endpoint name people
-/// can rename in Sound settings.
+/// Identifies VB-CABLE by the driver service of the adapter its endpoint
+/// hangs off, never by an endpoint name people can rename in Sound settings
+/// or a driver that decorates its own interface registration (VB-CABLE
+/// prefixes deduped installs: "2- VB-Audio Virtual Cable"). Every endpoint
+/// lives under a `SWD\MMDEVAPI\` device node whose parent is the adapter
+/// device; the adapter reports its driver service (`VBAudioVACMME` for
+/// VB-CABLE) as a device property.
 fn is_cable(device: &wasapi::Device) -> bool {
-    device
-        .get_interface_friendlyname()
-        .is_ok_and(|name| name == "VB-Audio Virtual Cable")
+    let Ok(id) = device.get_id() else {
+        return false;
+    };
+    let mut node_id: Vec<u16> = format!("SWD\\MMDEVAPI\\{id}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut node = 0;
+    // SAFETY: the node id buffer stays alive for the duration of the call.
+    let located = unsafe {
+        CM_Locate_DevNodeW(&mut node, node_id.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+    };
+    if located != CR_SUCCESS {
+        return false;
+    }
+    let mut parent = 0;
+    // SAFETY: parent is written by the call and is plain u32.
+    if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_SUCCESS {
+        return false;
+    }
+    adapter_service(parent) == Some("VBAudioVACMME".to_string())
+}
+
+/// Reads the driver service of an adapter device node. The property call
+/// rejects a null property type, so one is always supplied.
+fn adapter_service(node: u32) -> Option<String> {
+    let mut property_type: DEVPROPTYPE = 0;
+    let mut len = 0;
+    // SAFETY: len is written by the call; the other pointers are constants.
+    let sized = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_Service,
+            &mut property_type,
+            std::ptr::null_mut(),
+            &mut len,
+            0,
+        )
+    };
+    if sized != CR_BUFFER_SMALL || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let mut property_type: DEVPROPTYPE = 0;
+    // SAFETY: buf is sized to len and only read from after the call.
+    let filled = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_Service,
+            &mut property_type,
+            buf.as_mut_ptr(),
+            &mut len,
+            0,
+        )
+    };
+    if filled != CR_SUCCESS {
+        return None;
+    }
+    // SAFETY: len was set by the call above to the bytes written into buf,
+    // which holds that many bytes of UTF-16 data.
+    let units = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u16, len as usize / 2)
+    };
+    String::from_utf16_lossy(units)
+        .trim_end_matches('\0')
+        .to_string()
+        .into()
 }
 
 struct Render {

@@ -135,10 +135,25 @@ ignores it: it shows a connecting spinner for a microphone the computer has
 already said it does not have. The firewall hint is a guess that happens to
 be wrong here — the traffic path was fine, the mic device was not.
 
-**Status.** Open upstream, and not Windows-specific: any Linux machine
-without a mic route produces the same endless spinner. The phone should
-surface "the computer has no microphone" and stop. (Goal 5's "docs and UI
-match reality"; also a general protocol-consumer gap worth its own fix.)
+**Fix.** The desktop now reports the microphone's availability as a field on
+`DesktopRoutes` (`mic_available`), pushed over the control stream whenever it
+changes, and the phone acts on it in both directions. When the computer
+refuses `Start(Mic)` because the mic is missing, the phone stops asking and
+shows its existing "the computer has no virtual microphone" verdict instead
+of the spinner; the mic orb no longer sits on "Connecting…" for a question
+already answered. When the mic disappears mid-stream, the desktop stops the
+mic direction gracefully — the control plane and listening keep working,
+where a dropped session used to force a reconnect — and the phone stops its
+own encoder and records why.
+
+Verified with new tests on both ends: the desktop
+(`a_virtual_microphone_that_goes_away_stops_the_mic_not_the_session`) stops
+the mic, pushes the change and keeps answering, and the phone
+(`a_virtual_microphone_that_goes_away_stops_ours`) stops its encoder and
+surfaces the refusal.
+
+**Status.** Fixed locally, committed; open upstream. Not Windows-specific:
+any machine without a mic route gets the same clear message now.
 
 ## 6. The firewall hole is the user's job
 

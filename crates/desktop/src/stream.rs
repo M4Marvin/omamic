@@ -295,14 +295,17 @@ impl<'a> Streaming<'a> {
         self.reply(request_id, self.status()).await
     }
 
-    /// Only this loop changes the worker, so checking after each event
-    /// reports every change as it happens.
+    /// Only this loop changes the worker and the media plane owns the
+    /// microphone's availability, so checking after each event reports every
+    /// change as it happens.
     async fn publish_voice_runtime(&mut self) -> Result<()> {
         let state = self.voice_runtime();
-        if self.advertised.voice_runtime == state {
+        let mic = Some(self.ports.mic_available.load(Ordering::Acquire));
+        if self.advertised.voice_runtime == state && self.advertised.mic_available == mic {
             return Ok(());
         }
         self.advertised.voice_runtime = state;
+        self.advertised.mic_available = mic;
         self.advertised.voice = self.ports.voice;
         self.advertised.revision = self.ports.revision;
         self.advertised.effective = Some(self.ports.route.clone());
@@ -790,7 +793,13 @@ impl<'a> Streaming<'a> {
 
     async fn audio_ready(&mut self) -> Result<()> {
         if self.receiver.is_some() && !self.ports.mic_available.load(Ordering::Acquire) {
-            return Err("Virtual microphone endpoint disconnected".into());
+            // The virtual microphone vanished mid-stream. Stop the mic
+            // direction instead of tearing the whole session down: the
+            // control plane and listening keep working, and the next loop
+            // pass pushes the availability change so the phone can say why.
+            warning!("virtual microphone unavailable; stopping the microphone");
+            self.stop(Stream::Mic).await?;
+            return Ok(());
         }
         self.fill_demand().await?;
         self.send_capture().await
@@ -1398,6 +1407,60 @@ mod tests {
         assert_eq!(gone.effective, Some(headphones_route()));
         control.write(&Record::new(3, Message::GetState {})).await?;
         assert!(listening(&reply(&mut control, 3).await?));
+        Ok(())
+    }
+
+    /// The virtual microphone going away mid-stream must stop the mic
+    /// direction and tell the phone, not end the session.
+    #[tokio::test]
+    async fn a_virtual_microphone_that_goes_away_stops_the_mic_not_the_session() -> Result<()> {
+        let (mic, mut heard) = omamic_core::pcm::channel();
+        let (_, demand) = rtrb::RingBuffer::new(8);
+        let mut ports = ports(answering_audio_thread())?;
+        let wake = ports.wake.clone();
+        let mic_available = Arc::clone(&ports.mic_available);
+        ports.mic = mic;
+        ports.demand = demand;
+        let (_client, mut control) = phone(ports).await?;
+        control
+            .write(&Record::new(
+                1,
+                Message::Start(Config {
+                    stream: Stream::Mic,
+                    epoch: NonZeroU32::MIN,
+                }),
+            ))
+            .await?;
+        let started = tokio::time::timeout(Duration::from_secs(5), control.read()).await??;
+        assert!(matches!(started.message, Message::Status { .. }));
+        mic_available.store(false, Ordering::Release);
+        wake.signal();
+        // Start also pushed the voice state, so read pushes until the
+        // availability change arrives.
+        loop {
+            let Message::Capabilities {
+                desktop: Some(desktop),
+            } = pushed(&mut control).await?
+            else {
+                return Err("expected the availability push".into());
+            };
+            if desktop.mic_available == Some(false) {
+                break;
+            }
+        }
+        // the control plane still answers
+        control.write(&Record::new(2, Message::GetState {})).await?;
+        let answer = tokio::time::timeout(Duration::from_secs(5), control.read()).await??;
+        assert!(matches!(
+            answer.message,
+            Message::Status {
+                running: [None, _],
+                ..
+            }
+        ));
+        // and the mic ring is no longer fed
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(heard.render(&mut [0u8; 480 * 4].map(|_| 0)), 0);
         Ok(())
     }
 

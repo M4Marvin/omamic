@@ -634,6 +634,7 @@ pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
     }
     DesktopRoutes {
         voice_runtime: None,
+        mic_available: Some(ports.mic_available.load(Ordering::Acquire)),
         platform: crate::audio::PLATFORM.into(),
         name: computer_name(),
         endpoints,

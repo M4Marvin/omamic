@@ -131,6 +131,7 @@ struct Endpoint {
 #[uniffi::remote(Record)]
 struct DesktopRoutes {
     voice_runtime: Option<VoiceRuntime>,
+    mic_available: Option<bool>,
     platform: String,
     name: String,
     endpoints: Vec<Endpoint>,

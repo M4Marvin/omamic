@@ -621,6 +621,9 @@ struct Connected {
     generation: u64,
     owned: bool,
     capture_lost: bool,
+    /// The computer says the virtual microphone is gone while we are
+    /// sending ours; handled once this event loop pass ends.
+    mic_lost: bool,
 }
 type Handoff = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<Connected>>>>>;
 impl Drop for Connected {
@@ -660,14 +663,33 @@ impl Connected {
         });
         self.refresh_routes().await
     }
+
+    /// The computer says its virtual microphone is gone; stop ours and say
+    /// why, with the connection still up for listening and retries.
+    async fn stop_microphone(&mut self) -> Result<()> {
+        let mut remaining = self.media.settings.clone();
+        remaining.mic = false;
+        self.apply(&remaining).await?;
+        self.direction_errors[0] = Some(Failure::ComputerRefused {
+            reason: Code::RouteConflict,
+        });
+        self.refresh_routes().await
+    }
     fn pushed(&mut self, message: Message) -> Result<()> {
         match message {
             Message::Capabilities {
                 desktop: Some(desktop),
                 ..
             } => {
+                let mic_gone = desktop.mic_available == Some(false)
+                    && self.media.encoder.is_some()
+                    && !self
+                        .desktop
+                        .as_ref()
+                        .is_some_and(|d| d.mic_available == Some(false));
                 self.revision = desktop.revision;
                 self.desktop = Some(desktop);
+                self.mic_lost |= mic_gone;
             }
             Message::Error {
                 code: Code::RouteConflict,
@@ -1096,6 +1118,7 @@ async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connec
         generation: 0,
         owned: false,
         capture_lost: false,
+        mic_lost: false,
         media: Box::new(Media::new(connection, rms.clone())),
     });
     match c.rpc(Message::GetState {}).await? {
@@ -1707,6 +1730,12 @@ async fn run(
         {
             supervisor.connection_failed(error).await;
         }
+        if let Some(c) = supervisor.connected.as_mut()
+            && std::mem::take(&mut c.mic_lost)
+            && let Err(error) = c.stop_microphone().await
+        {
+            supervisor.connection_failed(error).await;
+        }
         supervisor.check_audio_devices().await;
         published.offer(supervisor.status());
     }
@@ -1811,6 +1840,121 @@ mod tests {
         supervisor.handed_off(result).await;
         assert_eq!(remote(&supervisor), Some(usb));
         assert!(supervisor.handoff.is_none() && supervisor.error.is_none());
+        Ok(())
+    }
+
+    /// A desktop whose virtual microphone went away mid-stream: the push
+    /// must stop our mic direction and say why, with the connection still up.
+    fn routes_without_mic() -> DesktopRoutes {
+        DesktopRoutes {
+            voice_runtime: None,
+            mic_available: None,
+            platform: "Windows".into(),
+            name: "PC".into(),
+            endpoints: Vec::new(),
+            effective: None,
+            resolved: None,
+            revision: 0,
+            voice: VoiceSettings::default(),
+            suppression_algorithms: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_virtual_microphone_that_goes_away_stops_ours() -> Result<()> {
+        let desktop = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
+        let phone = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
+        let server = transport::server_endpoint(
+            transport::server(
+                desktop.cert.der().to_vec(),
+                desktop.signing_key.serialize_der(),
+            )?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let identity = Identity {
+            desktop: desktop.cert.der().to_vec(),
+            certificate: phone.cert.der().to_vec(),
+            private_key: phone.signing_key.serialize_der(),
+            endpoint: server.local_addr()?,
+        };
+        tokio::spawn(async move {
+            let connection = server.accept().await.ok_or("no phone")?.await?;
+            let mut control = Control::new(connection.accept_bi().await?);
+            loop {
+                let request = control.read().await?;
+                let reply = match request.message {
+                    Message::GetState {} => Message::Status {
+                        revision: 0,
+                        running: [None, None],
+                    },
+                    Message::GetOwnership {} => Message::Ownership {
+                        generation: 0,
+                        owner: None,
+                        owned: false,
+                    },
+                    Message::Capabilities { .. } => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Message::Capabilities { desktop: None }
+                    }
+                    Message::Start(mic) => {
+                        // Reply first: the push must land after the reply, as
+                        // it does from a real desktop that reports the mic
+                        // gone some time after accepting the start.
+                        control
+                            .write(&Record::new(
+                                request.request_id,
+                                Message::Status {
+                                    revision: 0,
+                                    running: [Some(mic), None],
+                                },
+                            ))
+                            .await?;
+                        control
+                            .write(&Record::new(
+                                0,
+                                Message::Capabilities {
+                                    desktop: Some(DesktopRoutes {
+                                        mic_available: Some(false),
+                                        ..routes_without_mic()
+                                    }),
+                                },
+                            ))
+                            .await?;
+                        continue;
+                    }
+                    Message::Stop { .. } => Message::Status {
+                        revision: 0,
+                        running: [None, None],
+                    },
+                    _ => {
+                        return Err::<(), transport::Error>("unexpected request".into());
+                    }
+                };
+                control
+                    .write(&Record::new(request.request_id, reply))
+                    .await?;
+            }
+        });
+        let mut connected = connect(&identity, &Arc::default()).await?;
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+        let started = connected.rpc(Message::Start(config)).await?;
+        assert!(matches!(started, Message::Status { .. }));
+        connected.media.encoder = Some(Encoder::try_new(config)?);
+        connected.event().await?;
+        assert!(connected.mic_lost, "the push must flag the mic as lost");
+        // what the engine loop does with the flag
+        assert!(std::mem::take(&mut connected.mic_lost));
+        connected.stop_microphone().await?;
+        assert!(connected.media.encoder.is_none());
+        assert_eq!(
+            connected.direction_errors[0],
+            Some(Failure::ComputerRefused {
+                reason: Code::RouteConflict
+            })
+        );
         Ok(())
     }
 

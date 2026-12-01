@@ -67,7 +67,12 @@ internal fun MicHero(
     val muted = settings.mic && settings.muted
     val live = settings.mic && running && !settings.muted
     val inUse = status.inUse && !running
-    val pending = settings.mic && !running && !inUse
+    // A refused mic is a question answered, not one still in flight: show
+    // the orb at rest and let the banner explain, instead of "Connecting…".
+    val refused =
+        settings.mic && !running && !inUse &&
+            (status.error(0)?.takeIf { it.kind != FailureKind.HIDDEN } != null)
+    val pending = settings.mic && !running && !inUse && !refused
     val takeover = status.generation.takeIf { status.inUse }
     val waiting = !available
     var takeOver by remember { mutableStateOf(false) }

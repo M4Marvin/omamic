@@ -1208,6 +1208,7 @@ mod tests {
         let mut status = status_fixture();
         let mut routes = crate::DesktopRoutes {
             voice_runtime: None,
+            mic_available: Some(true),
             platform: "linux".into(),
             name: "Studio".into(),
             endpoints: vec![],

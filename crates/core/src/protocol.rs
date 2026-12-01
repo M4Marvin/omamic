@@ -270,6 +270,12 @@ impl Endpoint {
 pub struct DesktopRoutes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_runtime: Option<VoiceRuntime>,
+    /// Whether the desktop can run the virtual microphone. `None` from an
+    /// older desktop that does not report it; the desktop pushes an update
+    /// whenever this changes, so the phone can say why the mic won't start
+    /// instead of waiting for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_available: Option<bool>,
     #[serde(deserialize_with = "bounds::text::<_, 32>")]
     pub platform: String,
     #[serde(deserialize_with = "bounds::text::<_, 256>")]
@@ -523,6 +529,7 @@ mod tests {
             Message::Capabilities {
                 desktop: Some(DesktopRoutes {
                     voice_runtime: None,
+                    mic_available: Some(true),
                     platform: "Linux".into(),
                     name: "Studio".into(),
                     endpoints: vec![Endpoint {
@@ -538,7 +545,7 @@ mod tests {
             },
         );
         let wire = record.encode().unwrap();
-        assert_eq!(&wire[4..], br#"{"version":1,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","auto_level":false,"eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
+        assert_eq!(&wire[4..], br#"{"version":1,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"mic_available":true,"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","auto_level":false,"eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
         assert!(Record::decode(&wire[4..]).is_ok());
         let mut oversized: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
         oversized["message"]["payload"]["desktop"]["endpoints"] = serde_json::json!(vec![
@@ -562,6 +569,7 @@ mod tests {
             Message::Capabilities {
                 desktop: Some(DesktopRoutes {
                     voice_runtime: None,
+                    mic_available: Some(true),
                     platform: "Windows".into(),
                     name: "PC".into(),
                     endpoints: vec![named(""), long, wide],

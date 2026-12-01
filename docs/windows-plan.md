@@ -25,7 +25,7 @@ Because it is a brand-new root-enumerated WaveRT audio device with no locked leg
 * **Code Signing (Two Distinct Tiers):**
 * **Installer & App (`.exe`):** Apply to **SignPath Foundation** (free for GPL-3.0 projects). This gives you OV-level signing in GitHub Actions to eliminate SmartScreen warnings.
 * **Kernel Driver (`.sys`):** Windows 10/11 requires **Microsoft WHQL attestation signing** for kernel-mode drivers, which requires an EV code-signing certificate to register for the Windows Hardware Developer Program (free OSS certs like SignPath/Certum do not cover kernel drivers).
-* **Practical rollout:** Once WHQL-signed by Microsoft, the `.sys`/`.cat` signature does not expire for loading on Windows 10/11—so you only need to sign the driver when the driver itself changes, not on every `omamic` app release. Until you complete WHQL attestation, keep VB-CABLE as a fallback detected by PnP hardware ID (`VBAudioVACWDM`), never by display name (`is_cable()`).
+* **Practical rollout:** Once WHQL-signed by Microsoft, the `.sys`/`.cat` signature does not expire for loading on Windows 10/11—so you only need to sign the driver when the driver itself changes, not on every `omamic` app release. Until you complete WHQL attestation, keep VB-CABLE as a fallback detected by PnP hardware ID (`VBAudioVACMME`), never by display name (`is_cable()`).
 
 
 
@@ -89,7 +89,7 @@ Refactor into a `Check` trait (`Pass | Warn(msg) | Fail { cause, fix }`) split i
 
 * **Tray / Service running:** Named mutex / IPC ping.
 * **Autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\omamic`.
-* **Virtual Mic Health:** Query `CM_Get_Device_ID_List` + `DEVPKEY_Device_ProblemCode` for `ROOT\omamic_vad` (and `VBAudioVACWDM` fallback) + WASAPI `DEVICE_STATE_ACTIVE`. Explicitly catches **Code 10** and disabled endpoints.
+* **Virtual Mic Health:** Query `CM_Get_Device_ID_List` + `DEVPKEY_Device_ProblemCode` for `ROOT\omamic_vad` (and `VBAudioVACMME` fallback) + WASAPI `DEVICE_STATE_ACTIVE`. Explicitly catches **Code 10** and disabled endpoints.
 * **Firewall Rule:** Read-only `HNetCfg.FwPolicy2` check for UDP `47165`.
 * **Network Profile:** `INetworkListManager` check—warns if active Wi-Fi is `Public`.
 * **Clock Skew:** Non-blocking warning if paired peer clock differs by `> 60s`.

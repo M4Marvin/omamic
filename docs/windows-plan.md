@@ -19,6 +19,30 @@ Because it is a brand-new root-enumerated WaveRT audio device with no locked leg
 
 * **Clean uninstall (also zero-reboot):** Call `SetupDiCallClassInstaller(DIF_REMOVE, ...)` on `ROOT\omamic_vad` followed by `pnputil /delete-driver <oemXX.inf> /force`. This also prevents the **Code 10 ghost device** bug you hit with VB-CABLE.
 
+**Validated on the machine (December 2026).** The helper exists as
+`omamic-drvinst` (`crates/desktop/src/bin/omamic-drvinst.rs`), driving
+windows-sys directly, with `install`, `bind` and `remove` commands. Two
+corrections to the sequence above came out of driving it for real:
+
+1. **`DICD_GENERATE_ID` is rejected here** (`0xE0000205`): this system wants
+an explicit full instance id, so the helper probes `CM_Locate_DevNodeW`
+for the lowest free number under `ROOT\MEDIA\` and creates exactly that
+with creation flags 0. The bind still completes live:
+`UpdateDriverForPlugAndPlayDevicesW` returned with *no reboot required*
+and Windows Sound gained the endpoints within seconds.
+2. **Bind from the driver store, not a loose INF.** A bare
+`vbMmeCable64_win10.inf` (no `.cat` beside it) fails staging ("the system
+cannot find the file specified" from `pnputil`); the signed package
+already in the Driver Store (`C:\Windows\INF\oem44.inf`) binds fine.
+`install` should therefore prefer a store INF, and the device-id reminder:
+VB-CABLE's hardware id is `VBAudioVACWDM` while its driver **service** is
+`VBAudioVACMME` — both names are right, they are just different keys.
+
+A full removal → install → live round trip was verified on this machine:
+remove the cable (the phone showed "the computer has no virtual
+microphone" instead of hanging), recreate it with the helper, and the
+phone's microphone came back `LIVE · 48 kHz · 13 ms` with no reboot.
+
 ### 2. Driver Architecture & Signing Reality
 
 * **The Driver:** Base `omamic-vad.sys` on Microsoft's `SysVAD` WaveRT sample (stripped down to a single capture endpoint: `omamic Microphone`, 48 kHz, 32-bit float). `omamic.exe` feeds processed PCM frames into it via a lock-free shared-memory ring buffer or `DeviceIoControl`.

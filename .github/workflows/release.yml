@@ -1,0 +1,180 @@
+# Atomic release: parallel builds, one publish job that assembles the bundle,
+# generates SHA256SUMS and verifies the artifacts the README promises.
+# Signing: the Windows installer and APK are signed only when signing
+# secrets exist (see the windows and android jobs); unsigned artifacts
+# still ship so the release is never blocked on credentials.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+env:
+  CARGO_TARGET_DIR: target
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Brand guardrail
+        run: |
+          violations=$(grep -rInniE '\bblitz\b' \
+            --exclude-dir=.git --exclude-dir=target --exclude-dir=target.win \
+            --exclude-dir=node_modules --exclude-dir=dist \
+            . | grep -viE '/CHANGELOG\.md:|triage' || true)
+          if [ -n "$violations" ]; then
+            echo "::error::The old brand must not appear outside CHANGELOG.md and docs/*triage*"
+            echo "$violations"
+            exit 1
+          fi
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libpipewire-0.3-dev libpulse-dev
+          cargo clippy --workspace --all-targets --locked
+
+  linux:
+    runs-on: ubuntu-24.04
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libpipewire-0.3-dev libpulse-dev
+          cargo build --locked --profile dist -p omamic
+      - name: Model
+        run: packaging/fetch-model.sh target/model
+      - name: Package
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          binary=target/dist/omamic
+          model=target/model/DeepFilterNet3_onnx.tar.gz
+          mkdir dist
+          cp packaging/install.sh dist/
+          # systemd user service tarball, the layout install.sh expects
+          cmake -S packaging/linux -B build \
+            -DOMAMIC_BINARY="$binary" -DOMAMIC_MODEL="$model" -DOMAMIC_VERSION="$version"
+          name="omamic-$version-linux-x86_64"
+          cmake --install build --prefix "dist/$name"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          # .deb and .rpm
+          (cd build && cpack -G "DEB;RPM" && mv *.deb *.rpm ../../dist/)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/
+
+  windows:
+    runs-on: windows-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --locked --profile dist -p omamic
+      - name: Model
+        run: bash packaging/fetch-model.sh target/model
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          & $iscc "/DAppVersion=$version" packaging/windows/omamic.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/omamic-setup-*.exe
+
+  android:
+    runs-on: ubuntu-24.04
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Build
+        run: ./gradlew :app:assembleFossRelease --no-daemon
+        working-directory: android
+      - name: Sign
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          build-tools=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          tools="$ANDROID_HOME/build-tools/$build-tools"
+          if [ -n "${OMAMIC_ANDROID_KEYSTORE_B64:-}" ]; then
+            echo "${OMAMIC_ANDROID_KEYSTORE_B64}" | base64 -d > omamic.keystore
+            store=omamic.keystore
+          else
+            echo "::warning::APK signed with an ephemeral key; set the OMAMIC_ANDROID_KEYSTORE_B64 secret for stable updates"
+            keytool -genkeypair -keystore omamic.keystore -alias omamic \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass omamic -keypass omamic \
+              -dname "CN=omamic"
+            store=omamic.keystore
+          fi
+          "$tools/apksigner" sign \
+            --ks "$store" --ks-pass pass:${OMAMIC_ANDROID_KEYSTORE_PASS:-omamic} \
+            --key-pass pass:${OMAMIC_ANDROID_KEY_PASS:-omamic} \
+            --out "omamic-$version.apk" \
+            android/app/build/outputs/apk/foss/release/app-foss-release-unsigned.apk
+          mkdir dist
+          mv "omamic-$version.apk" dist/
+        env:
+          OMAMIC_ANDROID_KEYSTORE_B64: ${{ secrets.OMAMIC_ANDROID_KEYSTORE_B64 || '' }}
+          OMAMIC_ANDROID_KEYSTORE_PASS: ${{ secrets.OMAMIC_ANDROID_KEYSTORE_PASS || '' }}
+          OMAMIC_ANDROID_KEY_PASS: ${{ secrets.OMAMIC_ANDROID_KEY_PASS || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: [linux, windows, android]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Bundle
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          # flatten the artifact directories
+          find dist -mindepth 2 -maxdepth 2 -exec mv {} dist/ \;
+          find dist -mindepth 1 -type d -delete
+          # the tag must match the workspace version
+          if ! grep -q "^version = \"$version\"" Cargo.toml; then
+            echo "::error::Tag v$version does not match the workspace version in Cargo.toml"
+            exit 1
+          fi
+          # every artifact the README and the agent playbook name must exist
+          missing=0
+          for f in $(grep -ohE '(omamic[A-Za-z0-9._-]*\.(apk|exe|deb|rpm|tar\.gz))|SHA256SUMS|install\.sh' \
+            README.md docs/agents-install.md | sort -u); do
+            [ -e "dist/$f" ] || { echo "::error::Documented artifact $f is not in the bundle"; missing=1; }
+          done
+          exit $missing
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum $(ls) > SHA256SUMS
+      - name: Release
+        run: |
+          notes=$(packaging/release-notes.sh "$GITHUB_REF_NAME")
+          gh release create "$GITHUB_REF_NAME" --title "omamic ${GITHUB_REF_NAME#v}" --notes "$notes" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

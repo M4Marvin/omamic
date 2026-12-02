@@ -1,0 +1,17 @@
+; MakeCab directive file for Microsoft Partner Center Attestation Signing
+.OPTION EXPLICIT
+.Set CabinetNameTemplate=omamic-vad.cab
+.Set DiskDirectoryTemplate=dist
+.Set CompressionType=MSZIP
+.Set Cabinet=on
+.Set Compress=on
+.Set CabinetFileCountThreshold=0
+.Set FolderFileCountThreshold=0
+.Set FolderSizeThreshold=0
+.Set MaxCabinetSize=0
+.Set MaxDiskFileCount=0
+.Set MaxDiskSize=0
+
+dist\omamic-vad.sys
+dist\omamic-vad.inf
+dist\omamic-vad.pdb

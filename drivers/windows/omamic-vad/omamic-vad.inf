@@ -1,0 +1,99 @@
+;
+; omamic-vad.inf — Virtual Microphone WaveRT Driver (single capture endpoint)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/03/2026,0.5.0.0
+CatalogFile = omamic-vad.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+omamic-vad.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%MfgName% = Standard,NTamd64.10.0...17763
+
+[Standard.NTamd64.10.0...17763]
+%DeviceDesc% = OmamicVad, ROOT\omamic_vad
+
+[OmamicVad.NT]
+Include     = ks.inf,wdmaudio.inf
+Needs       = KS.Registration,WDMAUDIO.Registration
+CopyFiles   = OmamicVad.CopyFiles
+AddReg      = OmamicVad.AddReg
+
+[OmamicVad.CopyFiles]
+omamic-vad.sys
+
+[OmamicVad.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,     %KSNAME_WaveMic%, OmamicVad.WaveMic.Interface
+AddInterface = %KSCATEGORY_CAPTURE%,   %KSNAME_WaveMic%, OmamicVad.WaveMic.Interface
+AddInterface = %KSCATEGORY_REALTIME%,  %KSNAME_WaveMic%, OmamicVad.WaveMic.Interface
+AddInterface = %KSCATEGORY_AUDIO%,     %KSNAME_TopoMic%, OmamicVad.TopoMic.Interface
+AddInterface = %KSCATEGORY_TOPOLOGY%,  %KSNAME_TopoMic%, OmamicVad.TopoMic.Interface
+
+[OmamicVad.WaveMic.Interface]
+AddReg = OmamicVad.WaveMic.AddReg
+
+[OmamicVad.WaveMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%EndpointName%
+
+[OmamicVad.TopoMic.Interface]
+AddReg = OmamicVad.TopoMic.AddReg
+
+[OmamicVad.TopoMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopoName%
+
+[OmamicVad.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,redbook"
+HKR,,Driver,,omamic-vad.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%DeviceDesc%
+
+[OmamicVad.NT.HW]
+AddReg = OmamicVad.Security.AddReg
+
+[OmamicVad.Security.AddReg]
+; Allow Interactive Users (unprivileged omamic.exe) read/write access to GUID_OMAMIC_VAD_INTERFACE.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[OmamicVad.NT.Services]
+AddService = omamic_vad, 0x00000002, OmamicVad.ServiceInstall
+
+[OmamicVad.ServiceInstall]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\omamic-vad.sys
+
+[Strings]
+ProviderName        = "omamic"
+MfgName             = "omamic"
+DiskName            = "omamic Virtual Microphone Installation Disk"
+DeviceDesc          = "omamic Virtual Microphone"
+ServiceDesc         = "omamic Virtual Microphone Driver"
+EndpointName        = "omamic Microphone"
+TopoName            = "omamic Microphone Topology"
+Proxy.CLSID         = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_CAPTURE  = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSNAME_WaveMic      = "WaveMic"
+KSNAME_TopoMic      = "TopologyMic"

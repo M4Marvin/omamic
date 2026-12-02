@@ -1403,14 +1403,9 @@ dependencies = [
  "quinn",
  "rcgen",
  "rtrb",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
- "tract-core",
- "tract-hir",
- "tract-onnx",
- "tract-pulse",
  "wasapi",
  "windows",
  "windows-core",
@@ -1437,6 +1432,13 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+]
+
+[[package]]
+name = "omamic-drvinst"
+version = "0.5.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

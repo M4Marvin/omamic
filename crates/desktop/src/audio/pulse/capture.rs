@@ -59,6 +59,7 @@ pub struct Capture {
     /// would send the phone's voice back to its speaker.
     muted: Rc<Cell<bool>>,
     fault: Arc<AtomicBool>,
+    gap: Arc<AtomicBool>,
     resolved: tokio::sync::watch::Sender<Option<String>>,
 }
 
@@ -91,6 +92,7 @@ impl Capture {
             follows,
             muted: Rc::default(),
             fault: Arc::default(),
+            gap: Arc::new(AtomicBool::new(false)),
             resolved,
         };
         let opened = capture.connect(server, &device, wake).and_then(|samples| {
@@ -125,6 +127,7 @@ impl Capture {
         let (mut producer, consumer) = rtrb::RingBuffer::new(CAPACITY);
         let reader = Rc::downgrade(&self.stream);
         let muted = self.muted.clone();
+        let gap = self.gap.clone();
         let fault_wake = wake.clone();
         let mut stream = self.stream.borrow_mut();
         stream.set_read_callback(Some(Box::new(move |_| {
@@ -138,7 +141,11 @@ impl Capture {
                     PeekResult::Empty => break,
                     PeekResult::Data(bytes) if !muted.get() => {
                         for frame in crate::audio::stereo(bytes) {
-                            if producer.push(Captured::new(frame, at)).is_err() {
+                            if producer
+                                .push(Captured::new(frame, at, gap.clone()))
+                                .is_err()
+                            {
+                                gap.store(true, Ordering::Release);
                                 break;
                             }
                         }

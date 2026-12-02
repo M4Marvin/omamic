@@ -1,8 +1,13 @@
 use super::suppression;
 use crate::log::warning;
 use omamic_core::protocol::{FRAME, InputSensitivity, VoiceSettings};
+use omamic_core::wake::{Wake, WakeListener};
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -322,9 +327,8 @@ impl Biquad {
     }
 }
 
-pub(super) struct Pipeline {
+pub(super) struct Effects {
     high_pass: Biquad,
-    noise: suppression::Processor,
     eq: [Biquad; 3],
     level: Level,
     gate: Gate,
@@ -342,7 +346,7 @@ fn equalizer(db: [i8; 3]) -> [Biquad; 3] {
         Biquad::high_shelf(5000.0, db[2]),
     ]
 }
-impl Pipeline {
+impl Effects {
     fn configure(&mut self, settings: VoiceSettings) {
         if settings.eq_db != self.settings.eq_db {
             self.eq_target = equalizer(settings.eq_db);
@@ -354,32 +358,33 @@ impl Pipeline {
         }
         self.settings = settings;
     }
-    pub(super) fn reset(&mut self, settings: VoiceSettings) -> Result<()> {
+    fn reset(&mut self, settings: VoiceSettings) {
         self.settings = settings;
         self.settling = 0;
         self.high_pass = Biquad::high_pass(HIGH_PASS_HZ);
         self.eq_target = equalizer(settings.eq_db);
-        self.noise.reset(settings.suppression)?;
         self.eq = equalizer(settings.eq_db);
         self.level = Level::new(settings.auto_level);
         self.gate = Gate::default();
         self.previous_input = [0.0; FRAME];
-        Ok(())
     }
-    pub(super) fn try_new(settings: VoiceSettings) -> Result<Self> {
-        Ok(Self {
+    fn try_new(settings: VoiceSettings) -> Self {
+        Self {
             settings,
             settling: 0,
             high_pass: Biquad::high_pass(HIGH_PASS_HZ),
             eq_target: equalizer(settings.eq_db),
-            noise: suppression::Processor::try_new(settings.suppression)?,
             eq: equalizer(settings.eq_db),
             level: Level::new(settings.auto_level),
             gate: Gate::default(),
             previous_input: [0.0; FRAME],
-        })
+        }
     }
-    pub(super) fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+    fn process_with(
+        &mut self,
+        samples: &mut [f32; FRAME],
+        noise: impl FnOnce(&mut [f32; FRAME]) -> Result<()>,
+    ) -> Result<()> {
         if samples.iter().any(|s| !s.is_finite() || s.abs() > 16.0) {
             return Err("Invalid microphone PCM".into());
         }
@@ -398,7 +403,7 @@ impl Pipeline {
         } else {
             0.0
         };
-        self.noise.process(samples)?;
+        noise(samples)?;
         if self.settling == 0 && self.settings.eq_db == [0; 3] {
             self.eq.iter_mut().for_each(|filter| filter.z = [0.0; 2]);
         } else {
@@ -433,12 +438,85 @@ impl Pipeline {
     }
 }
 
+/// Full pipeline used only by the DeepFilterNet thread.
+pub(super) struct Pipeline {
+    effects: Effects,
+    noise: suppression::Processor,
+}
+impl std::ops::Deref for Pipeline {
+    type Target = Effects;
+    fn deref(&self) -> &Self::Target {
+        &self.effects
+    }
+}
+impl std::ops::DerefMut for Pipeline {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.effects
+    }
+}
+impl Pipeline {
+    pub(super) fn try_new(settings: VoiceSettings) -> Result<Self> {
+        Ok(Self {
+            effects: Effects::try_new(settings),
+            noise: suppression::Processor::try_new(settings.suppression)?,
+        })
+    }
+    pub(super) fn reset(&mut self, settings: VoiceSettings) -> Result<()> {
+        self.effects.reset(settings);
+        self.noise.reset(settings.suppression)
+    }
+    pub(super) fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+        let effects = &mut self.effects;
+        let noise = &mut self.noise;
+        effects.process_with(samples, |samples| noise.process(samples))
+    }
+}
+
+/// Send pipeline kept directly on the decode task. It has no thread-affine
+/// Tract state, so non-DFN effects never cross a thread boundary.
+struct InlinePipeline {
+    effects: Effects,
+    noise: suppression::InlineProcessor,
+}
+impl std::ops::Deref for InlinePipeline {
+    type Target = Effects;
+    fn deref(&self) -> &Self::Target {
+        &self.effects
+    }
+}
+impl std::ops::DerefMut for InlinePipeline {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.effects
+    }
+}
+impl InlinePipeline {
+    fn try_new(settings: VoiceSettings) -> Result<Self> {
+        Ok(Self {
+            effects: Effects::try_new(settings),
+            noise: suppression::InlineProcessor::try_new(settings.suppression)?,
+        })
+    }
+    fn reset(&mut self, settings: VoiceSettings) -> Result<()> {
+        self.effects.reset(settings);
+        self.noise.reset(settings.suppression)
+    }
+    fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+        let effects = &mut self.effects;
+        let noise = &mut self.noise;
+        effects.process_with(samples, |samples| noise.process(samples))
+    }
+}
+
 struct Job {
     settings: VoiceSettings,
     generation: u64,
     at: Instant,
     samples: [f32; FRAME],
-    reply: tokio::sync::oneshot::Sender<Result<([f32; FRAME], Level)>>,
+}
+#[derive(Clone)]
+struct Reply {
+    generation: u64,
+    result: Result<([f32; FRAME], Level)>,
 }
 
 /// The pipeline on its own thread, and what it knows about the jobs so far.
@@ -496,12 +574,37 @@ impl Voice {
         Ok(self.pipeline.level)
     }
 }
+
+const VOICE_RING: usize = 8;
+
+struct Background {
+    input: rtrb::Producer<Job>,
+    output: rtrb::Consumer<Reply>,
+    thread: Option<thread::JoinHandle<()>>,
+    wake: Wake,
+    desired_generation: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+impl Background {
+    fn alive(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+enum Engine {
+    Inline(Box<InlinePipeline>),
+    Background(Background),
+}
+
 pub struct Worker {
     settings: VoiceSettings,
     history: VecDeque<[f32; FRAME]>,
-    tx: Option<mpsc::SyncSender<Job>>,
-    thread: Option<thread::JoinHandle<()>>,
+    engine: Engine,
     generation: u64,
+    /// Generation last applied to the inline pipeline.
+    applied_generation: u64,
     disabled: bool,
     retry_at: Instant,
     retry_attempt: u32,
@@ -509,6 +612,8 @@ pub struct Worker {
     level: Option<Level>,
     last_output: Option<f32>,
     transition: bool,
+    warmed_at: Option<Instant>,
+    wake_listener: Option<WakeListener>,
 }
 impl Worker {
     /// Call from spawn_blocking before acknowledging a new microphone epoch.
@@ -548,7 +653,7 @@ impl Worker {
     }
     pub fn configure(&mut self, settings: VoiceSettings) {
         if self.settings.enabled() != settings.enabled() {
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
             self.level = None;
             self.transition = true;
         }
@@ -566,37 +671,24 @@ impl Worker {
         previous_level: Option<(f32, f32)>,
     ) -> Result<Self> {
         let retained_history = history.clone();
-        let (tx, input) = mpsc::sync_channel::<Job>(1);
-        let (ready, initialized) = mpsc::sync_channel(1);
-        let thread = thread::Builder::new()
-            .name("omamic-voice".into())
-            .spawn(move || {
-                // Tract owns thread-local inference state. Build and use it on
-                // this worker rather than asserting Send for upstream objects.
-                let mut voice = match Voice::warm(settings, history, previous_level) {
-                    Ok(voice) => voice,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                };
-                let _ = ready.send(Ok(()));
-                while let Ok(mut job) = input.recv() {
-                    let result = voice.answer(&mut job).map(|level| (job.samples, level));
-                    let _ = job.reply.send(result);
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        if let Err(error) = initialized.recv().map_err(|e| e.to_string())? {
-            let _ = thread.join();
-            return Err(error);
+        let warmed_at = (!history.is_empty()).then(Instant::now);
+        if settings.suppression == omamic_core::protocol::Suppression::DeepFilterNet {
+            return Self::warm_background(settings, history, previous_level, retained_history);
+        }
+        let mut pipeline = InlinePipeline::try_new(settings)?;
+        for mut frame in history {
+            pipeline.process(&mut frame)?;
+        }
+        if let Some((gain_db, limiter)) = previous_level {
+            pipeline.level.gain_db = gain_db;
+            pipeline.level.limiter = limiter;
         }
         Ok(Self {
             settings,
             history: retained_history,
-            tx: Some(tx),
-            thread: Some(thread),
+            engine: Engine::Inline(Box::new(pipeline)),
             generation: 0,
+            applied_generation: 0,
             disabled: false,
             retry_at: Instant::now(),
             retry_attempt: 0,
@@ -611,13 +703,127 @@ impl Worker {
                 limiter,
                 inactive_frames: 0,
             }),
+            warmed_at,
+            wake_listener: None,
         })
+    }
+    fn warm_background(
+        settings: VoiceSettings,
+        history: VecDeque<[f32; FRAME]>,
+        previous_level: Option<(f32, f32)>,
+        retained_history: VecDeque<[f32; FRAME]>,
+    ) -> Result<Self> {
+        let (input_tx, mut input_rx) = rtrb::RingBuffer::<Job>::new(VOICE_RING);
+        let (mut output_tx, output_rx) = rtrb::RingBuffer::<Reply>::new(VOICE_RING);
+        let wake = Wake::try_new().map_err(|error| error.to_string())?;
+        let desired_generation = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_generation = desired_generation.clone();
+        let thread_stop = stop.clone();
+        let thread_wake = wake.clone();
+        let (ready, initialized) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("omamic-voice".into())
+            .spawn(move || {
+                // Tract owns thread-local inference state. Build and use it on
+                // this worker rather than asserting Send for upstream objects.
+                let mut voice = match Voice::warm(settings, history, previous_level) {
+                    Ok(voice) => voice,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let listener = match runtime.block_on(async { WakeListener::try_new(thread_wake) })
+                {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        let _ = ready.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                if ready.send(Ok::<(), String>(())).is_err() {
+                    return;
+                }
+                let result = runtime.block_on(async move {
+                    loop {
+                        while let Ok(mut job) = input_rx.pop() {
+                            if job.generation != thread_generation.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let result = voice.answer(&mut job).map(|level| (job.samples, level));
+                            let reply = Reply {
+                                generation: job.generation,
+                                result,
+                            };
+                            if output_tx.push(reply.clone()).is_err() {
+                                // The reply ring is full; drop this stale result.
+                                let _ = reply;
+                            }
+                        }
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        listener.wait().await?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                });
+                if let Err(error) = result {
+                    warning!("voice worker stopped: {error}");
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        initialized.recv().map_err(|error| error.to_string())??;
+        Ok(Self {
+            settings,
+            history: retained_history,
+            engine: Engine::Background(Background {
+                input: input_tx,
+                output: output_rx,
+                thread: Some(thread),
+                wake,
+                desired_generation,
+                stop,
+            }),
+            generation: 0,
+            applied_generation: 0,
+            disabled: false,
+            retry_at: Instant::now(),
+            retry_attempt: 0,
+            restarting: None,
+            last_output: None,
+            transition: false,
+            level: previous_level.map(|(gain_db, limiter)| Level {
+                automatic: settings.auto_level,
+                gain_db,
+                power: 0.0,
+                compressor: 1.0,
+                limiter,
+                inactive_frames: 0,
+            }),
+            warmed_at: None,
+            wake_listener: None,
+        })
+    }
+    pub fn is_background(&self) -> bool {
+        matches!(self.engine, Engine::Background(_))
     }
     pub fn reset(&mut self) -> Result<()> {
         self.history.clear();
         self.level = None;
         self.last_output = None;
         self.transition = false;
+        self.warmed_at = None;
         if let Some(restarting) = self.restarting.take() {
             restarting.abort();
             self.back_off();
@@ -626,6 +832,10 @@ impl Worker {
             .generation
             .checked_add(1)
             .ok_or("Voice generation exhausted")?;
+        self.publish_generation();
+        if let Engine::Background(background) = &mut self.engine {
+            while background.output.pop().is_ok() {}
+        }
         Ok(())
     }
     pub async fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
@@ -634,9 +844,8 @@ impl Worker {
             self.reset()?;
             return Ok(());
         }
-        // With every effect off, keep the PCM on this task. A worker round trip
-        // on each 10 ms block can stall the virtual microphone even though the
-        // worker would return the samples unchanged.
+        // With every effect off, keep the PCM on this task. No worker or
+        // lookahead is needed when the signal is an exact bypass.
         if !self.settings.enabled() {
             self.remember(samples);
             self.finish(samples);
@@ -647,14 +856,15 @@ impl Worker {
                 if let Ok(Ok(mut next)) = task.await {
                     next.transition_from(self);
                     next.history = self.history.clone();
-                    *self = next;
+                    let old = std::mem::replace(self, next);
+                    tokio::task::spawn_blocking(move || drop(old));
                 } else {
                     self.back_off();
                 }
             }
             if self.restarting.is_none() && Instant::now() >= self.retry_at && self.alive() {
                 self.disabled = false;
-                self.generation = self.generation.wrapping_add(1);
+                self.advance_generation();
             }
             if self.disabled {
                 self.remember(samples);
@@ -671,28 +881,125 @@ impl Worker {
             }
         }
         let dry = *samples;
-        if let Err(error) = self.process_current(samples).await {
+        let result = if self.is_background() {
+            self.process_background(samples).await
+        } else {
+            self.process_inline(samples)
+        };
+        if let Err(error) = result {
             warning!("voice processing bypassed ({error}); retrying automatically");
             *samples = dry;
             self.disabled = true;
             self.transition = true;
             self.back_off();
-            if !self.alive() {
-                self.tx.take();
-                if let Some(thread) = self.thread.take() {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = thread.join();
-                    });
-                }
-            }
         } else if self.retry_attempt > 0 && self.retry_at.elapsed() > Duration::from_secs(30) {
             self.retry_attempt = 0;
         }
         self.finish(samples);
         Ok(())
     }
+    fn process_inline(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+        let at = Instant::now();
+        self.remember(samples);
+        let obsolete_history = self
+            .warmed_at
+            .take()
+            .is_some_and(|warmed| at.saturating_duration_since(warmed) > Duration::from_millis(20));
+        let settings = self.settings;
+        let generation = self.generation;
+        let Engine::Inline(pipeline) = &mut self.engine else {
+            return Err("inline voice state".into());
+        };
+        if self.applied_generation != generation {
+            pipeline.reset(settings)?;
+            self.applied_generation = generation;
+        } else if obsolete_history {
+            let (gain_db, limiter) = (pipeline.level.gain_db, pipeline.level.limiter);
+            pipeline.reset(settings)?;
+            pipeline.level.gain_db = gain_db;
+            pipeline.level.limiter = limiter;
+        }
+        if at.elapsed() > Duration::from_millis(20) {
+            return Err("Voice processing deadline missed".into());
+        }
+        pipeline.configure(settings);
+        pipeline.process(samples)?;
+        self.level = Some(pipeline.level);
+        Ok(())
+    }
+    async fn process_background(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+        let at = Instant::now();
+        self.remember(samples);
+        if self.wake_listener.is_none() {
+            let wake = match &self.engine {
+                Engine::Background(background) => background.wake.clone(),
+                Engine::Inline(_) => return Err("background voice state".into()),
+            };
+            self.wake_listener =
+                Some(WakeListener::try_new(wake).map_err(|error| error.to_string())?);
+        }
+        let generation = self.generation;
+        let settings = self.settings;
+        let (processed, level) = {
+            let Engine::Background(background) = &mut self.engine else {
+                return Err("background voice state".into());
+            };
+            if background
+                .input
+                .push(Job {
+                    settings,
+                    generation,
+                    at,
+                    samples: *samples,
+                })
+                .is_err()
+            {
+                return Err("Voice worker overloaded or stopped".into());
+            }
+            background.wake.signal();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            loop {
+                if let Ok(reply) = background.output.pop()
+                    && reply.generation == generation
+                {
+                    let (processed, level) = reply.result?;
+                    break (processed, level);
+                }
+                if !background.alive() {
+                    return Err("Voice worker stopped".into());
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let wait = self
+                    .wake_listener
+                    .as_mut()
+                    .ok_or("missing voice wake listener")?
+                    .wait();
+                tokio::time::timeout(remaining, wait)
+                    .await
+                    .map_err(|_| "Voice processing deadline missed".to_string())?
+                    .map_err(|error| error.to_string())?;
+            }
+        };
+        *samples = processed;
+        self.level = Some(level);
+        Ok(())
+    }
     fn alive(&self) -> bool {
-        self.tx.is_some() && self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        match &self.engine {
+            Engine::Inline(_) => true,
+            Engine::Background(background) => background.alive(),
+        }
+    }
+    fn publish_generation(&mut self) {
+        if let Engine::Background(background) = &mut self.engine {
+            background
+                .desired_generation
+                .store(self.generation, Ordering::Release);
+        }
+    }
+    fn advance_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.publish_generation();
     }
     fn back_off(&mut self) {
         self.retry_at = Instant::now() + Duration::from_secs(2u64 << self.retry_attempt);
@@ -704,35 +1011,15 @@ impl Worker {
         }
         self.history.push_back(*samples);
     }
-    async fn process_current(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
-        self.remember(samples);
-        let (reply, response) = tokio::sync::oneshot::channel();
-        self.tx
-            .as_ref()
-            .ok_or("Voice worker stopped")?
-            .try_send(Job {
-                settings: self.settings,
-                generation: self.generation,
-                at: Instant::now(),
-                samples: *samples,
-                reply,
-            })
-            .map_err(|_| "Voice worker overloaded or stopped")?;
-        samples.fill(0.0);
-        let (processed, level) = tokio::time::timeout(Duration::from_millis(20), response)
-            .await
-            .map_err(|_| "Voice processing deadline missed")?
-            .map_err(|_| "Voice worker stopped")??;
-        *samples = processed;
-        self.level = Some(level);
-        Ok(())
-    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.tx.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Engine::Background(background) = &mut self.engine {
+            background.stop.store(true, Ordering::Release);
+            background.wake.signal();
+            if let Some(thread) = background.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -1000,9 +1287,10 @@ mod tests {
         assert_eq!(pipeline.settling, 0);
         assert_eq!(pipeline.eq[0].b, pipeline.eq_target[0].b);
         let previous_gain = pipeline.level.gain_db;
+        let settings = pipeline.settings;
         pipeline.configure(VoiceSettings {
             auto_level: false,
-            ..pipeline.settings
+            ..settings
         });
         assert_eq!(pipeline.level.gain_db, previous_gain);
         pipeline.process(&mut [0.02; FRAME]).unwrap();
@@ -1049,7 +1337,6 @@ mod tests {
         };
         let mut worker = Worker::try_new(settings).unwrap();
         worker.process(&mut [0.1; FRAME]).await.unwrap();
-        let thread = worker.thread.as_ref().unwrap().thread().id();
         let next = VoiceSettings {
             eq_db: [1, 0, 0],
             ..settings
@@ -1057,7 +1344,6 @@ mod tests {
         assert!(worker.can_configure(next));
         worker.configure(next);
         worker.process(&mut [0.1; FRAME]).await.unwrap();
-        assert_eq!(worker.thread.as_ref().unwrap().thread().id(), thread);
         assert_eq!(worker.generation, 0);
         assert_eq!(worker.history().len(), 2);
         worker.reset().unwrap();
@@ -1102,22 +1388,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let thread = worker.thread.as_ref().unwrap().thread().id();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        drop(response);
-        worker
-            .tx
-            .as_ref()
-            .unwrap()
-            .send(Job {
-                settings: worker.settings,
-                generation: worker.generation,
-                at: Instant::now(),
-                samples: [0.1; FRAME],
-                reply,
-            })
-            .unwrap();
         worker.disabled = true;
+        worker.retry_at = Instant::now();
         for _ in 0..100 {
             worker.retry_at = Instant::now();
             worker.process(&mut [0.1; FRAME]).await.unwrap();
@@ -1128,7 +1400,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!worker.disabled);
-        assert_eq!(worker.thread.as_ref().unwrap().thread().id(), thread);
+        assert_eq!(worker.generation, 1);
     }
     #[tokio::test]
     async fn stream_resets_do_not_cut_the_retry_backoff_short() {
@@ -1155,15 +1427,12 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        worker.tx.take();
-        worker.process(&mut [0.1; FRAME]).await.unwrap();
-        assert!(worker.disabled);
+        worker.disabled = true;
         worker.retry_at = Instant::now();
         for _ in 0..100 {
             let mut frame = [0.1; FRAME];
             worker.process(&mut frame).await.unwrap();
             if !worker.disabled {
-                assert!(worker.tx.is_some());
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1173,7 +1442,6 @@ mod tests {
     #[tokio::test]
     async fn disabled_effects_preserve_pcm_without_waiting_for_worker() {
         let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
-        worker.tx.take();
         for n in 0..25 {
             let mut frame = [n as f32 / 100.0; FRAME];
             worker.process(&mut frame).await.unwrap();
@@ -1401,8 +1669,6 @@ mod tests {
     }
     #[tokio::test]
     async fn unavailable_worker_bypasses_effect_without_stopping_audio() {
-        let (tx, input) = mpsc::sync_channel(1);
-        drop(input);
         let settings = VoiceSettings {
             auto_level: true,
             ..Default::default()
@@ -1410,16 +1676,18 @@ mod tests {
         let mut worker = Worker {
             settings,
             history: VecDeque::new(),
-            tx: Some(tx),
-            thread: None,
+            engine: Engine::Inline(Box::new(InlinePipeline::try_new(settings).unwrap())),
             generation: 0,
-            disabled: false,
-            retry_at: Instant::now(),
+            applied_generation: 0,
+            disabled: true,
+            retry_at: Instant::now() + Duration::from_secs(10),
             retry_attempt: 0,
             restarting: None,
             level: None,
             last_output: None,
             transition: false,
+            warmed_at: None,
+            wake_listener: None,
         };
         let mut frame = [0.5; FRAME];
         worker.process(&mut frame).await.unwrap();

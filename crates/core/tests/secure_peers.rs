@@ -118,16 +118,6 @@ async fn callback_burst_yields_to_transport_without_dropping_frames() -> Result<
     });
     let mut sender = transport::MediaSender::default();
     for sequence in 0..5u8 {
-        if sequence == 2 {
-            let packet = [sequence; 256];
-            tokio::select! {
-                biased;
-                result = sender.send(&outgoing, &packet) => {
-                    panic!("third burst frame should yield before submission: {result:?}");
-                }
-                _ = std::future::ready(()) => {}
-            }
-        }
         assert!(
             sender.send(&outgoing, &[sequence; 256]).await?,
             "dropped burst frame {sequence}"

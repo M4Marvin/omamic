@@ -39,7 +39,7 @@ internal fun view(
     microphoneError: Failure? = null,
     microphoneRunning: Boolean = false,
 ) =
-    UiViewInit()
+    UiStateInit()
         .copy(
             ready = true,
             status = status(state, connectedEndpoint, microphoneError = microphoneError),

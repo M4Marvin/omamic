@@ -1,4 +1,5 @@
 mod capture;
+mod vad;
 
 use crate::log::{error, warning};
 use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Ports};
@@ -169,6 +170,106 @@ fn adapter_service(node: u32) -> Option<String> {
         .into()
 }
 
+/// Returns `true` if the `omamic-vad` kernel driver interface is currently active.
+pub fn vad_interface_present() -> bool {
+    vad::interface_present()
+}
+
+/// Returns `true` if a VB-CABLE render endpoint is present and active.
+pub fn vbcable_present() -> bool {
+    let com_init = wasapi::initialize_mta().is_ok();
+    let found = (|| -> Result<bool> {
+        let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
+        let count = devices.get_nbr_devices()?;
+        Ok((0..count)
+            .filter_map(|i| devices.get_device_at_index(i).ok())
+            .any(|device| is_cable(&device)))
+    })()
+    .unwrap_or(false);
+    if com_init {
+        wasapi::deinitialize();
+    }
+    found
+}
+
+enum MicSink {
+    Vad(vad::VadSink),
+    VbCable(Render),
+}
+
+impl MicSink {
+    fn open() -> Result<Self> {
+        match vad::VadSink::open() {
+            Ok(sink) => Ok(Self::Vad(sink)),
+            Err(vad_err) => match Render::open() {
+                Ok(render) => Ok(Self::VbCable(render)),
+                Err(cable_err) => {
+                    Err(format!("omamic-vad unavailable ({vad_err}); {cable_err}").into())
+                }
+            },
+        }
+    }
+
+    fn event_handle(&self) -> HANDLE {
+        match self {
+            Self::Vad(sink) => sink.timer_handle(),
+            Self::VbCable(render) => render.event.as_handle().0,
+        }
+    }
+
+    fn write_period(
+        &self,
+        consumer: &mut pcm::PcmConsumer,
+        demand: &mut rtrb::Producer<Demand>,
+        reset: &AtomicBool,
+        mono: &mut [u8],
+        stereo: &mut [u8],
+    ) -> Result<()> {
+        let restart = reset.swap(false, Ordering::AcqRel);
+        if restart {
+            consumer.clear();
+        }
+        let frames = match self {
+            Self::Vad(sink) => {
+                let frames = vad::VAD_QUANTUM_FRAMES;
+                consumer.render(&mut mono[..frames * 4]);
+                sink.write_pcm_bytes(&mono[..frames * 4])?;
+                frames
+            }
+            Self::VbCable(render) => {
+                let frames = render.client.get_available_space_in_frames()? as usize;
+                if frames > pcm::CAPACITY {
+                    return Err("WASAPI render backlog".into());
+                }
+                consumer.render(&mut mono[..frames * 4]);
+                for (source, dest) in mono[..frames * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(stereo.as_chunks_mut::<8>().0.iter_mut())
+                {
+                    dest[..4].copy_from_slice(source);
+                    dest[4..].copy_from_slice(source);
+                }
+                render.render.write_to_device(&stereo[..frames * 8], None)?;
+                frames
+            }
+        };
+        if frames > 0
+            && demand
+                .push(Demand {
+                    frames,
+                    at: Instant::now(),
+                    reset: restart,
+                })
+                .is_err()
+        {
+            reset.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
 struct Render {
     client: AudioClient,
     render: AudioRenderClient,
@@ -255,6 +356,9 @@ impl CommandSender {
     fn notifier(&self) -> mpsc::Sender<DeviceWork> {
         self.0.0.clone()
     }
+    pub fn notify_power_resume(&self) {
+        let _ = self.0.0.send(DeviceWork::Changed);
+    }
 }
 
 /// What is left for the audio thread once the slow COM work is done.
@@ -266,7 +370,7 @@ enum Ready {
         tokio::sync::oneshot::Sender<Option<CaptureRoute>>,
         Permit,
     ),
-    Render(Opened<Render>),
+    Render(Opened<MicSink>),
     Moved(Option<Opened<Box<Capture>>>),
 }
 
@@ -349,8 +453,8 @@ fn serve_devices(
             DeviceWork::Changed => {
                 outputs.send_replace(());
                 if !mic_available.load(Ordering::Acquire)
-                    && let Ok(render) = Render::open()
-                    && ready.send(Ready::Render(Opened(render))).is_err()
+                    && let Ok(sink) = MicSink::open()
+                    && ready.send(Ready::Render(Opened(sink))).is_err()
                 {
                     return;
                 }
@@ -392,7 +496,7 @@ pub fn run(
         Some(route @ Route::Mirror { .. }) => route.clone(),
         _ => Route::Mirror { name: None },
     });
-    let mut render = Render::open()
+    let mut render = MicSink::open()
         .inspect_err(|error| warning!("virtual microphone unavailable: {error}"))
         .ok();
     let mut capture = Capture::open(&route)
@@ -424,6 +528,7 @@ pub fn run(
     } else {
         None
     };
+    let ui = crate::ui_state::UiState::new(render.is_some());
     let network = crate::server::start(
         claim,
         Ports {
@@ -441,9 +546,12 @@ pub fn run(
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             trusted: trusted.unwrap_or(saved.trusted),
+            ui: ui.clone(),
         },
         stop,
     )?;
+    let _tray =
+        crate::windows::tray::start(ui.clone(), ui.paired_empty(), saved.check_updates, stop);
     let signal = Arc::new(Signal::new()?);
     let (prepared, ready) = mpsc::sync_channel(4);
     let prepared = Handoff {
@@ -502,6 +610,7 @@ pub fn run(
                 Ready::Render(Opened(next)) => {
                     render = Some(next);
                     mic_available.store(true, Ordering::Release);
+                    ui.set_mic_available(true);
                 }
                 Ready::Moved(next) => {
                     capture = next.map(|Opened(next)| *next);
@@ -530,43 +639,12 @@ pub fn run(
             }
         }
         if let Some(r) = &render {
-            let result = (|| -> Result<()> {
-                let frames = r.client.get_available_space_in_frames()? as usize;
-                if frames > pcm::CAPACITY {
-                    return Err("WASAPI render backlog".into());
-                }
-                let restart = reset.swap(false, Ordering::AcqRel);
-                if restart {
-                    consumer.clear();
-                }
-                consumer.render(&mut mono[..frames * 4]);
-                for (source, dest) in mono[..frames * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(stereo.as_chunks_mut::<8>().0.iter_mut())
-                {
-                    dest[..4].copy_from_slice(source);
-                    dest[4..].copy_from_slice(source);
-                }
-                r.render.write_to_device(&stereo[..frames * 8], None)?;
-                if frames > 0
-                    && demand
-                        .push(Demand {
-                            frames,
-                            at: Instant::now(),
-                            reset: restart,
-                        })
-                        .is_err()
-                {
-                    reset.store(true, Ordering::Release);
-                }
-                Ok(())
-            })();
+            let result = r.write_period(&mut consumer, &mut demand, &reset, &mut mono, &mut stereo);
             if let Err(error) = result {
                 warning!("{error}");
                 render = None;
                 mic_available.store(false, Ordering::Release);
+                ui.set_mic_available(false);
                 consumer.clear();
             }
         }
@@ -574,7 +652,7 @@ pub fn run(
         let mut events = [signal.0; 3];
         let mut count = 1;
         if let Some(r) = &render {
-            events[count] = r.event.as_handle().0;
+            events[count] = r.event_handle();
             count += 1;
         }
         if let Some(c) = capture.as_ref().filter(|c| c.active) {

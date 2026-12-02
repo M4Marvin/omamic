@@ -1,4 +1,5 @@
 pub mod media;
+pub mod pairing_uri;
 pub mod pcm;
 pub mod protocol;
 pub mod session;

@@ -91,6 +91,40 @@ impl Processor {
     }
 }
 
+/// The Send denoisers used by the inline decode path. DeepFilterNet's Tract
+/// state is thread-affine, so it deliberately has no variant here.
+pub(super) enum InlineProcessor {
+    None,
+    Rnnoise(Box<DenoiseState<'static>>),
+}
+impl InlineProcessor {
+    pub fn try_new(algorithm: Suppression) -> Result<Self> {
+        Ok(match algorithm {
+            Suppression::None => Self::None,
+            Suppression::Rnnoise => Self::Rnnoise(DenoiseState::new()),
+            Suppression::DeepFilterNet => return Err("DeepFilterNet requires its worker".into()),
+        })
+    }
+    pub fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+        match self {
+            Self::None => {}
+            Self::Rnnoise(processor) => {
+                // RNNoise uses signed 16-bit amplitude, represented as floats.
+                let input = samples.map(|sample| sample * 32768.0);
+                processor.process_frame(samples, &input);
+                for sample in samples {
+                    *sample /= 32768.0;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn reset(&mut self, algorithm: Suppression) -> Result<()> {
+        *self = Self::try_new(algorithm)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

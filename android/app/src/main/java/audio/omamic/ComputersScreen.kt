@@ -117,6 +117,7 @@ internal fun AddComputer(
     refresh: () -> Unit,
 ) {
     var manualDialog by remember { mutableStateOf(false) }
+    var scanDialog by remember { mutableStateOf(false) }
     ui.pairingName?.let { PairingCard(ui, confirmPair, cancelPair) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -153,15 +154,29 @@ internal fun AddComputer(
             enabled = false,
         ) {}
     }
-    OutlinedButton(
-        onClick = { manualDialog = true },
-        enabled = !busy,
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(stringResource(R.string.pair_by_ip))
+        OutlinedButton(
+            onClick = { scanDialog = true },
+            enabled = !busy,
+            modifier = Modifier.weight(1f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Text(stringResource(R.string.scan_qr))
+        }
+        OutlinedButton(
+            onClick = { manualDialog = true },
+            enabled = !busy,
+            modifier = Modifier.weight(1f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Text(stringResource(R.string.pair_by_ip))
+        }
     }
     if (manualDialog) ManualPairDialog(dismiss = { manualDialog = false }, pair = pair)
+    if (scanDialog) ScanQrDialog(dismiss = { scanDialog = false }, pair = pair)
 }
 
 /** The code moment: the brand bars, the computer's name, and one code to compare. */
@@ -311,6 +326,106 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
                     }
                 },
                 enabled = endpoint != null,
+            ) {
+                Text(stringResource(R.string.action_pair))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = dismiss) { Text(stringResource(R.string.action_cancel)) }
+        },
+    )
+}
+
+@Composable
+private fun ScanQrDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var rawUri by remember { mutableStateOf("") }
+    val parsed = PairingUriParser.parse(rawUri)
+    val scanner = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val contents = result.data?.getStringExtra("SCAN_RESULT")
+            ?: result.data?.dataString
+        if (contents != null) {
+            val target = PairingUriParser.parse(contents)
+            if (target != null) {
+                pair(
+                    Computer(
+                        name = target.name,
+                        fingerprint = target.fingerprint,
+                        endpoint = target.endpoint,
+                        endpoints = listOf(target.endpoint),
+                        version = protocolVersion().toString(),
+                    )
+                )
+                dismiss()
+            } else {
+                rawUri = contents
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        title = {
+            Text(
+                stringResource(R.string.scan_qr),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    stringResource(R.string.scan_qr_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    onClick = {
+                        val intent = android.content.Intent("com.google.zxing.client.android.SCAN").apply {
+                            putExtra("SCAN_MODE", "QR_CODE_MODE")
+                        }
+                        runCatching { scanner.launch(intent) }.onFailure {
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.scan_qr_open_camera))
+                }
+                OutlinedTextField(
+                    value = rawUri,
+                    onValueChange = { rawUri = it },
+                    label = { Text(stringResource(R.string.scan_qr_uri_label)) },
+                    placeholder = { Text("https://omamic.m4marvin.com/pair#v=1&...") },
+                    singleLine = true,
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace),
+                    isError = rawUri.isNotBlank() && parsed == null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    parsed?.let {
+                        pair(
+                            Computer(
+                                name = it.name,
+                                fingerprint = it.fingerprint,
+                                endpoint = it.endpoint,
+                                endpoints = listOf(it.endpoint),
+                                version = protocolVersion().toString(),
+                            )
+                        )
+                        dismiss()
+                    }
+                },
+                enabled = parsed != null,
             ) {
                 Text(stringResource(R.string.action_pair))
             }

@@ -1,5 +1,11 @@
 use omamic_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
-use std::time::Instant;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use wasapi::{
     AudioClient, Device, DeviceEnumerator, DeviceState, Direction, Handle, SampleType, StreamMode,
     WaveFormat,
@@ -46,6 +52,7 @@ pub struct Capture {
     pub event: Handle,
     pub id: String,
     pub active: bool,
+    gap: Arc<AtomicBool>,
     bytes: [u8; CAPACITY * 8],
 }
 impl Capture {
@@ -77,6 +84,7 @@ impl Capture {
             event,
             id,
             active: false,
+            gap: Arc::new(AtomicBool::new(false)),
             bytes: [0; CAPACITY * 8],
         })
     }
@@ -138,7 +146,11 @@ impl Capture {
             copied?;
             let at = Instant::now();
             for frame in crate::audio::stereo(&self.bytes[..frames as usize * 8]) {
-                if output.push(Captured::new(frame, at)).is_err() {
+                if output
+                    .push(Captured::new(frame, at, self.gap.clone()))
+                    .is_err()
+                {
+                    self.gap.store(true, Ordering::Release);
                     return Ok(());
                 }
             }

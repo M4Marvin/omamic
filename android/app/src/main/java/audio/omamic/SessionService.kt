@@ -20,8 +20,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
-import audio.omamic.native.Event
-import audio.omamic.native.ServiceState
 import audio.omamic.native.Settings
 
 /**
@@ -40,7 +38,7 @@ class SessionService : Service() {
     private val devices =
         object : AudioDeviceCallback() {
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-                Core.process(Event.DevicesRemoved(ids = removed.map { it.id }))
+                SessionViewModel.instance?.onDevicesRemoved(removed.map { it.id })
             }
         }
 
@@ -83,7 +81,7 @@ class SessionService : Service() {
                     )
                 )
         audio.registerAudioDeviceCallback(devices, Handler(mainLooper))
-        Core.sink.service = this
+        SessionViewModel.service = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -101,19 +99,18 @@ class SessionService : Service() {
                                 PackageManager.PERMISSION_GRANTED
                         )
                     promote(settings)
-                    Core.process(Event.ServiceStarted(ok = true, settings = settings))
+                    SessionViewModel.instance?.onServiceStarted(settings)
                 } catch (e: Exception) {
                     val settings =
                         intent.getBundleExtra("settings")?.let {
                             runCatching { settingsFrom(it) }.getOrNull()
                         }
-                    Core.process(
-                        Event.ServiceStarted(ok = false, settings = settings ?: Settings())
-                    )
+                    SessionViewModel.instance?.onServiceStartedFailed(settings ?: Settings())
                 }
             }
-            MUTE -> Core.process(Event.ServiceMute)
+            MUTE -> SessionViewModel.instance?.onServiceMute()
             STOP -> {
+                SessionViewModel.instance?.stop()
                 removeForeground()
                 stopSelf()
             }
@@ -124,7 +121,6 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        Core.sink.service = null
         audio.unregisterAudioDeviceCallback(devices)
         releaseLocks()
         super.onDestroy()
@@ -182,7 +178,7 @@ class SessionService : Service() {
     }
 
     /** Rebuilds the ongoing notification from what the core decided. */
-    fun notify(
+    internal fun notify(
         state: ServiceState,
         microphoneRunning: Boolean,
         muted: Boolean,

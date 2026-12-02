@@ -58,15 +58,7 @@ internal class IdentityStore(
     private fun write(registry: ByteArray) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
-        val stream = file.startWrite()
-        try {
-            stream.write(cipher.iv)
-            stream.write(cipher.doFinal(registry))
-            file.finishWrite(stream)
-        } catch (e: Exception) {
-            file.failWrite(stream)
-            throw e
-        }
+        file.baseFile.writeBytes(cipher.iv + cipher.doFinal(registry))
     }
 
     private fun registry(): ByteArray =
@@ -79,12 +71,20 @@ internal class IdentityStore(
     fun writeRaw(bytes: ByteArray) = synchronized(monitor) { write(bytes) }
 
     fun remember(name: String, certificate: ByteArray, endpoint: String) =
-        synchronized(monitor) { write(registryRemember(registry(), name, certificate, endpoint)) }
+        synchronized(monitor) {
+            val created = registryRemember(registry(), name, certificate, endpoint)
+            println("REMEMBER result saved=" + `registrySaved`(created).size + " len=" + created.size)
+            write(created)
+        }
 
     fun select(fingerprint: String) =
         synchronized(monitor) { write(registrySelect(registry(), fingerprint)) }
 
-    fun saved(): List<SavedComputer> = registrySaved(registry())
+    fun saved(): List<SavedComputer> {
+        val r = readRaw() ?: return emptyList()
+        println("SAVED raw len=" + r.size + " parsed=" + registrySaved(r).size)
+        return registrySaved(r)
+    }
 
     fun phone(): Identity = registryPhone(registry())
 

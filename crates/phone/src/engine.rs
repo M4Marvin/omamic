@@ -10,7 +10,7 @@ use omamic_core::protocol::{
 use omamic_core::transport::{self, Control, MediaSender, Result};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,6 @@ pub struct Settings {
     pub takeover: Option<u64>,
     #[uniffi(default)]
     pub raw_supported: bool,
-    #[uniffi(default)]
-    pub headset_ids: Vec<i32>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -52,7 +50,6 @@ impl Default for Settings {
             reconnect: true,
             takeover: None,
             raw_supported: false,
-            headset_ids: Vec::new(),
         }
     }
 }
@@ -79,7 +76,6 @@ impl Settings {
         if !self.playback_gain.is_finite()
             || !(0.0..=2.0).contains(&self.playback_gain)
             || !is_capture_source(self.source)
-            || self.headset_ids.len() > 64
             || self.input < 0
             || self.output < 0
         {
@@ -158,6 +154,7 @@ enum Command {
         settings: Settings,
     },
     Stop,
+    Disconnect,
 }
 struct Request {
     command: Command,
@@ -222,18 +219,30 @@ pub struct StatusUpdate {
 
 /// The engine's latest status, versioned each time its settled part changes,
 /// and the microphone level, which the engine stores with every captured frame.
-#[derive(Default)]
 struct Published {
     latest: Mutex<Latest>,
     changed: Condvar,
     level: Arc<AtomicU32>,
+    capture_drops: Arc<AtomicU64>,
 }
+
 #[derive(Default)]
 struct Latest {
     version: u64,
     status: Option<Status>,
     closed: bool,
 }
+impl Default for Published {
+    fn default() -> Self {
+        Self {
+            latest: Mutex::new(Latest::default()),
+            changed: Condvar::new(),
+            level: Arc::new(AtomicU32::new(0)),
+            capture_drops: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
 impl Published {
     /// Publishes `status` if its settled part changed, and returns the version it carries.
     fn offer(&self, status: Status) -> u64 {
@@ -243,12 +252,13 @@ impl Published {
             .as_ref()
             .is_some_and(|known| known.settled() == status.settled())
         {
-            return latest.version;
+            latest.version
+        } else {
+            latest.version += 1;
+            latest.status = Some(status);
+            self.changed.notify_all();
+            latest.version
         }
-        latest.version += 1;
-        latest.status = Some(status);
-        self.changed.notify_all();
-        latest.version
     }
     fn close(&self) {
         self.latest.lock().unwrap().closed = true;
@@ -258,9 +268,10 @@ impl Published {
 
 #[derive(uniffi::Object)]
 pub struct Engine {
-    tx: Option<tokio::sync::mpsc::Sender<Request>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    cancel: Arc<tokio::sync::Notify>,
+    tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<Request>>>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker_thread: std::thread::ThreadId,
+    cancel_notify: Arc<tokio::sync::Notify>,
     cancelled: Arc<AtomicBool>,
     published: Arc<Published>,
 }
@@ -276,7 +287,7 @@ impl Engine {
     /// Stops pending work at once, from any thread, even mid-command.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.cancel.notify_one();
+        self.cancel_notify.notify_one();
     }
 
     pub fn status(&self) -> std::result::Result<StatusUpdate, Failure> {
@@ -309,10 +320,51 @@ impl Engine {
         f32::from_bits(self.published.level.load(Ordering::Relaxed))
     }
 
-    /// Ends the engine's work and releases anyone waiting in `changes`.
+    /// Ends the engine's work and joins its thread.
     pub fn shutdown(&self) {
         self.cancel();
         self.published.close();
+        let tx = self.tx.lock().unwrap().take();
+        drop(tx);
+        if std::thread::current().id() == self.worker_thread {
+            return;
+        }
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+
+    pub fn status_snapshot(&self) -> std::result::Result<StatusUpdate, Failure> {
+        self.status()
+    }
+
+    pub fn apply_settings(&self, settings: Settings) -> std::result::Result<StatusUpdate, Failure> {
+        self.set(settings)
+    }
+
+    pub fn set_route(
+        &self,
+        expected_revision: u64,
+        route: Route,
+    ) -> std::result::Result<StatusUpdate, Failure> {
+        self.route(expected_revision, route)
+    }
+
+    pub fn set_voice(
+        &self,
+        expected_revision: u64,
+        voice: VoiceSettings,
+    ) -> std::result::Result<StatusUpdate, Failure> {
+        self.voice(expected_revision, voice)
+    }
+
+    pub fn disconnect(&self) -> std::result::Result<StatusUpdate, Failure> {
+        self.request(Command::Disconnect)
+    }
+
+    pub fn capture_drops(&self) -> u64 {
+        self.published.capture_drops.load(Ordering::Relaxed)
     }
 
     pub fn connect(&self) -> std::result::Result<StatusUpdate, Failure> {
@@ -369,8 +421,8 @@ impl Engine {
             .enable_all()
             .build()?;
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        let stopped = cancel.clone();
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let stopped = cancel_notify.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let published = Arc::new(Published::default());
@@ -380,6 +432,13 @@ impl Engine {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 crate::platform::raise_thread_priority();
+                struct ClosePublished(Arc<Published>);
+                impl Drop for ClosePublished {
+                    fn drop(&mut self) {
+                        self.0.close();
+                    }
+                }
+                let _guard = ClosePublished(worker_published.clone());
                 runtime.block_on(Box::pin(run(
                     identity,
                     rx,
@@ -387,12 +446,13 @@ impl Engine {
                     worker_cancelled,
                     &worker_published,
                 )));
-                worker_published.close();
             })?;
+        let worker_thread = worker.thread().id();
         Ok(Self {
-            tx: Some(tx),
-            worker: Some(worker),
-            cancel,
+            tx: std::sync::Mutex::new(Some(tx)),
+            worker: std::sync::Mutex::new(Some(worker)),
+            worker_thread,
+            cancel_notify,
             cancelled,
             published,
         })
@@ -402,10 +462,15 @@ impl Engine {
             detail: "engine closed".into(),
         };
         let (reply, result) = mpsc::sync_channel(1);
-        self.tx
+        let sender = self
+            .tx
+            .lock()
+            .unwrap()
             .as_ref()
-            .ok_or_else(closed)?
-            .blocking_send(Request { command, reply })
+            .cloned()
+            .ok_or_else(closed)?;
+        sender
+            .try_send(Request { command, reply })
             .map_err(|_| closed())?;
         result
             .recv_timeout(Duration::from_secs(30))
@@ -414,10 +479,16 @@ impl Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.cancel();
-        self.tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_one();
+        self.published.close();
+        let tx = self.tx.lock().unwrap().take();
+        drop(tx);
+        if std::thread::current().id() != self.worker_thread {
+            let worker = self.worker.lock().unwrap().take();
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -913,7 +984,12 @@ impl Connected {
         if wanted == [false, false] {
             return Ok(());
         }
-        let (mut audio, mut enabled) = self.open_audio(desired, wanted)?;
+        let (mut audio, mut enabled, errors) = tokio::task::spawn_blocking({
+            let desired = desired.clone();
+            move || Self::open_audio(&desired, wanted)
+        })
+        .await??;
+        self.direction_errors = errors;
         self.run_streams(&mut enabled).await?;
         if enabled != wanted {
             drop(audio);
@@ -985,7 +1061,11 @@ impl Connected {
     /// Opens the device for `wanted` (microphone, playback). If both cannot
     /// open together, keeps the one that opens and records why the other did
     /// not; the result says which directions are open.
-    fn open_audio(&mut self, desired: &Settings, wanted: [bool; 2]) -> Result<(Audio, [bool; 2])> {
+    fn open_audio(
+        desired: &Settings,
+        wanted: [bool; 2],
+    ) -> Result<(Audio, [bool; 2], [Option<Failure>; 2])> {
+        let mut direction_errors = [None, None];
         let open = |mic, playback, source| {
             Audio::open(mic, playback, desired.input, desired.output, source)
         };
@@ -1001,18 +1081,18 @@ impl Connected {
             }
         }
         let error = match opened {
-            Ok(audio) => return Ok((audio, wanted)),
+            Ok(audio) => return Ok((audio, wanted, direction_errors)),
             Err(error) if mic && playback => error,
             Err(error) => return Err(error),
         };
         match open(true, false, source) {
             Ok(audio) => {
-                self.direction_errors[1] = Some(Failure::of(error.as_ref()));
-                Ok((audio, [true, false]))
+                direction_errors[1] = Some(Failure::of(error.as_ref()));
+                Ok((audio, [true, false], direction_errors))
             }
             Err(input_error) => {
-                self.direction_errors[0] = Some(Failure::of(input_error.as_ref()));
-                Ok((open(false, true, source)?, [false, true]))
+                direction_errors[0] = Some(Failure::of(input_error.as_ref()));
+                Ok((open(false, true, source)?, [false, true], direction_errors))
             }
         }
     }
@@ -1430,6 +1510,11 @@ impl Supervisor {
                     self.connected = None;
                 }
             }
+            Command::Disconnect => {
+                self.stop_wanting_audio();
+                self.connected = None;
+                self.error = None;
+            }
             Command::Set { settings } => self.set(settings, cancel).await,
         }
     }
@@ -1712,7 +1797,10 @@ async fn run(
                 {
                     supervisor.shut_down();
                 } else {
-                    supervisor.command(request.command, &cancel).await;
+                    tokio::select! {
+                        _ = cancel.notified() => supervisor.shut_down(),
+                        _ = supervisor.command(request.command, &cancel) => {}
+                    }
                 }
                 let status = supervisor.status();
                 let version = published.offer(status.clone());

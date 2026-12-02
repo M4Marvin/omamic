@@ -21,6 +21,6 @@ package() {
   install -Dm755 bin/omamic "$pkgdir/usr/bin/omamic"
   install -Dm644 share/omamic/DeepFilterNet3_onnx.tar.gz -t "$pkgdir/usr/share/omamic"
   install -Dm644 share/licenses/omamic/* -t "$pkgdir/usr/share/licenses/$pkgname"
-  sed 's|%h/.local/bin|/usr/bin|' share/systemd/user/omamic.service |
+  sed 's|%h/.local/bin|/usr/bin|' lib/systemd/user/omamic.service |
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/omamic.service"
 }

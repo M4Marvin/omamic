@@ -16,9 +16,9 @@ const SLOTS: usize = 16;
 const RATE: f64 = crate::pcm::RATE as f64;
 const FRAME_SECONDS: f64 = FRAME as f64 / RATE;
 /// Startup delay. A lost frame's copy arrives with the next datagram, one
-/// frame after the lost one; this must cover that plus the resampler's
-/// decode-ahead, or rescues lose to concealment.
-const INITIAL_DELAY: f64 = 0.020;
+/// frame after the lost one; this covers that rescue plus the resampler's
+/// decode-ahead without adding a full extra frame of latency.
+const INITIAL_DELAY: f64 = 0.012;
 const MARGIN: f64 = 0.003;
 /// The steady buffer keeps one whole frame of rescue headroom on top of the
 /// render quantum and margin.
@@ -50,7 +50,8 @@ pub struct Receiver {
     slots: [Slot; SLOTS],
     decoder: Decoder,
     asrc: Async<f32>,
-    pcm: [f32; FRAME * 6],
+    /// Decoded PCM staging: 40 ms, enough for the largest supported render quantum.
+    pcm: [f32; FRAME * 4],
     pcm_frames: usize,
     next: Option<(u32, u64)>,
     first_deadline: f64,
@@ -97,7 +98,7 @@ impl Receiver {
                 config.channels(),
                 FixedAsync::Output,
             )?,
-            pcm: [0.0; FRAME * 6],
+            pcm: [0.0; FRAME * 4],
             pcm_frames: 0,
             next: None,
             first_deadline: 0.0,

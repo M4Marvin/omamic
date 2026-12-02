@@ -96,6 +96,7 @@ struct Bridge {
     late: AtomicU64,
     concealed: AtomicU64,
     buffer_us: AtomicU64,
+    dropped_packets: AtomicU64,
 }
 
 struct Ends {
@@ -152,6 +153,7 @@ impl Bridge {
             late: AtomicU64::new(0),
             concealed: AtomicU64::new(0),
             buffer_us: AtomicU64::new(0),
+            dropped_packets: AtomicU64::new(0),
         });
         let ends = Ends {
             samples,
@@ -257,7 +259,9 @@ impl Audio {
             data: [0; MAX_DATAGRAM],
         };
         packet.data[..bytes.len()].copy_from_slice(bytes);
-        let _ = self.ends.packets.push(packet);
+        if self.ends.packets.push(packet).is_err() {
+            self.bridge.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        }
     }
     pub fn collect(&mut self) {
         while self.ends.retired.pop().is_ok() {}
@@ -272,6 +276,9 @@ impl Audio {
     pub fn callback_frames(&self) -> u64 {
         self.bridge.callback_frames.load(Ordering::Relaxed)
     }
+    pub fn dropped_packets(&self) -> u64 {
+        self.bridge.dropped_packets.load(Ordering::Relaxed)
+    }
     pub fn info(&self) -> AudioInfo {
         self.device.info()
     }
@@ -281,6 +288,15 @@ impl Drop for Audio {
         self.silence();
     }
 }
+
+// SAFETY: Audio is moved between the engine and blocking setup threads only
+// while its device and bridge remain owned by one task at a time.
+unsafe impl Send for Audio {}
+// SAFETY: the bridge's mutable fields are accessed by serialized callbacks or
+// the single engine thread that owns this Audio.
+unsafe impl Send for Bridge {}
+// SAFETY: see above; bridge mutable state is accessed by serialized callbacks or the owning engine thread.
+unsafe impl Sync for Bridge {}
 
 /// The device calls these with the pointer it was opened with; the adapter
 /// receives them as pointers because the engine and the adapter may be

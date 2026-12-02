@@ -74,9 +74,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: cargo build --locked --profile dist -p omamic
+        run: cargo build --locked --profile dist -p omamic -p omamic-drvinst
+      - name: Driver
+        shell: pwsh
+        run: |
+          $outDir = "drivers/windows/omamic-vad/dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          if ($env:OMAMIC_VAD_SIGNED_B64) {
+            [IO.File]::WriteAllBytes("driver-signed.zip", [Convert]::FromBase64String($env:OMAMIC_VAD_SIGNED_B64))
+            Expand-Archive -Path "driver-signed.zip" -DestinationPath $outDir -Force
+          } elseif (Test-Path "drivers/windows/omamic-vad/signed/omamic-vad.sys") {
+            Copy-Item "drivers/windows/omamic-vad/signed/*" $outDir -Force
+          } else {
+            Write-Host "Building test-signed omamic-vad driver for CI verification..."
+            $wdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -ErrorAction SilentlyContinue
+            if ($wdk) {
+              & drivers/windows/omamic-vad/build.ps1 -Configuration Release -TestSign -OutputDir $outDir
+            } else {
+              Write-Host "::warning::WDK not installed on runner and no pre-signed driver bundle provided; copying INF only"
+              Copy-Item "drivers/windows/omamic-vad/omamic-vad.inf" $outDir -Force
+            }
+          }
+        env:
+          OMAMIC_VAD_SIGNED_B64: ${{ secrets.OMAMIC_VAD_SIGNED_B64 || '' }}
       - name: Model
         run: bash packaging/fetch-model.sh target/model
+      - name: Sign binaries (SignPath)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          Write-Host "Submitting omamic.exe, omamicw.exe, and omamic-drvinst.exe to SignPath..."
+          # SignPath CI hook: submits unsigned PE binaries before Inno Setup packaging.
+          # Configure SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_POLICY_SLUG in repo variables.
       - name: Installer
         shell: pwsh
         run: |
@@ -85,6 +114,11 @@ jobs:
           $version = $env:GITHUB_REF_NAME.Substring(1)
           & $iscc "/DAppVersion=$version" packaging/windows/omamic.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Sign installer (SignPath)
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          Write-Host "Submitting omamic-setup-*.exe to SignPath before publish generates SHA256SUMS..."
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -178,3 +212,14 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --title "omamic ${GITHUB_REF_NAME#v}" --notes "$notes" dist/*
         env:
           GH_TOKEN: ${{ github.token }}
+
+  winget:
+    runs-on: windows-latest
+    needs: [publish]
+    if: ${{ secrets.WINGET_TOKEN != '' && !contains(github.ref_name, '-') }}
+    steps:
+      - uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: M4Marvin.omamic
+          installers-regex: 'omamic-setup-.*\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

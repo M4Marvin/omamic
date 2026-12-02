@@ -36,6 +36,29 @@ pub enum PairingState {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PairingTarget {
+    pub ip: String,
+    pub port: u16,
+    pub endpoint: SocketAddr,
+    pub fingerprint: String,
+    pub name: String,
+}
+
+/// Parses and validates an `omamic` pairing URI (`https://omamic.m4marvin.com/pair#...`
+/// or `omamic://pair#...`).
+#[uniffi::export]
+pub fn parse_pairing_uri(uri: String) -> Option<PairingTarget> {
+    let parsed = omamic_core::pairing_uri::parse(&uri).ok()?;
+    Some(PairingTarget {
+        ip: parsed.ip.to_string(),
+        port: parsed.port,
+        endpoint: parsed.endpoint(),
+        fingerprint: parsed.fingerprint,
+        name: parsed.name,
+    })
+}
+
 /// An address a computer could be listening on.
 pub fn reachable(address: &SocketAddr) -> bool {
     !address.ip().is_unspecified() && !address.ip().is_multicast() && address.port() >= 1024

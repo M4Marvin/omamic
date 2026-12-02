@@ -26,7 +26,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import audio.omamic.native.SensitivityMode
 import audio.omamic.native.Suppression
-import audio.omamic.native.UiView
+import audio.omamic.UiState
 import audio.omamic.native.VoiceEdit
 import kotlin.math.log10
 import kotlin.math.max
@@ -38,7 +38,7 @@ import kotlin.math.roundToInt
  */
 @Composable
 internal fun VoiceControls(
-    view: UiView,
+    view: UiState,
     enabled: Boolean,
     failure: FailureSurface? = null,
     inputLevel: (() -> Float?)? = null,

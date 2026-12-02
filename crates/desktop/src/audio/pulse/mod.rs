@@ -470,6 +470,7 @@ fn serve_connected(
         }),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         trusted: trusted.unwrap_or(saved.trusted),
+        ui: crate::ui_state::UiState::new(true),
     };
     let network = crate::server::start(claim, ports, || stop(0))?;
     let result = pump(

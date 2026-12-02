@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import java.net.InetAddress
+import java.time.Duration
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -26,7 +27,7 @@ class UpdatingNsdManager : ShadowNsdManager() {
     val callbacks = mutableListOf<Pair<Executor, NsdManager.ServiceInfoCallback>>()
 
     @Implementation(minSdk = 34)
-    protected fun registerServiceInfoCallback(
+    public fun registerServiceInfoCallback(
         info: NsdServiceInfo,
         executor: Executor,
         callback: NsdManager.ServiceInfoCallback,
@@ -35,7 +36,7 @@ class UpdatingNsdManager : ShadowNsdManager() {
     }
 
     @Implementation(minSdk = 34)
-    protected fun unregisterServiceInfoCallback(callback: NsdManager.ServiceInfoCallback) {
+    public fun unregisterServiceInfoCallback(callback: NsdManager.ServiceInfoCallback) {
         callbacks.removeAll { it.second === callback }
     }
 }
@@ -64,20 +65,23 @@ class NearbyUpdatesTest {
         discovery.start()
         val listener = requireNotNull(nsd.getDiscoveryListeners("_omamic._udp.")).last()
         listener.onServiceFound(service)
-        shadowOf(Looper.getMainLooper()).idle()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+        println("CALLBACKS=" + nsd.callbacks.size)
+        val listeners = nsd.getDiscoveryListeners("_omamic._udp.")
+        println("LISTENERS=" + (listeners?.size ?: -1))
         val (executor, callback) = nsd.callbacks.single()
         executor.execute { callback.onServiceUpdated(service) }
-        shadowOf(Looper.getMainLooper()).idle()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
         assertEquals("192.0.2.1:47165", computers.single().endpoint)
         assertEquals(2, computers.single().endpoints.size)
         service.hostAddresses = listOf(InetAddress.getByName("192.0.2.2"))
         executor.execute { callback.onServiceUpdated(service) }
-        shadowOf(Looper.getMainLooper()).idle()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
         assertEquals("192.0.2.2:47165", computers.single().endpoint)
         listener.onServiceLost(service)
-        shadowOf(Looper.getMainLooper()).idle()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
         executor.execute { callback.onServiceUpdated(service) }
-        shadowOf(Looper.getMainLooper()).idle()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
         assertTrue(computers.isEmpty())
         assertTrue(nsd.callbacks.isEmpty())
         discovery.stop()

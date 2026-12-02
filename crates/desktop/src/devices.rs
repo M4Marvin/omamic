@@ -119,8 +119,8 @@ pub fn forget_all() -> Result<()> {
 }
 
 /// Whether a daemon would answer a devices request right now; the socket
-/// only exists while it runs.
-#[cfg(target_os = "linux")]
+/// or pipe only exists while it runs.
+#[cfg(any(target_os = "linux", windows))]
 pub fn daemon_running() -> bool {
     connect().is_ok_and(|stream| stream.is_some())
 }
@@ -488,7 +488,10 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
         let client = std::mem::replace(&mut server, next);
         match connected {
             Ok(()) => spawn_handler(client, &hub),
-            Err(error) => warning!("devices pipe: {error}"),
+            Err(error) => {
+                warning!("devices pipe: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 }

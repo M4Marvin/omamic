@@ -71,6 +71,7 @@ pub struct Ports {
     pub command_slots: Arc<tokio::sync::Semaphore>,
     /// Pair phones without asking; from the saved settings or `--trusted`.
     pub trusted: bool,
+    pub ui: Arc<crate::ui_state::UiState>,
 }
 impl Ports {
     pub fn output(&self) -> Option<String> {
@@ -106,6 +107,31 @@ impl Drop for Network {
         }
     }
 }
+
+/// Calls `failed` unless the engine exits successfully. The drop guard also
+/// runs while a panic unwinds out of `Runtime::block_on`.
+struct FailureCallback<F: FnOnce()> {
+    callback: Option<F>,
+}
+impl<F: FnOnce()> FailureCallback<F> {
+    fn new(callback: F) -> Self {
+        Self {
+            callback: Some(callback),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.callback = None;
+    }
+}
+impl<F: FnOnce()> Drop for FailureCallback<F> {
+    fn drop(&mut self) {
+        if let Some(callback) = self.callback.take() {
+            callback();
+        }
+    }
+}
+
 /// The right to serve phones, which one omamic holds for its whole life.
 pub struct Claim {
     _lock: fs::File,
@@ -133,6 +159,7 @@ pub fn start(
 ) -> Result<Network> {
     let path = claim.path.clone();
     let identity = crate::identity::load_or_create(&path)?;
+    ports.ui.set_paired_empty(identity.trust.phones.is_empty());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -140,9 +167,10 @@ pub fn start(
     let thread = std::thread::Builder::new()
         .name("omamic-engine".into())
         .spawn(move || {
+            let mut failure = FailureCallback::new(failed);
             let result = runtime.block_on(listen(path, identity, ports, stopped));
-            if result.is_err() {
-                failed();
+            if result.is_ok() {
+                failure.disarm();
             }
             result
         })?;
@@ -181,11 +209,24 @@ async fn listen(
     let service_name = computer_name();
     let device_id =
         omamic_core::session::fingerprint(&identity.lock().unwrap().certificate).to_string();
-    let _discovery = crate::discovery::Publisher::try_new(
-        &service_name,
-        &device_id,
-        endpoint.local_addr()?.port(),
-    )?;
+    let local_port = endpoint.local_addr()?.port();
+    let lan_ip = detect_lan_ipv4();
+    let uri = omamic_core::pairing_uri::PairingUri {
+        version: 1,
+        ip: lan_ip,
+        port: local_port,
+        fingerprint: device_id.clone(),
+        name: service_name.clone(),
+    };
+    if let Ok(formatted) = uri.format() {
+        ports
+            .ui
+            .set_pairing_info(formatted, format!("{lan_ip}:{local_port}"));
+    }
+    let bind_addr = identity.lock().unwrap().bind;
+    let mut power_rx = ports.ui.take_power_rx();
+    let mut discovery =
+        Some(crate::discovery::Publisher::start(&service_name, &device_id, local_port).await?);
     // The daemon is listening and discoverable; a first install must not go
     // unnoticed.
     #[cfg(target_os = "linux")]
@@ -194,13 +235,64 @@ async fn listen(
     let mut workers = tokio::task::JoinSet::new();
     let mut window = Instant::now();
     let mut count = 0;
-    loop {
+    let result = loop {
         tokio::select! {
-            _ = &mut stop => break,
-            _ = hub.storage_failed() => break,
+            _ = &mut stop => break Ok(()),
+            _ = hub.storage_failed() => {
+                break Err("identity storage requires restart".into());
+            }
+            Some(power_ev) = async {
+                match &mut power_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match power_ev {
+                    crate::ui_state::PowerEvent::Suspend => {
+                        info!("system suspending; pausing streams cleanly");
+                    }
+                    crate::ui_state::PowerEvent::Resume => {
+                        info!("system resumed; recovering socket, mDNS, and audio endpoints");
+                        let mut backoff = Duration::from_millis(100);
+                        let mut rebound = false;
+                        for _ in 0..5 {
+                            match std::net::UdpSocket::bind(bind_addr) {
+                                Ok(sock) => {
+                                    if let Err(err) = endpoint.rebind(sock) {
+                                        warning!("UDP socket rebind failed: {err}");
+                                    } else {
+                                        rebound = true;
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    warning!("UDP bind on resume failed ({err}); retrying");
+                                }
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff *= 2;
+                        }
+                        if rebound {
+                            drop(discovery.take());
+                            match crate::discovery::Publisher::start(
+                                &service_name,
+                                &device_id,
+                                local_port,
+                            )
+                            .await
+                            {
+                                Ok(next) => discovery = Some(next),
+                                Err(err) => warning!("mDNS re-register on resume failed: {err}"),
+                            }
+                        }
+                        #[cfg(windows)]
+                        ports.lock().await.commands.notify_power_resume();
+                    }
+                }
+            }
             Some(_) = workers.join_next(), if !workers.is_empty() => {},
             incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { break; };
+                let Some(incoming) = incoming else { break Ok(()); };
                 if window.elapsed() >= Duration::from_secs(1) {
                     window = Instant::now();
                     count = 0;
@@ -217,12 +309,12 @@ async fn listen(
                 workers.spawn(serve_incoming(incoming, hub.clone(), ports.clone()));
             }
         }
-    }
+    };
     commands.abort();
     endpoint.close(close::ENDED, b"shutdown");
     workers.shutdown().await;
 
-    Ok(())
+    result
 }
 
 async fn serve_incoming(
@@ -260,7 +352,8 @@ async fn serve_connection(
     let first = tokio::time::timeout(Duration::from_secs(5), control.read()).await??;
     let cert = transport::peer_certificate(c)?;
     if matches!(first.message, Message::PairRequest { .. }) {
-        return pair(c, &mut control, hub, first, cert).await;
+        let ui = ports.lock().await.ui.clone();
+        return pair(c, &mut control, hub, &ui, first, cert).await;
     }
     if !matches!(first.message, Message::GetState {}) || !hub.trusted(&cert) {
         info!(
@@ -285,8 +378,14 @@ async fn serve_connection(
     }
     let who = hub.describe(&cert);
     info!("{who} connected from {}", c.remote_address().ip());
+    {
+        let ui = &ports.lock().await.ui;
+        ui.set_connected(Some(who.clone()));
+        ui.set_rtt_ms(u32::try_from(c.rtt().as_millis()).ok());
+    }
     let since = Instant::now();
     let result = serve_phone(c, &mut control, hub, ports, &cert, first.request_id).await;
+    ports.lock().await.ui.set_connected(None);
     info!(
         "{who} disconnected after {}: {}",
         elapsed(since.elapsed()),
@@ -418,6 +517,7 @@ async fn pair(
     c: &quinn::Connection,
     control: &mut Control,
     hub: &Arc<Hub>,
+    ui: &Arc<crate::ui_state::UiState>,
     request: Record,
     cert: Vec<u8>,
 ) -> transport::Result<()> {
@@ -444,10 +544,9 @@ async fn pair(
     } else {
         hub.replacement()
     };
-    // Trusted mode pairs without asking; the code is still logged so a
-    // cautious person can compare it anyway.
-    let allowed = if hub.trusted_mode() {
-        info!("{who} paired automatically (trusted mode)");
+    // Trusted mode and active QR pairing window auto-approve without a 60s popup.
+    let allowed = if hub.trusted_mode() || ui.qr_pairing_active() {
+        info!("{who} paired automatically");
         Some(Answer::Allowed)
     } else {
         let prompt = crate::approval::Request {
@@ -478,10 +577,23 @@ async fn pair(
     control.send.finish()?;
     let _ = tokio::time::timeout(Duration::from_secs(2), control.send.stopped()).await;
     if outcome == PairOutcome::Accepted {
+        ui.set_paired_empty(false);
+        ui.set_just_paired_phone(Some(name));
         Ok(())
     } else {
         Err("pairing declined".into())
     }
+}
+
+fn detect_lan_ipv4() -> std::net::Ipv4Addr {
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("1.1.1.1:80").is_ok()
+        && let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr()
+        && !addr.ip().is_unspecified()
+    {
+        return *addr.ip();
+    }
+    std::net::Ipv4Addr::LOCALHOST
 }
 
 /// Saves the phone if the person allowed it. `replaced` is the phone it
@@ -685,6 +797,7 @@ mod tests {
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             trusted: false,
+            ui: crate::ui_state::UiState::new(true),
         })
     }
 
@@ -759,5 +872,29 @@ mod tests {
         ));
         listener.abort();
         Ok(())
+    }
+
+    #[test]
+    fn failure_callback_reports_errors_and_panics_but_not_success() {
+        let called = Arc::new(AtomicBool::new(false));
+        {
+            let mut callback = FailureCallback::new(|| called.store(true, Ordering::Release));
+            callback.disarm();
+        }
+        assert!(!called.load(Ordering::Acquire));
+        {
+            let called = called.clone();
+            let _callback = FailureCallback::new(move || called.store(true, Ordering::Release));
+        }
+        assert!(called.load(Ordering::Acquire));
+
+        called.store(false, Ordering::Release);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let called = called.clone();
+            let _callback = FailureCallback::new(move || called.store(true, Ordering::Release));
+            panic!("injected engine panic");
+        }));
+        assert!(result.is_err());
+        assert!(called.load(Ordering::Acquire));
     }
 }

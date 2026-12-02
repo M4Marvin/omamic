@@ -57,6 +57,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, &'static str> {
             }
             "--trusted" if trusted.is_none() => trusted = Some(true),
             "--untrusted" if trusted.is_none() => trusted = Some(false),
+            "--first-run" => {}
             #[cfg(feature = "test-tone")]
             "--test-tone" if !tone => tone = true,
             _ => return Err("unknown or conflicting agent argument; see --help"),

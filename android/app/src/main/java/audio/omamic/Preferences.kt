@@ -25,7 +25,6 @@ internal fun Settings.toBundle(): Bundle =
         putBoolean("reconnect", reconnect)
         takeover?.let { putLong("takeover", it.toLong()) }
         putBoolean("raw_supported", rawSupported)
-        putIntArray("headset_ids", headsetIds.toIntArray())
     }
 
 internal fun settingsFrom(bundle: Bundle): Settings =
@@ -41,7 +40,6 @@ internal fun settingsFrom(bundle: Bundle): Settings =
         takeover =
             if (bundle.containsKey("takeover")) bundle.getLong("takeover").toULong() else null,
         rawSupported = bundle.getBoolean("raw_supported"),
-        headsetIds = bundle.getIntArray("headset_ids")?.toList().orEmpty(),
     )
 
 /** The stored preferences, as the core loaded them. */
@@ -97,7 +95,7 @@ internal class Preferences(private val context: Context) {
     }
 
     /** Pairing without the confirmation code; on for a trusted home network. */
-    suspend fun trustedMode(): Boolean = context.preferences.data.first()[trusted] ?: true
+    suspend fun trustedMode(): Boolean = context.preferences.data.first()[trusted] ?: false
 
     suspend fun writeTrusted(value: Boolean) {
         context.preferences.edit { p -> p[trusted] = value }

@@ -25,7 +25,7 @@ impl PcmProducer {
 }
 
 impl PcmConsumer {
-    /// Write native-endian f32 samples into a byte buffer of any length.
+    /// Write little-endian f32 samples into a byte buffer of any length.
     /// Missing samples and trailing bytes become silence. Returns how many
     /// ring samples were written.
     pub fn render(&mut self, bytes: &mut [u8]) -> usize {
@@ -43,7 +43,7 @@ impl PcmConsumer {
         let (first, second) = queued.as_slices();
         let (filled, silent) = frames.split_at_mut(count);
         for (frame, sample) in filled.iter_mut().zip(first.iter().chain(second)) {
-            *frame = sample.to_ne_bytes();
+            *frame = sample.to_le_bytes();
         }
         queued.commit_all();
         silent.as_flattened_mut().fill(0);
@@ -68,7 +68,7 @@ mod tests {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| f32::from_ne_bytes(*b))
+            .map(|b| f32::from_le_bytes(*b))
             .collect()
     }
 

@@ -42,6 +42,7 @@ pub struct SavedComputer {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Computer {
     name: String,
     certificate: Vec<u8>,
@@ -51,6 +52,7 @@ struct Computer {
 /// The stored form, unchanged since 0.1.0. `desktop` and `endpoint` are the
 /// selected computer; an empty `desktop` means none is selected.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Registry {
     registry_version: u8,
     certificate: Vec<u8>,

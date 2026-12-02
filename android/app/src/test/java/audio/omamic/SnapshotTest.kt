@@ -13,7 +13,7 @@ class SnapshotTest {
         assertEquals(endpoint, snapshot.endpoint)
         assertEquals(true, UsbSubnet(0xc0a82a81.toInt(), 24).contains(snapshot.endpoint!!))
         assertNull(Snapshot(view()).endpoint)
-        assertNull(Snapshot(UiViewInit()).endpoint)
+        assertNull(Snapshot(UiStateInit()).endpoint)
     }
 
     @Test

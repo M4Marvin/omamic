@@ -1,5 +1,6 @@
 package audio.omamic
 
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -26,6 +27,7 @@ class MainActivity : ComponentActivity() {
         // Edge to edge: the base colour reaches under both system bars.
         enableEdgeToEdge()
         val vm = ViewModelProvider(this)[SessionViewModel::class.java]
+        intent?.dataString?.let { vm.handlePairingUri(it) }
         setContent {
             // The core's permission asks arrive here, through the gate.
             var pending by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -82,7 +84,9 @@ class MainActivity : ComponentActivity() {
                     route = { revision, route -> vm.route(revision, route) },
                     refreshRoutes = vm::refreshRoutes,
                     voiceEdit = { edit -> vm.voiceEdit(edit) },
-                    trusted = view?.trusted ?: true,
+                    refreshReadings = vm::refreshReadings,
+                    microphoneLevel = vm::microphoneLevel,
+                    trusted = view.trusted,
                     setTrusted = vm::setTrusted,
                     onboarding = onboarding,
                     allowLocalNetwork = {
@@ -92,5 +96,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val vm = ViewModelProvider(this)[SessionViewModel::class.java]
+        intent.dataString?.let { vm.handlePairingUri(it) }
     }
 }

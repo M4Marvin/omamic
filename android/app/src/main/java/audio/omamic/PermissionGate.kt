@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import audio.omamic.native.Event
 
 /**
  * The one place effects meet the activity's permission launcher: the core asks, the activity runs
@@ -13,6 +12,10 @@ import audio.omamic.native.Event
 object PermissionGate {
     /** Installed by the activity; launches the system dialog. */
     @Volatile var launcher: ((permissions: List<String>) -> Unit)? = null
+
+    /** Installed by the view model. */
+    @Volatile var onPermissionOutcome: ((granted: Boolean, localNetwork: Boolean) -> Unit)? = null
+    @Volatile var onStartDiscovery: (() -> Unit)? = null
 
     /** The outcome callback of the ask in flight. */
     @Volatile private var waiting: ((granted: Boolean, localNetwork: Boolean) -> Unit)? = null
@@ -76,21 +79,21 @@ object PermissionGate {
     fun requestLocalNetwork(context: Context) {
         if (!needsLocalNetwork(context)) {
             deferredLocalNetwork = false
-            Core.process(Event.StartDiscovery)
+            onStartDiscovery?.invoke()
             return
         }
         waiting = { granted, _ ->
             deferredLocalNetwork = false
             if (granted) {
-                Core.process(Event.StartDiscovery)
+                onStartDiscovery?.invoke()
             } else {
-                Core.process(Event.PermissionOutcome(granted = false, localNetwork = true))
+                onPermissionOutcome?.invoke(false, true)
             }
         }
         val launcher = launcher
         if (launcher == null) {
             waiting = null
-            Core.process(Event.PermissionOutcome(granted = false, localNetwork = true))
+            onPermissionOutcome?.invoke(false, true)
         } else {
             launcher(listOf(LOCAL_NETWORK))
         }
@@ -103,7 +106,7 @@ object PermissionGate {
     }
 
     private fun answer(granted: Boolean, localNetwork: Boolean) {
-        Core.process(Event.PermissionOutcome(granted = granted, localNetwork = localNetwork))
+        onPermissionOutcome?.invoke(granted, localNetwork)
     }
 
     private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"

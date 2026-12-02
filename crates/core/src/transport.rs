@@ -319,6 +319,8 @@ pub fn peer_certificate(c: &quinn::Connection) -> Result<Vec<u8>> {
     Ok(chain[0].to_vec())
 }
 
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// One stream, one outstanding request; 32 incoming records/second, no pipelining.
 pub struct Control {
     pub send: quinn::SendStream,
@@ -347,15 +349,30 @@ impl Control {
         Ok(())
     }
     pub async fn read(&mut self) -> Result<Record> {
+        // The first record is the handshake/RPC that establishes the session.
+        // Bound the wait before its first byte, but leave later reads idle-safe:
+        // a connected phone may say nothing for minutes between requests.
+        let first_byte =
+            (self.count == 0).then(|| tokio::time::Instant::now() + CONTROL_READ_TIMEOUT);
+        self.read_before(first_byte).await
+    }
+    /// Reads one record with a deadline that also covers the arrival of its
+    /// first byte. Once any byte arrives, the rest of the record shares that
+    /// same deadline.
+    pub async fn read_with_timeout(&mut self, timeout: Duration) -> Result<Record> {
+        self.read_before(Some(tokio::time::Instant::now() + timeout))
+            .await
+    }
+    async fn read_before(&mut self, first_byte: Option<tokio::time::Instant>) -> Result<Record> {
         // Preserve partial input across select! cancellation (read_exact would
         // otherwise lose partial framing when media/destination demand wins).
-        self.fill_to(4).await?;
+        self.fill_to(4, first_byte).await?;
         let size =
             u32::from_be_bytes(self.input[..4].try_into().expect("four-byte prefix")) as usize;
         if size == 0 || size > MAX_CONTROL {
             return Err("control length".into());
         }
-        self.fill_to(size + 4).await?;
+        self.fill_to(size + 4, first_byte).await?;
         if self.window.elapsed() >= Duration::from_secs(1) {
             self.window = tokio::time::Instant::now();
             self.count = 0;
@@ -369,11 +386,17 @@ impl Control {
         self.started = None;
         Ok(record)
     }
-    async fn fill_to(&mut self, end: usize) -> Result<()> {
+    async fn fill_to(
+        &mut self,
+        end: usize,
+        first_byte: Option<tokio::time::Instant>,
+    ) -> Result<()> {
         while self.filled < end {
             let read = self.recv.read(&mut self.input[self.filled..end]);
             let n = if let Some(started) = self.started {
-                tokio::time::timeout_at(started + Duration::from_secs(5), read).await??
+                tokio::time::timeout_at(started + CONTROL_READ_TIMEOUT, read).await??
+            } else if let Some(deadline) = first_byte {
+                tokio::time::timeout_at(deadline, read).await??
             } else {
                 read.await?
             }
@@ -385,13 +408,45 @@ impl Control {
     }
 }
 
-#[derive(Default)]
+const MEDIA_SLOTS: usize = 8;
+
+struct SlotBuffer(Arc<bytes::BytesMut>);
+impl AsRef<[u8]> for SlotBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+struct MediaSlot {
+    buffer: Arc<bytes::BytesMut>,
+}
+
+/// Fixed-capacity datagram sender. Each slot owns one preallocated buffer and
+/// is reusable as soon as Quinn releases its last view of that buffer.
 pub struct MediaSender {
-    pending: [Option<bytes::Bytes>; 2],
+    slots: [MediaSlot; MEDIA_SLOTS],
+    dropped: u64,
+}
+impl Default for MediaSender {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| {
+                let mut buffer = bytes::BytesMut::with_capacity(MAX_DATAGRAM);
+                buffer.resize(MAX_DATAGRAM, 0);
+                MediaSlot {
+                    buffer: Arc::new(buffer),
+                }
+            }),
+            dropped: 0,
+        }
+    }
 }
 impl MediaSender {
-    /// At most two submitted frames, regardless of their encoded byte sizes. A slot
-    /// becomes reusable when Quinn releases its shared Bytes, not on a guessed timer.
+    /// Frames not submitted because every preallocated slot was still in flight.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
     pub async fn send(&mut self, connection: &quinn::Connection, packet: &[u8]) -> Result<bool> {
         if packet.len()
             > connection
@@ -402,25 +457,27 @@ impl MediaSender {
             return Err("path datagram limit".into());
         }
         // Capture callbacks can contain several codec frames. On a single-thread
-        // runtime the connection driver cannot drain the first two until we
+        // runtime the connection driver cannot drain the first slots until we
         // yield; treating that scheduling delay as congestion drops clean audio.
         if self
-            .pending
+            .slots
             .iter()
-            .all(|slot| slot.as_ref().is_some_and(|bytes| !bytes.is_unique()))
+            .all(|slot| Arc::strong_count(&slot.buffer) != 1)
         {
             tokio::task::yield_now().await;
         }
         let Some(slot) = self
-            .pending
+            .slots
             .iter_mut()
-            .find(|slot| slot.as_ref().is_none_or(bytes::Bytes::is_unique))
+            .find(|slot| Arc::strong_count(&slot.buffer) == 1)
         else {
+            self.dropped = self.dropped.saturating_add(1);
             return Ok(false);
         };
-        let bytes = bytes::Bytes::copy_from_slice(packet);
-        connection.send_datagram(bytes.clone())?;
-        *slot = Some(bytes);
+        let buffer = Arc::get_mut(&mut slot.buffer).expect("slot has no outstanding views");
+        buffer[..packet.len()].copy_from_slice(packet);
+        let bytes = bytes::Bytes::from_owner(SlotBuffer(slot.buffer.clone())).slice(..packet.len());
+        connection.send_datagram(bytes)?;
         Ok(true)
     }
 }

@@ -230,9 +230,8 @@ pub async fn approve(request: &Request<'_>, abandoned: impl Future<Output = ()>)
 mod toast {
     use super::{APPROVAL_WINDOW, Answer, Future, escape};
     use std::ffi::c_void;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::sync::oneshot;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
     use windows::UI::Notifications::{
@@ -259,7 +258,7 @@ mod toast {
     const ACTIVATOR: GUID = GUID::from_u128(0xBFD99F34_90AE_4D6D_A33A_6EB4D6FCC2A4);
 
     /// One slot: `Hub::begin_pairing` lets only one prompt be open at a time.
-    static PENDING: Mutex<Option<(u64, oneshot::Sender<Result<Answer>>)>> = Mutex::new(None);
+    static PENDING: Mutex<Option<(u64, mpsc::Sender<Result<Answer>>)>> = Mutex::new(None);
 
     fn settle(id: u64, answer: Result<Answer>) {
         let mut pending = PENDING.lock().unwrap();
@@ -409,8 +408,43 @@ mod toast {
         details: &str,
         abandoned: impl Future<Output = ()>,
     ) -> Result<Answer> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let question = question.to_owned();
+        let details = details.to_owned();
+        let mut task = tokio::task::spawn_blocking({
+            let cancelled = cancelled.clone();
+            move || ask_blocking(question, details, cancelled)
+        });
+        tokio::select! {
+            answer = &mut task => match answer {
+                Ok(answer) => answer,
+                Err(error) => Err(Error::new(E_FAIL, error.to_string())),
+            },
+            _ = tokio::time::sleep(APPROVAL_WINDOW) => {
+                cancelled.store(true, Ordering::Release);
+                let _ = task.await;
+                Ok(Answer::Unanswered)
+            }
+            _ = abandoned => {
+                cancelled.store(true, Ordering::Release);
+                let _ = task.await;
+                Ok(Answer::Unanswered)
+            }
+        }
+    }
+
+    /// COM, registry and WinRT objects stay on this blocking thread for their
+    /// whole lifetime. The async side only waits for the answer or cancellation.
+    fn ask_blocking(
+        question: String,
+        details: String,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Answer> {
         static REGISTERED: Mutex<bool> = Mutex::new(false);
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(Answer::Unanswered);
+        }
         {
             let mut registered = REGISTERED.lock().unwrap();
             if !*registered {
@@ -430,8 +464,8 @@ mod toast {
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(format!(
             r#"<toast scenario="reminder" launch="deny {id}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><actions><action content="Allow" arguments="allow {id}" activationType="foreground"/><action content="Deny" arguments="deny {id}" activationType="foreground"/></actions></toast>"#,
-            escape(question),
-            escape(details)
+            escape(&question),
+            escape(&details)
         )))?;
         let toast = ToastNotification::CreateToastNotification(&xml)?;
         toast.SetExpirationTime(&expiry()?)?;
@@ -457,16 +491,37 @@ mod toast {
             settle(id, Err(E_FAIL.into()));
             Ok(())
         }))?;
-        let (sender, answer) = oneshot::channel();
+        let (sender, answer) = mpsc::channel();
         *PENDING.lock().unwrap() = Some((id, sender));
-        notifier.Show(&toast)?;
-        let answer = tokio::select! {
-            answer = answer => answer.unwrap_or(Ok(Answer::Unanswered)),
-            _ = tokio::time::sleep(APPROVAL_WINDOW) => Ok(Answer::Unanswered),
-            _ = abandoned => Ok(Answer::Unanswered),
+        if let Err(error) = notifier.Show(&toast) {
+            clear_pending(id);
+            let _ = notifier.Hide(&toast);
+            return Err(error);
+        }
+        let deadline = std::time::Instant::now() + APPROVAL_WINDOW;
+        let answer = loop {
+            if cancelled.load(Ordering::Acquire) {
+                break Ok(Answer::Unanswered);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break Ok(Answer::Unanswered);
+            }
+            match answer.recv_timeout(deadline - now) {
+                Ok(answer) => break answer,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(Answer::Unanswered),
+            }
         };
-        PENDING.lock().unwrap().take();
+        clear_pending(id);
         let _ = notifier.Hide(&toast);
         answer
+    }
+
+    fn clear_pending(id: u64) {
+        let mut pending = PENDING.lock().unwrap();
+        if pending.as_ref().is_some_and(|(current, _)| *current == id) {
+            pending.take();
+        }
     }
 }

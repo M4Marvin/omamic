@@ -36,7 +36,7 @@ type Task<T> = JoinHandle<std::result::Result<T, String>>;
 struct MicStart {
     request_id: u32,
     config: Config,
-    worker: Task<Worker>,
+    worker: Task<(Worker, Receiver)>,
 }
 
 enum VoiceChange {
@@ -50,19 +50,19 @@ enum VoiceChange {
         request_id: u32,
         settings: VoiceSettings,
         expected: u64,
-        next: Option<Worker>,
+        next: Box<Option<Worker>>,
         task: Task<()>,
     },
 }
 
 enum VoiceStep {
-    Prepared(std::result::Result<std::result::Result<Option<Worker>, String>, JoinError>),
+    Prepared(Box<std::result::Result<std::result::Result<Option<Worker>, String>, JoinError>>),
     Persisted(std::result::Result<std::result::Result<(), String>, JoinError>),
 }
 
 async fn next_step(change: &mut VoiceChange) -> VoiceStep {
     match change {
-        VoiceChange::Preparing { task, .. } => VoiceStep::Prepared(task.await),
+        VoiceChange::Preparing { task, .. } => VoiceStep::Prepared(Box::new(task.await)),
         VoiceChange::Committing { task, .. } => VoiceStep::Persisted(task.await),
     }
 }
@@ -121,6 +121,11 @@ fn retire(worker: Option<Worker>) {
     }
 }
 
+/// Opus allocates native encoder state, so construct it off the audio runtime.
+async fn prepare_encoder(config: Config) -> Result<Encoder> {
+    Ok(tokio::task::spawn_blocking(move || Encoder::try_new(config)).await??)
+}
+
 struct Streaming<'a> {
     c: &'a quinn::Connection,
     control: &'a mut Control,
@@ -155,7 +160,7 @@ pub async fn run(
     let result = stream.serve().await;
     stream.ports.reset.store(true, Ordering::Release);
     let next = match stream.voice_change.take() {
-        Some(VoiceChange::Committing { next, .. }) => next,
+        Some(VoiceChange::Committing { next, .. }) => *next,
         _ => None,
     };
     let workers = [stream.voice.take(), next];
@@ -274,20 +279,20 @@ impl<'a> Streaming<'a> {
 
     async fn mic_ready(
         &mut self,
-        prepared: std::result::Result<std::result::Result<Worker, String>, JoinError>,
+        prepared: std::result::Result<std::result::Result<(Worker, Receiver), String>, JoinError>,
     ) -> Result<()> {
         let MicStart {
             request_id, config, ..
         } = self.mic_start.take().ok_or("missing microphone start")?;
-        let next = match prepared.map_err(|e| e.to_string()).and_then(|r| r) {
-            Ok(worker) => worker,
+        let (next, receiver) = match prepared.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(prepared) => prepared,
             Err(error) => {
                 warning!("microphone voice preparation failed: {error}");
                 return self.error(request_id, Code::Invalid).await;
             }
         };
         retire(self.voice.replace(next));
-        self.receiver = Some(Receiver::try_new(config)?);
+        self.receiver = Some(receiver);
         self.mic.clear();
         self.ports.reset.store(true, Ordering::Release);
         self.session.start(config).map_err(|_| "start")?;
@@ -324,7 +329,7 @@ impl<'a> Streaming<'a> {
                 }),
                 VoiceStep::Prepared(prepared),
             ) => {
-                let prepared = prepared.map_err(|e| e.to_string()).and_then(|r| r);
+                let prepared = (*prepared).map_err(|e| e.to_string()).and_then(|r| r);
                 self.voice_prepared(request_id, settings, expected, prepared)
                     .await
             }
@@ -339,14 +344,14 @@ impl<'a> Streaming<'a> {
                 VoiceStep::Persisted(persisted),
             ) => {
                 if self.session.revision != expected {
-                    retire(next);
+                    retire(*next);
                     return self.error(request_id, Code::RevisionConflict).await;
                 }
                 if !matches!(persisted, Ok(Ok(()))) {
-                    retire(next);
+                    retire(*next);
                     return self.error(request_id, Code::Invalid).await;
                 }
-                self.voice_committed(request_id, settings, next).await
+                self.voice_committed(request_id, settings, *next).await
             }
             _ => Err("voice change out of order".into()),
         }
@@ -374,6 +379,7 @@ impl<'a> Streaming<'a> {
             label: self.ports.label.clone(),
             voice: settings,
             trusted: self.ports.trusted,
+            ..Default::default()
         };
         let task = tokio::task::spawn_blocking(move || {
             crate::settings::save(&saved).map_err(|e| e.to_string())
@@ -382,7 +388,7 @@ impl<'a> Streaming<'a> {
             request_id,
             settings,
             expected,
-            next,
+            next: Box::new(next),
             task,
         });
         Ok(())
@@ -590,11 +596,15 @@ impl<'a> Streaming<'a> {
             self.mic_start = Some(MicStart {
                 request_id,
                 config,
-                worker: tokio::task::spawn_blocking(move || Worker::try_new(settings)),
+                worker: tokio::task::spawn_blocking(move || {
+                    let worker = Worker::try_new(settings)?;
+                    let receiver = Receiver::try_new(config).map_err(|error| error.to_string())?;
+                    Ok::<_, String>((worker, receiver))
+                }),
             });
             return Ok(None);
         }
-        let encoder = Encoder::try_new(config)?;
+        let encoder = prepare_encoder(config).await?;
         if self
             .ports
             .capture
@@ -636,7 +646,7 @@ impl<'a> Streaming<'a> {
 
     /// Listening to an output that is gone starts silent and waits for it.
     async fn start_playback(&mut self, config: Config) -> Result<Message> {
-        let encoder = Encoder::try_new(config)?;
+        let encoder = prepare_encoder(config).await?;
         if self.ports.capture.is_some() && !self.activate_capture().await {
             return Ok(Message::Error {
                 code: Code::RouteConflict,
@@ -756,6 +766,7 @@ impl<'a> Streaming<'a> {
             route: Some(route.clone()),
             voice: self.ports.voice,
             trusted: self.ports.trusted,
+            ..Default::default()
         };
         let open = open_capture(self.ports, route.clone());
         self.route_work = Some(RouteWork::Apply {
@@ -832,6 +843,7 @@ impl<'a> Streaming<'a> {
                     now.as_secs_f64(),
                     &mut self.mic,
                     self.voice.as_mut(),
+                    &self.ports.ui,
                 ),
             )
             .await??;
@@ -851,6 +863,9 @@ impl<'a> Streaming<'a> {
             let Ok(frame) = capture.samples.pop() else {
                 break;
             };
+            if frame.gap.swap(false, Ordering::AcqRel) {
+                self.captured_frames = 0;
+            }
             if popped == 0 && frame.at.elapsed() > Duration::from_millis(40) {
                 while capture.samples.pop().is_ok() {}
                 self.captured_frames = 0;
@@ -928,15 +943,25 @@ async fn fill_mic(
     now: f64,
     mic: &mut MicBlock,
     mut voice: Option<&mut Worker>,
+    ui: &crate::ui_state::UiState,
 ) -> Result<()> {
-    // Voice processing works on whole codec frames, so it decodes a frame ahead.
-    let block = if voice.is_some() { FRAME } else { CHUNK };
-    receiver.set_render_quantum(frames.max(block));
+    // Inline DSP does not need a frame of receiver lookahead. Only the
+    // DeepFilterNet worker consumes whole frames and keeps that deeper queue.
+    let lookahead = if voice
+        .as_ref()
+        .is_some_and(|worker| Worker::is_background(worker))
+    {
+        FRAME
+    } else {
+        CHUNK
+    };
+    receiver.set_render_quantum(frames.max(lookahead));
     let mut remaining = frames.min(omamic_core::pcm::CAPACITY);
     while remaining > 0 {
         if mic.offset == mic.len {
             let generation = receiver.generation();
-            for chunk in mic.samples[..block].as_chunks_mut::<CHUNK>().0 {
+            let decode = if voice.is_some() { FRAME } else { lookahead };
+            for chunk in mic.samples[..decode].as_chunks_mut::<CHUNK>().0 {
                 receiver.render(now, chunk)?;
             }
             if let Some(voice) = &mut voice {
@@ -946,7 +971,7 @@ async fn fill_mic(
                 voice.process(&mut mic.samples).await?;
             }
             mic.offset = 0;
-            mic.len = block;
+            mic.len = decode;
         }
         let take = remaining
             .min(mic.len - mic.offset)
@@ -954,7 +979,15 @@ async fn fill_mic(
         if take == 0 {
             break;
         }
-        producer.push(&mic.samples[mic.offset..mic.offset + take]);
+        let slice = &mut mic.samples[mic.offset..mic.offset + take];
+        if ui.is_muted() {
+            slice.fill(0.0);
+            ui.set_mic_level(0.0);
+        } else {
+            let peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            ui.set_mic_level(peak);
+        }
+        producer.push(slice);
         mic.offset += take;
         remaining -= take;
     }
@@ -1024,6 +1057,7 @@ mod tests {
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             trusted: false,
+            ui: crate::ui_state::UiState::new(true),
         })
     }
 
@@ -1524,8 +1558,9 @@ mod tests {
             }
         ));
         let late = Instant::now() - Duration::from_millis(100);
+        let gap = Arc::new(AtomicBool::new(false));
         for _ in 0..FRAME * 2 {
-            let _ = captured.push(crate::audio::Captured::new([0.1, 0.1], late));
+            let _ = captured.push(crate::audio::Captured::new([0.1, 0.1], late, gap.clone()));
         }
         wake.signal();
         assert!(pushed(&mut control).await.is_err(), "the route was dropped");

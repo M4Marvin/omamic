@@ -8,11 +8,11 @@ mod android;
 pub mod audio;
 pub mod engine;
 pub mod failure;
+pub mod helpers;
 #[cfg(not(target_os = "android"))]
 mod host;
 pub mod identity;
 pub mod pairing;
-pub mod ui;
 
 #[cfg(target_os = "android")]
 use android as platform;
@@ -28,6 +28,7 @@ pub use engine::{
     is_capture_source,
 };
 pub use failure::Failure;
+pub use helpers::*;
 pub use identity::SavedComputer;
 pub use identity::{
     registry_create, registry_forget, registry_phone, registry_remember, registry_saved,
@@ -37,7 +38,7 @@ pub use omamic_core::protocol::{
     Code, DesktopRoutes, Endpoint, InputSensitivity, Route, Suppression, VoiceRuntime,
     VoiceSettings,
 };
-pub use pairing::{Pairing, PairingState, manual_endpoint};
+pub use pairing::{Pairing, PairingState, PairingTarget, manual_endpoint, parse_pairing_uri};
 
 uniffi::setup_scaffolding!();
 

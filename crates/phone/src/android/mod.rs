@@ -156,6 +156,11 @@ impl Drop for Device {
     }
 }
 
+// SAFETY: a device handle is an opaque pointer used from one owner at a time;
+// realtime callbacks receive the stable bridge pointer, not the Device.
+unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
+
 /// Android shows a native panic only if it reaches logcat.
 pub fn log_panics() {
     static PANIC_LOG: std::sync::Once = std::sync::Once::new();

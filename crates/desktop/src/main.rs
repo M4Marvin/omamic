@@ -13,6 +13,10 @@ mod platform;
 mod server;
 mod settings;
 mod stream;
+mod ui_state;
+mod update_check;
+#[cfg(target_os = "windows")]
+mod windows;
 
 fn main() -> std::process::ExitCode {
     match run() {

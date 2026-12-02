@@ -113,6 +113,7 @@ fn serve(
         commands: crate::audio::CommandSender::PipeWire(commands),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         trusted,
+        ui: crate::ui_state::UiState::new(true),
     };
     let (failed, failure) = pw::channel::channel::<()>();
     let _failure = failure.attach(mainloop.loop_(), {

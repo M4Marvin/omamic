@@ -111,7 +111,7 @@ internal fun SettingsScreen(
         }
     else
         VoiceControls(
-            view = ui.view,
+            view = ui,
             enabled = !busy && !status.inUse && status.connected,
             failure = ui.session.error,
             inputLevel = microphoneLevel.takeIf { status.running(0) },

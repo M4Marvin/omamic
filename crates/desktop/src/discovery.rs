@@ -2,6 +2,7 @@ use mdns_sd::{ServiceDaemon, ServiceInfo};
 
 pub struct Publisher(Option<ServiceDaemon>);
 impl Publisher {
+    /// Blocking constructor for setup before the async runtime starts.
     pub fn try_new(name: &str, id: &str, port: u16) -> omamic_core::transport::Result<Self> {
         if std::env::var_os("OMAMIC_DISABLE_DISCOVERY").is_some() {
             return Ok(Self(None));
@@ -28,6 +29,14 @@ impl Publisher {
             return Err(error.into());
         }
         Ok(Self(Some(daemon)))
+    }
+
+    /// Creates and registers the mDNS service on the blocking pool. Async
+    /// callers must use this instead of try_new on a current-thread runtime.
+    pub async fn start(name: &str, id: &str, port: u16) -> omamic_core::transport::Result<Self> {
+        let name = name.to_owned();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || Self::try_new(&name, &id, port)).await?
     }
 }
 impl Drop for Publisher {

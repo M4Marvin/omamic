@@ -285,8 +285,9 @@ pub fn open(
     let stream =
         pw::stream::StreamRc::new(core.clone(), "omamic Playback Capture", properties(route))?;
     let fault = Arc::new(AtomicBool::new(false));
+    let gap = Arc::new(AtomicBool::new(false));
     let (producer, samples) = rtrb::RingBuffer::new(CAPACITY);
-    let listener = listen(&stream, producer, fault.clone(), wake.clone())?;
+    let listener = listen(&stream, producer, fault.clone(), gap.clone(), wake.clone())?;
     let flags = pw::stream::StreamFlags::MAP_BUFFERS
         | pw::stream::StreamFlags::RT_PROCESS
         | pw::stream::StreamFlags::INACTIVE
@@ -346,6 +347,7 @@ fn listen(
     stream: &pw::stream::StreamRc,
     producer: rtrb::Producer<Captured>,
     fault: Arc<AtomicBool>,
+    gap: Arc<AtomicBool>,
     wake: Wake,
 ) -> Result<pw::stream::StreamListener<rtrb::Producer<Captured>>> {
     let ready = Arc::new(AtomicBool::new(false));
@@ -386,7 +388,11 @@ fn listen(
             let end = start.saturating_add(size).min(bytes.len());
             let at = std::time::Instant::now();
             for frame in crate::audio::stereo(&bytes[start..end]) {
-                if producer.push(Captured::new(frame, at)).is_err() {
+                if producer
+                    .push(Captured::new(frame, at, gap.clone()))
+                    .is_err()
+                {
+                    gap.store(true, Ordering::Release);
                     break;
                 }
             }

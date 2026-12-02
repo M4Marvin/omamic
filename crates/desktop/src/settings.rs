@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 fn default_trusted() -> bool {
+    false
+}
+
+fn default_check_updates() -> bool {
     true
 }
 
@@ -15,10 +19,13 @@ pub struct Settings {
     pub label: Option<String>,
     #[serde(default)]
     pub voice: omamic_core::protocol::VoiceSettings,
-    /// Trusted network: pair phones without asking. A fork toggle for a
-    /// private LAN; `--trusted`/`--untrusted` override it for one run.
+    /// Trusted network: pair phones without asking. Disabled by default so a
+    /// fresh install prompts; `--trusted`/`--untrusted` override it for one run.
     #[serde(default = "default_trusted")]
     pub trusted: bool,
+    /// Poll GitHub Releases at most once per 24 hours in release builds.
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -27,7 +34,8 @@ impl Default for Settings {
             route: None,
             label: None,
             voice: Default::default(),
-            trusted: true,
+            trusted: default_trusted(),
+            check_updates: default_check_updates(),
         }
     }
 }
@@ -70,6 +78,14 @@ fn write(path: &Path, settings: &Settings) -> Result<(), Box<dyn std::error::Err
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn fresh_install_requires_explicit_pairing_approval() {
+        assert!(!Settings::default().trusted);
+        let restored: Settings = serde_json::from_slice(br#"{"revision":0,"route":null}"#).unwrap();
+        assert!(!restored.trusted);
+    }
+
     #[test]
     fn route_commit_keeps_stable_names_and_revision() {
         let mut nonce = [0; 8];
@@ -88,6 +104,7 @@ mod tests {
             }),
             label: Some("Speakers".into()),
             trusted: true,
+            ..Default::default()
         };
         write(&path, &settings).unwrap();
         let restored: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -112,6 +129,7 @@ mod tests {
         let restored = read(&path).unwrap();
         assert_eq!(restored.revision, 0);
         assert_eq!(restored.route, None);
+        assert!(!restored.trusted);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }

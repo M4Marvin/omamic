@@ -274,4 +274,9 @@
     <string name="failure_pairing_full">%1$s reached its paired device limit. Remove a phone on desktop.</string>
     <string name="failure_prompt_unavailable">Open omamic on your computer to approve pairing.</string>
     <string name="failure_internal">Something went wrong internally.</string>
+    <string name="scan_qr">Scan QR</string>
+    <string name="scan_qr_body">Scan the QR code shown in omamic on your computer, or paste its pairing link below.</string>
+    <string name="scan_qr_open_camera">Open QR scanner</string>
+    <string name="scan_qr_uri_label">Pairing link</string>
+    <string name="scan_qr_invalid">Invalid pairing link</string>
 </resources>

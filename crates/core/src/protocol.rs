@@ -86,8 +86,8 @@ impl Config {
     }
 }
 
-/// Media header flags. Bit 0: the payload ends with a one-byte length and a
-/// redundant copy of the previous frame, so a single lost datagram costs
+/// Media header flags. Bit 0: the payload ends with a two-byte big-endian
+/// length and a redundant copy of the previous frame, so a single lost datagram costs
 /// nothing. Receivers that ignore the bit would misread the payload, so both
 /// ends of a session must agree; the fork sets the flag on every packet.
 pub const FLAG_REDUNDANT: u8 = 1;

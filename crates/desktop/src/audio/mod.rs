@@ -58,18 +58,26 @@ pub const PLATFORM: &str = "Windows";
 pub const CAPACITY: usize = 2048;
 
 /// One stereo frame of computer audio and when its buffer arrived.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Captured {
     pub samples: [f32; 2],
     pub at: std::time::Instant,
+    /// Shared with the capture callback. Set when the ring overflows so the
+    /// network loop can discard a partial Opus frame instead of splicing it.
+    pub gap: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Captured {
     /// A non-finite sample would poison the encoder, so it becomes silence.
-    pub fn new(samples: [f32; 2], at: std::time::Instant) -> Self {
+    pub fn new(
+        samples: [f32; 2],
+        at: std::time::Instant,
+        gap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             samples: samples.map(|sample| if sample.is_finite() { sample } else { 0.0 }),
             at,
+            gap,
         }
     }
 }
@@ -92,10 +100,17 @@ mod tests {
     #[test]
     fn a_non_finite_sample_is_captured_as_silence() {
         let at = std::time::Instant::now();
-        assert_eq!(Captured::new([0.5, -0.25], at).samples, [0.5, -0.25]);
-        assert_eq!(Captured::new([f32::NAN, 0.5], at).samples, [0.0, 0.5]);
+        let gap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         assert_eq!(
-            Captured::new([f32::INFINITY, f32::NEG_INFINITY], at).samples,
+            Captured::new([0.5, -0.25], at, gap.clone()).samples,
+            [0.5, -0.25]
+        );
+        assert_eq!(
+            Captured::new([f32::NAN, 0.5], at, gap.clone()).samples,
+            [0.0, 0.5]
+        );
+        assert_eq!(
+            Captured::new([f32::INFINITY, f32::NEG_INFINITY], at, gap).samples,
             [0.0, 0.0]
         );
     }

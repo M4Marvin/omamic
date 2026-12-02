@@ -45,11 +45,9 @@ import androidx.compose.ui.unit.dp
 import audio.omamic.native.Computer
 import audio.omamic.native.Failure
 import audio.omamic.native.Link
-import audio.omamic.native.NoteKind
 import audio.omamic.native.Route
 import audio.omamic.native.SavedComputer
 import audio.omamic.native.Settings
-import audio.omamic.native.UiView
 import audio.omamic.native.VoiceEdit
 import kotlinx.coroutines.launch
 
@@ -61,7 +59,7 @@ private enum class Screen {
 
 @Composable
 internal fun DevicesApp(
-    view: UiView?,
+    view: UiState?,
     start: (Settings?) -> Unit,
     stop: () -> Unit,
     connect: () -> Unit,
@@ -83,7 +81,7 @@ internal fun DevicesApp(
     onboarding: Boolean = false,
     allowLocalNetwork: () -> Unit = {},
 ) {
-    val ui = view?.let { UiState(it) } ?: UiState.empty()
+    val ui = view ?: UiState.empty()
     val context = LocalContext.current
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
     BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
@@ -94,7 +92,7 @@ internal fun DevicesApp(
             if (ui.selected != null) screen = Screen.Home
         }
     }
-    val status = remember(view) { Snapshot(view ?: UiViewInit()) }
+    val status = remember(view) { Snapshot(view ?: UiStateInit()) }
     val busy = ui.session.audioPending || ui.pairingName != null
     val selected = ui.saved.firstOrNull { it.fingerprint == ui.selected }
     val wifi = rememberLocalNetworkAvailable().value

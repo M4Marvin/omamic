@@ -68,26 +68,27 @@ static PCFILTER_DESCRIPTOR g_TopoFilterDescriptor = {
 
 class CMiniportTopologyOmamicVad : public IMiniportTopology, public CUnknown {
 public:
-    DECLARE_STD_CONSTRUCTOR(CMiniportTopologyOmamicVad);
+    DECLARE_STD_UNKNOWN();
+    explicit CMiniportTopologyOmamicVad(PUNKNOWN UnknownOuter) : CUnknown(UnknownOuter) {}
     ~CMiniportTopologyOmamicVad() override = default;
 
     IMP_IMiniportTopology;
-
-    STDMETHODIMP NonDelegatingQueryInterface(REFIID Interface, PVOID* Object) override {
-        if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-            *Object = PVOID(PUNKNOWN(PMINIPORTTOPOLOGY(this)));
-        } else if (IsEqualGUIDAligned(Interface, IID_IMiniport)) {
-            *Object = PVOID(PMINIPORT(this));
-        } else if (IsEqualGUIDAligned(Interface, IID_IMiniportTopology)) {
-            *Object = PVOID(PMINIPORTTOPOLOGY(this));
-        } else {
-            *Object = NULL;
-            return STATUS_INVALID_PARAMETER;
-        }
-        PUNKNOWN(*Object)->AddRef();
-        return STATUS_SUCCESS;
-    }
 };
+
+STDMETHODIMP CMiniportTopologyOmamicVad::NonDelegatingQueryInterface(REFIID Interface, PVOID* Object) {
+    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
+        *Object = PVOID(PUNKNOWN(PMINIPORTTOPOLOGY(this)));
+    } else if (IsEqualGUIDAligned(Interface, IID_IMiniport)) {
+        *Object = PVOID(PMINIPORT(this));
+    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportTopology)) {
+        *Object = PVOID(PMINIPORTTOPOLOGY(this));
+    } else {
+        *Object = NULL;
+        return STATUS_INVALID_PARAMETER;
+    }
+    PUNKNOWN(*Object)->AddRef();
+    return STATUS_SUCCESS;
+}
 
 STDMETHODIMP CMiniportTopologyOmamicVad::GetDescription(PPCFILTER_DESCRIPTOR* Description) {
     *Description = &g_TopoFilterDescriptor;

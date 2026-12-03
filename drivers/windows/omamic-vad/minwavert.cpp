@@ -93,7 +93,8 @@ class CMiniportWaveRtStreamOmamicVad;
 
 class CMiniportWaveRtOmamicVad : public IMiniportWaveRT, public CUnknown {
 public:
-    DECLARE_STD_CONSTRUCTOR(CMiniportWaveRtOmamicVad);
+    DECLARE_STD_UNKNOWN();
+    explicit CMiniportWaveRtOmamicVad(PUNKNOWN UnknownOuter) : CUnknown(UnknownOuter) {}
     ~CMiniportWaveRtOmamicVad() override = default;
 
     void SetRing(POMAMIC_VAD_RING Ring) { m_Ring = Ring; }
@@ -101,32 +102,33 @@ public:
 
     IMP_IMiniportWaveRT;
 
-    STDMETHODIMP NonDelegatingQueryInterface(REFIID Interface, PVOID* Object) override {
-        if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-            *Object = PVOID(PUNKNOWN(PMINIPORTWAVERT(this)));
-        } else if (IsEqualGUIDAligned(Interface, IID_IMiniport)) {
-            *Object = PVOID(PMINIPORT(this));
-        } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRT)) {
-            *Object = PVOID(PMINIPORTWAVERT(this));
-        } else {
-            *Object = NULL;
-            return STATUS_INVALID_PARAMETER;
-        }
-        PUNKNOWN(*Object)->AddRef();
-        return STATUS_SUCCESS;
-    }
-
 private:
     PPORTWAVERT m_Port = NULL;
     POMAMIC_VAD_RING m_Ring = NULL;
 };
+
+STDMETHODIMP CMiniportWaveRtOmamicVad::NonDelegatingQueryInterface(REFIID Interface, PVOID* Object) {
+    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
+        *Object = PVOID(PUNKNOWN(PMINIPORTWAVERT(this)));
+    } else if (IsEqualGUIDAligned(Interface, IID_IMiniport)) {
+        *Object = PVOID(PMINIPORT(this));
+    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRT)) {
+        *Object = PVOID(PMINIPORTWAVERT(this));
+    } else {
+        *Object = NULL;
+        return STATUS_INVALID_PARAMETER;
+    }
+    PUNKNOWN(*Object)->AddRef();
+    return STATUS_SUCCESS;
+}
 
 class CMiniportWaveRtStreamOmamicVad :
     public IMiniportWaveRTStreamNotification,
     public CUnknown
 {
 public:
-    DECLARE_STD_CONSTRUCTOR(CMiniportWaveRtStreamOmamicVad);
+    DECLARE_STD_UNKNOWN();
+    explicit CMiniportWaveRtStreamOmamicVad(PUNKNOWN UnknownOuter) : CUnknown(UnknownOuter) {}
     ~CMiniportWaveRtStreamOmamicVad() override;
 
     NTSTATUS Init(
@@ -137,21 +139,6 @@ public:
 
     IMP_IMiniportWaveRTStream;
     IMP_IMiniportWaveRTStreamNotification;
-
-    STDMETHODIMP NonDelegatingQueryInterface(REFIID Interface, PVOID* Object) override {
-        if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
-            *Object = PVOID(PUNKNOWN(PMINIPORTWAVERTSTREAMNOTIFICATION(this)));
-        } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTStream)) {
-            *Object = PVOID(PMINIPORTWAVERTSTREAM(this));
-        } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTStreamNotification)) {
-            *Object = PVOID(PMINIPORTWAVERTSTREAMNOTIFICATION(this));
-        } else {
-            *Object = NULL;
-            return STATUS_INVALID_PARAMETER;
-        }
-        PUNKNOWN(*Object)->AddRef();
-        return STATUS_SUCCESS;
-    }
 
 private:
     static KDEFERRED_ROUTINE TimerDpc;
@@ -175,6 +162,21 @@ private:
     LONGLONG m_StartQpc = 0;
     LONGLONG m_QpcFreq = 0;
 };
+
+STDMETHODIMP CMiniportWaveRtStreamOmamicVad::NonDelegatingQueryInterface(REFIID Interface, PVOID* Object) {
+    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
+        *Object = PVOID(PUNKNOWN(PMINIPORTWAVERTSTREAMNOTIFICATION(this)));
+    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTStream)) {
+        *Object = PVOID(PMINIPORTWAVERTSTREAM(this));
+    } else if (IsEqualGUIDAligned(Interface, IID_IMiniportWaveRTStreamNotification)) {
+        *Object = PVOID(PMINIPORTWAVERTSTREAMNOTIFICATION(this));
+    } else {
+        *Object = NULL;
+        return STATUS_INVALID_PARAMETER;
+    }
+    PUNKNOWN(*Object)->AddRef();
+    return STATUS_SUCCESS;
+}
 
 CMiniportWaveRtStreamOmamicVad::~CMiniportWaveRtStreamOmamicVad() {
     if (m_TimerActive) {
@@ -230,9 +232,10 @@ STDMETHODIMP CMiniportWaveRtStreamOmamicVad::AllocateAudioBuffer(
     if (aligned < m_BlockAlign * 480) {
         aligned = m_BlockAlign * 480;
     }
+    PHYSICAL_ADDRESS highAddr{};
+    highAddr.QuadPart = -1LL;
     PMDL mdl = m_PortStream->AllocatePagesForMdl(
-        PHYSICAL_ADDRESS{ 0 },
-        PHYSICAL_ADDRESS{ 0xFFFFFFFFFFFFFFFFULL },
+        highAddr,
         aligned
     );
     if (!mdl) {
@@ -312,11 +315,10 @@ STDMETHODIMP CMiniportWaveRtStreamOmamicVad::GetPositionRegister(PKSRTAUDIO_HWRE
     return STATUS_NOT_IMPLEMENTED;
 }
 
-STDMETHODIMP CMiniportWaveRtStreamOmamicVad::GetHWLatency(PKSRTAUDIO_HWLATENCY hwLatency) {
+STDMETHODIMP_(void) CMiniportWaveRtStreamOmamicVad::GetHWLatency(PKSRTAUDIO_HWLATENCY hwLatency) {
     hwLatency->FifoSize = 0;
     hwLatency->ChipsetDelay = 0;
     hwLatency->CodecDelay = 0;
-    return STATUS_SUCCESS;
 }
 
 STDMETHODIMP CMiniportWaveRtStreamOmamicVad::GetPosition(PKSAUDIO_POSITION Position) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <portcls.h>
+#include <stdunk.h>
 #include <ksmedia.h>
 
 NTSTATUS CreateMiniportTopologyOmamicVad(

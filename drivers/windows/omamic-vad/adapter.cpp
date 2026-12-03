@@ -145,7 +145,7 @@ static NTSTATUS StartDevice(
     }
     status = CreateMiniportWaveRtOmamicVad(
         &miniWave,
-        CLSID_MiniportDriverDMusUART, // unused parameter
+        CLSID_PortWaveRT,
         NULL,
         NonPagedPoolNx,
         &g_DeviceContext.Ring
@@ -166,7 +166,7 @@ static NTSTATUS StartDevice(
     if (!NT_SUCCESS(status)) {
         goto Cleanup;
     }
-    status = CreateMiniportTopologyOmamicVad(&miniTopo, CLSID_MiniportDriverDMusUART, NULL, NonPagedPoolNx);
+    status = CreateMiniportTopologyOmamicVad(&miniTopo, CLSID_PortTopology, NULL, NonPagedPoolNx);
     if (!NT_SUCCESS(status)) {
         goto Cleanup;
     }

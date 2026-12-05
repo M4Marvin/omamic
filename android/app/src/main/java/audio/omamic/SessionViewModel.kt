@@ -289,8 +289,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     is PairingState.Failed -> {
                         _view.value = _view.value.copy(
                             pairing = null,
-                            message = failureText(next.failure, computer.name),
-                            messageKind = NoteKind.FAILURE,
+                            message = failureText(next.failure, host = computer.name),
+                            messageKind = null,
                         )
                         break
                     }

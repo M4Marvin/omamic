@@ -1,0 +1,135 @@
+# Release runs on this machine's Forgejo runner (label: beast, host mode).
+# Linux and Android are built here; the Windows installer needs a Windows host.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TARGET_DIR: target
+
+jobs:
+  build:
+    runs-on: beast
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version check
+        run: |
+          case "$GITHUB_REF_NAME" in v*) ;; *) echo "not a version tag"; exit 1 ;; esac
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^version = \"$version\"" Cargo.toml || {
+            echo "tag v$version does not match the workspace version"; exit 1; }
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Brand guardrail
+        run: |
+          violations=$(grep -rInniE '\bblitz\b' \
+            --exclude-dir=.git --exclude-dir=target --exclude-dir=target.win \
+            --exclude-dir=node_modules --exclude-dir=dist \
+            . | grep -viE '/CHANGELOG\.md:|triage' || true)
+          if [ -n "$violations" ]; then
+            echo "The old brand must not appear outside CHANGELOG.md and docs/*triage*"
+            echo "$violations"
+            exit 1
+          fi
+
+      - name: Build Linux
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          cargo build --locked --profile dist -p omamic
+          packaging/fetch-model.sh target/model
+          name="omamic-$version-linux-x86_64"
+          cmake -S packaging/linux -B build \
+            -DOMAMIC_BINARY="$PWD/target/dist/omamic" \
+            -DOMAMIC_MODEL="$PWD/target/model/DeepFilterNet3_onnx.tar.gz" \
+            -DOMAMIC_VERSION="$version"
+          cmake --install build --prefix "$PWD/dist/$name"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+          cp packaging/install.sh dist/
+          (cd build && cpack -G "DEB;RPM" >/dev/null)
+          mv build/*.deb build/*.rpm dist/
+
+      - name: Build Android
+        run: ./gradlew :app:assembleFossRelease --no-daemon
+        working-directory: android
+
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          set -eu
+          [ -n "$KEYSTORE_PASS" ] || { echo "missing ANDROID_KEYSTORE_PASS secret"; exit 1; }
+          version="${GITHUB_REF_NAME#v}"
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > omamic.keystore
+          else
+            echo "missing ANDROID_KEYSTORE_B64 secret"; exit 1
+          fi
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$tools/apksigner" sign --ks omamic.keystore --ks-key-alias omamic \
+            --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
+            --out "dist/omamic-$version.apk" \
+            android/app/build/outputs/apk/foss/release/app-foss-release-unsigned.apk
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum install.sh omamic-*.tar.gz *.deb *.rpm *.apk > SHA256SUMS
+
+      - name: Publish Forgejo release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          api="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY"
+          auth="Authorization: token $TOKEN"
+          packaging/release-notes.sh "$tag" > notes.md
+          payload=$(jq -n --arg t "$tag" --arg n "omamic $version" --arg b "$(cat notes.md)" \
+            '{tag_name:$t,name:$n,body:$b}')
+          code=$(curl -s -o rel.json -w '%{http_code}' -H "$auth" "$api/releases/tags/$tag")
+          if [ "$code" = 200 ]; then
+            id=$(jq -r .id rel.json)
+            curl -fsS -X PATCH -H "$auth" -H 'Content-Type: application/json' \
+              -d "$payload" "$api/releases/$id" > rel.json
+          else
+            curl -fsS -X POST -H "$auth" -H 'Content-Type: application/json' \
+              -d "$payload" "$api/releases" > rel.json
+          fi
+          id=$(jq -r .id rel.json)
+          for f in dist/install.sh dist/omamic-*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/SHA256SUMS; do
+            name=$(basename "$f")
+            asset=$(jq -r --arg n "$name" '.assets[]? | select(.name==$n) | .id' rel.json | head -1)
+            [ -n "$asset" ] && curl -fsS -X DELETE -H "$auth" "$api/releases/$id/assets/$asset"
+            curl -fsS -H "$auth" -F "attachment=@$f" "$api/releases/$id/assets?name=$name" >/dev/null
+            echo "uploaded $name"
+          done
+
+      - name: Mirror to GitHub (optional)
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          set -eu
+          [ -n "${GH_TOKEN:-}" ] || { echo "GH_TOKEN not set; skipping GitHub mirror"; exit 0; }
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" -R M4Marvin/omamic >/dev/null 2>&1; then
+            gh release upload "$tag" -R M4Marvin/omamic --clobber \
+              dist/install.sh dist/omamic-*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/SHA256SUMS
+          else
+            gh release create "$tag" -R M4Marvin/omamic --title "omamic ${tag#v}" \
+              --notes-file notes.md dist/install.sh dist/omamic-*.tar.gz dist/*.deb \
+              dist/*.rpm dist/*.apk dist/SHA256SUMS
+          fi

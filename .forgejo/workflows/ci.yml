@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: beast
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  android:
+    runs-on: beast
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+      - name: JVM unit tests
+        run: ./gradlew testFossDebugUnitTest --no-daemon
+        working-directory: android

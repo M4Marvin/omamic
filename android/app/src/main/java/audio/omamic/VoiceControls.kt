@@ -24,7 +24,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.SensitivityMode
 import audio.omamic.native.Suppression
 import audio.omamic.UiState
 import audio.omamic.native.VoiceEdit
@@ -59,11 +58,12 @@ internal fun VoiceControls(
                     "DeepFilterNet",
                     stringResource(R.string.noise_suppression_deep_filter_description),
                 ),
+                Triple(
+                    Suppression.DPDF_NET,
+                    "DPDFNet",
+                    stringResource(R.string.noise_suppression_dpdfnet_description),
+                ),
             )
-            .filter { (value, _, _) ->
-                routes == null || routes.suppressionAlgorithms.contains(value)
-            }
-    val thresholdLabel = stringResource(R.string.voice_threshold)
     val bands =
         listOf(
             stringResource(R.string.equalizer_low),
@@ -71,7 +71,7 @@ internal fun VoiceControls(
             stringResource(R.string.equalizer_high),
         )
     var suppressionSheet by remember { mutableStateOf(false) }
-    var sensitivitySheet by remember { mutableStateOf(false) }
+    var levelSheet by remember { mutableStateOf(false) }
     SectionCard {
         SettingRow(
             stringResource(R.string.noise_suppression),
@@ -80,52 +80,47 @@ internal fun VoiceControls(
             enabled = enabled,
             onClick = { suppressionSheet = true },
         )
+        if (draft.suppression == Suppression.DEEP_FILTER_NET ||
+            draft.suppression == Suppression.DPDF_NET) {
+            RowDivider()
+            SettingRow(
+                stringResource(R.string.suppression_level),
+                when (draft.levelDb) {
+                    9 -> stringResource(R.string.suppression_level_light)
+                    18 -> stringResource(R.string.suppression_level_balanced)
+                    100 -> stringResource(R.string.suppression_level_max)
+                    else -> stringResource(R.string.suppression_level_custom, draft.levelDb)
+                },
+                enabled = enabled,
+                onClick = { levelSheet = true },
+            )
+        }
+        RowDivider()
+        SettingRow(
+            stringResource(R.string.voice_high_pass),
+            stringResource(R.string.voice_high_pass_description),
+            enabled = enabled,
+            onClick = { voiceEdit(VoiceEdit.HighPass(!draft.highPass)) },
+        ) {
+            Switch(checked = draft.highPass, onCheckedChange = null, enabled = enabled)
+        }
+        RowDivider()
+        SettingRow(
+            stringResource(R.string.voice_gate),
+            stringResource(R.string.voice_gate_description),
+            enabled = enabled,
+            onClick = { voiceEdit(VoiceEdit.VoiceGate(!draft.voiceGate)) },
+        ) {
+            Switch(checked = draft.voiceGate, onCheckedChange = null, enabled = enabled)
+        }
         RowDivider()
         SettingRow(
             stringResource(R.string.automatic_level),
             stringResource(R.string.automatic_level_description),
             enabled = enabled,
-            onClick = { voiceEdit(VoiceEdit.AutoLevel(!draft.autoLevel)) },
+            onClick = { voiceEdit(VoiceEdit.AutoLeveling(!draft.autoLeveling)) },
         ) {
-            Switch(checked = draft.autoLevel, onCheckedChange = null, enabled = enabled)
-        }
-        RowDivider()
-        SettingRow(
-            stringResource(R.string.input_sensitivity),
-            when (draft.sensitivity) {
-                SensitivityMode.AUTOMATIC -> stringResource(R.string.sensitivity_automatic)
-                SensitivityMode.MANUAL ->
-                    stringResource(R.string.sensitivity_manual_value, draft.threshold.toInt())
-                SensitivityMode.OFF -> stringResource(R.string.sensitivity_off)
-                else -> stringResource(R.string.sensitivity_off)
-            },
-            enabled = enabled,
-            onClick = { sensitivitySheet = true },
-        )
-        if (draft.sensitivity == SensitivityMode.MANUAL) {
-            Column(Modifier.padding(horizontal = 20.dp)) {
-                val level = inputLevel?.let { rememberLevel(it) }
-                OmamicSlider(
-                    value = draft.threshold.toFloat(),
-                    onValueChange = { value ->
-                        voiceEdit(
-                            VoiceEdit.Threshold(value.roundToInt().coerceIn(-60, -20).toByte())
-                        )
-                    },
-                    valueRange = THRESHOLD_LOW..THRESHOLD_HIGH,
-                    enabled = enabled,
-                    level = level?.let { state -> { state.value } },
-                    contentDescription = thresholdLabel,
-                )
-                Text(
-                    stringResource(
-                        if (level == null) R.string.voice_threshold_hint
-                        else R.string.voice_threshold_level_hint
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Switch(checked = draft.autoLeveling, onCheckedChange = null, enabled = enabled)
         }
         RowDivider()
         Row(
@@ -197,57 +192,59 @@ internal fun VoiceControls(
             dismiss = { suppressionSheet = false },
         ) {
             algorithms.forEach { (value, label, description) ->
+                val available = routes == null || routes.suppressionAlgorithms.contains(value)
                 AudioChoiceRow(
                     label,
                     selected = draft.suppression == value,
-                    enabled = enabled,
-                    description = description,
+                    enabled = enabled && available,
+                    description =
+                        if (available) description
+                        else stringResource(R.string.noise_suppression_not_installed),
                 ) {
                     suppressionSheet = false
                     voiceEdit(VoiceEdit.Suppression(value))
                 }
             }
         }
-    if (sensitivitySheet)
+    if (levelSheet)
         AudioChoiceSheet(
-            stringResource(R.string.input_sensitivity),
-            dismiss = { sensitivitySheet = false },
+            stringResource(R.string.suppression_level),
+            dismiss = { levelSheet = false },
         ) {
             listOf(
                     Triple(
-                        SensitivityMode.OFF,
-                        stringResource(R.string.sensitivity_off),
-                        stringResource(R.string.sensitivity_off_description),
+                        9,
+                        stringResource(R.string.suppression_level_light),
+                        stringResource(R.string.suppression_level_light_description),
                     ),
                     Triple(
-                        SensitivityMode.AUTOMATIC,
-                        stringResource(R.string.sensitivity_automatic),
-                        stringResource(R.string.sensitivity_automatic_description),
+                        18,
+                        stringResource(R.string.suppression_level_balanced),
+                        stringResource(R.string.suppression_level_balanced_description),
                     ),
                     Triple(
-                        SensitivityMode.MANUAL,
-                        stringResource(R.string.sensitivity_manual),
-                        stringResource(R.string.sensitivity_manual_description),
+                        100,
+                        stringResource(R.string.suppression_level_max),
+                        stringResource(R.string.suppression_level_max_description),
                     ),
                 )
-                .forEach { (value, label, description) ->
+                .forEach { (db, label, description) ->
                     AudioChoiceRow(
                         label,
-                        selected = draft.sensitivity == value,
+                        selected = draft.levelDb == db,
                         enabled = enabled,
                         description = description,
                     ) {
-                        sensitivitySheet = false
-                        voiceEdit(VoiceEdit.Sensitivity(value))
+                        levelSheet = false
+                        voiceEdit(VoiceEdit.Level(db.toByte()))
                     }
                 }
-        }
-    // A failed apply resets the card's opinions; the core rebased the draft
+        }    // A failed apply resets the card's opinions; the core rebased the draft
     // back to the computer's word already.
     LaunchedEffect(failure) {
         if (failure != null) {
             suppressionSheet = false
-            sensitivitySheet = false
+            levelSheet = false
         }
     }
 }

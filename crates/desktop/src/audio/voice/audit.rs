@@ -1,7 +1,9 @@
 //! Reproducible offline quality/performance audit. Run in release, serially.
 use super::suppression;
 use super::worker::{Biquad, HIGH_PASS_HZ, Pipeline};
-use omamic_core::protocol::{FRAME, Suppression, VoiceSettings};
+use omamic_core::protocol::{
+    FRAME, Suppression, SuppressionLevel, VoiceChainConfig, VoiceSettings,
+};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -95,35 +97,38 @@ fn speech_quality_matrix() {
         let (clean, input) = signals(&original, scenario);
         wav(&directory.join(format!("{scenario}-input.wav")), &input);
         wav(&directory.join(format!("{scenario}-clean.wav")), &clean);
-        for algorithm in [
-            Suppression::None,
-            Suppression::Rnnoise,
-            Suppression::DeepFilterNet,
-        ] {
-            for level in [false, true] {
-                let settings = VoiceSettings {
-                    suppression: algorithm,
-                    auto_level: level,
-                    ..Default::default()
-                };
-                let (output, times) = process(settings, &input);
-                let delay = match algorithm {
-                    Suppression::None => 0,
-                    Suppression::Rnnoise => FRAME,
-                    Suppression::DeepFilterNet => 3 * FRAME,
-                };
-                let label = format!("{scenario}-{algorithm:?}-level{level}");
-                wav(&directory.join(format!("{label}.wav")), &output);
-                let mut high_pass = Biquad::high_pass(HIGH_PASS_HZ);
-                let reference: Vec<f32> = if settings.enabled() {
-                    clean.iter().map(|x| high_pass.process(*x)).collect()
-                } else {
-                    clean.clone()
-                };
-                let snr = score(&reference, &output, delay);
-                let row = serde_json::json!({"case": label, "delay_samples": delay, "input_snr_db": score(&clean, &input, 0), "output_snr_db": snr, "p50_ms": times[times.len()/2], "p99_ms": times[times.len()*99/100], "max_ms": times.last(), "over_10ms": times.iter().filter(|t| **t > 10.0).count()});
-                eprintln!("{row}");
-                report.push(row);
+        for entry in suppression::ALGORITHMS {
+            let algorithm = entry.suppression;
+            let mut levels = vec![(SuppressionLevel::Balanced, "")];
+            if algorithm == Suppression::DeepFilterNet {
+                levels.push((SuppressionLevel::Light, "-light"));
+            }
+            for (suppression_level, level_label) in levels {
+                for auto in [false, true] {
+                    let settings = VoiceSettings {
+                        suppression: algorithm,
+                        level: suppression_level,
+                        voice_chain: VoiceChainConfig {
+                            auto_leveling: auto,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let (output, times) = process(settings, &input);
+                    let delay = entry.delay_samples;
+                    let label = format!("{scenario}-{algorithm:?}{level_label}-auto{auto}");
+                    wav(&directory.join(format!("{label}.wav")), &output);
+                    let mut high_pass = Biquad::high_pass(HIGH_PASS_HZ);
+                    let reference: Vec<f32> = if settings.enabled() {
+                        clean.iter().map(|x| high_pass.process(*x)).collect()
+                    } else {
+                        clean.clone()
+                    };
+                    let snr = score(&reference, &output, delay);
+                    let row = serde_json::json!({"case": label, "delay_samples": delay, "input_snr_db": score(&clean, &input, 0), "output_snr_db": snr, "p50_ms": times[times.len()/2], "p99_ms": times[times.len()*99/100], "max_ms": times.last(), "over_10ms": times.iter().filter(|t| **t > 10.0).count()});
+                    eprintln!("{row}");
+                    report.push(row);
+                }
             }
         }
     }
@@ -141,7 +146,10 @@ fn every_voice_combination_accepts_real_speech_and_resets_cleanly() {
         for level in [false, true] {
             let settings = VoiceSettings {
                 suppression: algorithm,
-                auto_level: level,
+                voice_chain: VoiceChainConfig {
+                    auto_leveling: level,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let mut pipeline = Pipeline::try_new(settings).unwrap();
@@ -164,7 +172,10 @@ fn deep_filter_net_accepts_real_speech_and_resets_cleanly() {
     for level in [false, true] {
         let settings = VoiceSettings {
             suppression: Suppression::DeepFilterNet,
-            auto_level: level,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: level,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let Some(mut pipeline) = Pipeline::try_new(settings).ok() else {
@@ -183,13 +194,35 @@ fn deep_filter_net_accepts_real_speech_and_resets_cleanly() {
 }
 
 #[test]
+fn dpdf_net_accepts_real_speech_and_resets_cleanly() {
+    let speech = speech();
+    let settings = VoiceSettings {
+        suppression: Suppression::DpdfNet,
+        ..Default::default()
+    };
+    let Some(mut pipeline) = Pipeline::try_new(settings).ok() else {
+        return;
+    };
+    for block in speech.as_chunks::<FRAME>().0.iter().take(100) {
+        let mut frame = *block;
+        pipeline.process(&mut frame).unwrap();
+        assert!(frame.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+    }
+    pipeline.reset(settings).unwrap();
+    let mut silent = [0.0; FRAME];
+    pipeline.process(&mut silent).unwrap();
+    assert!(silent.iter().all(|x| x.abs() < 1e-6), "{settings:?}");
+}
+
+#[test]
 #[ignore = "parameter comparison; run explicitly with --ignored --nocapture"]
 fn compare_deepfilter_attenuation_on_speech() {
     let speech = speech();
     for noise in [0.0, 0.025, 0.08] {
         for attenuation in [24.0, 100.0] {
             let mut processor =
-                suppression::Processor::try_new(Suppression::DeepFilterNet).unwrap();
+                suppression::Processor::try_new(Suppression::DeepFilterNet, SuppressionLevel::Max)
+                    .unwrap();
             if let suppression::Processor::DeepFilterNet { active, .. } = &mut processor {
                 active.set_atten_lim(attenuation);
             }

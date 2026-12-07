@@ -1,0 +1,8 @@
+{
+  "deepfilternet": {
+    "label": "DeepFilterNet",
+    "file": "DeepFilterNet3_onnx.tar.gz",
+    "url": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/d375b2d8309e0935d165700c91da9de862a99c31/models/DeepFilterNet3_onnx.tar.gz",
+    "sha256": "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616"
+  }
+}

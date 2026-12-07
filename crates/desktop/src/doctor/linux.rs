@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode, Output};
 
 pub(super) fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     println!("omamic doctor (v{})", env!("CARGO_PKG_VERSION"));
-    let checks = [service(), audio(), firewall(), discovery()];
+    let checks = [service(), audio(), Check::models(), firewall(), discovery()];
     let broken = checks.iter().any(Check::failed);
     for check in checks {
         check.print();

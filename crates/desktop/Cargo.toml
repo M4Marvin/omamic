@@ -22,6 +22,8 @@ sha2.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
 ndarray = "=0.15.6"
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract"] }
+tract-onnx = "=0.21.4"
+rustfft = "=6.4.1"
 mdns-sd = "=0.22.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]

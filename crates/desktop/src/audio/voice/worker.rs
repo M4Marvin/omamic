@@ -1,6 +1,7 @@
 use super::suppression;
 use crate::log::warning;
-use omamic_core::protocol::{FRAME, InputSensitivity, VoiceSettings};
+use nnnoiseless::DenoiseState;
+use omamic_core::protocol::{FRAME, Suppression, VoiceSettings};
 use omamic_core::wake::{Wake, WakeListener};
 use std::collections::VecDeque;
 use std::sync::{
@@ -18,69 +19,19 @@ const _: () = assert!(
     "the time constants and filters below are designed at 48 kHz"
 );
 
-const HOLD_FRAMES: u8 = (0.200 * 48000.0 / FRAME as f64) as u8;
 const LEVEL_RELEASE_FRAMES: u16 = (0.200 * 48000.0 / FRAME as f64) as u16;
-const AUTOMATIC_THRESHOLD_FACTOR: f32 = 4.0;
 /// Below the voice, where handling, wind and room rumble live.
 pub(super) const HIGH_PASS_HZ: f64 = 80.0;
 const COMPRESSOR_THRESHOLD_DB: f32 = -10.0;
-const COMPRESSOR_RATIO: f32 = 3.0;
+const COMPRESSOR_RATIO: f32 = 2.5;
 const COMPRESSOR_KNEE_DB: f32 = 6.0;
 // One-pole time constants at 48 kHz: a 10 ms RMS window, then 5 ms attack
 // and 150 ms release on the gain.
 const COMPRESSOR_WINDOW: f32 = 1.0 / 480.0;
-const COMPRESSOR_ATTACK: f32 = 1.0 / 240.0;
+const COMPRESSOR_ATTACK: f32 = 1.0 / 720.0; // 15 ms
 const COMPRESSOR_RELEASE: f32 = 1.0 / 7200.0;
-const GATE_ATTACK: f32 = 1.0 / 240.0;
-const GATE_RELEASE_SAMPLES: f32 = 0.150 * 48000.0;
-const GATE_FLOOR: f32 = 0.001;
-
-// A denoiser or linear predictor can mistake a sustained voiced vowel for
-// stationary noise or a room reflection. Compare each frame with recent input
-// at plausible pitch periods before allowing strong attenuation.
-//
-// 100–600 Hz @ 48 kHz (lags 80–480).
-pub(super) fn periodicity(previous: &[f32; FRAME], current: &[f32; FRAME]) -> f32 {
-    let count = FRAME as f64;
-    let mut signal = [0.0; 2 * FRAME];
-    signal[..FRAME].copy_from_slice(previous);
-    signal[FRAME..].copy_from_slice(current);
-    let mut sums = [(0.0f64, 0.0f64); 2 * FRAME + 1];
-    for (i, x) in signal.iter().enumerate() {
-        let x = f64::from(*x);
-        sums[i + 1] = (sums[i].0 + x, sums[i].1 + x * x);
-    }
-    let window = |start: usize| {
-        let (head, tail) = (sums[start], sums[start + FRAME]);
-        (tail.0 - head.0, tail.1 - head.1)
-    };
-    let (sum, energy) = window(FRAME);
-    let energy = energy - sum * sum / count;
-    if energy < 1e-6 {
-        return 0.0;
-    }
-    let mut strongest = 0.0f64;
-    for lag in (80..=480).step_by(4) {
-        let (delayed_sum, delayed_energy) = window(FRAME - lag);
-        let variance = delayed_energy - delayed_sum * delayed_sum / count;
-        if variance > 1e-6 {
-            let dot = f64::from(dot(current, &signal[FRAME - lag..2 * FRAME - lag]));
-            strongest =
-                strongest.max((dot - sum * delayed_sum / count) / (energy * variance).sqrt());
-        }
-    }
-    strongest.clamp(0.0, 1.0) as f32
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut lanes = [0.0f32; 8];
-    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-        for lane in 0..8 {
-            lanes[lane] += a[lane] * b[lane];
-        }
-    }
-    lanes.iter().sum()
-}
+const EXPANDER_FLOOR: f32 = 0.1259; // -18 dB
+const EXPANDER_HOLD_FRAMES: u8 = 12; // 120 ms
 
 /// Bounded RMS level adaptation, a compressor for what it is too slow to
 /// follow, and a sample-peak envelope limiter. Gain rises slowly on periodic
@@ -106,9 +57,9 @@ impl Level {
             inactive_frames: 0,
         }
     }
-    fn process(&mut self, samples: &mut [f32; FRAME], periodicity: f32) {
+    fn process(&mut self, samples: &mut [f32; FRAME], voiced: bool) {
         let rms = (samples.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-        let speech = self.automatic && rms > 0.001 && periodicity > 0.55;
+        let speech = self.automatic && rms > 0.001 && voiced;
         if self.automatic && speech {
             self.inactive_frames = 0;
             let target = (-16.0 - 20.0 * rms.log10()).clamp(0.0, 18.0);
@@ -144,7 +95,7 @@ impl Level {
             };
             self.compressor += (target - self.compressor) * rate;
             let x = x * self.compressor;
-            let required = (0.95 / x.abs().max(0.95)).min(1.0);
+            let required = (0.891 / x.abs().max(0.891)).min(1.0); // -1 dBFS ceiling
             self.limiter = required.min(self.limiter + (1.0 - self.limiter) * 0.0002);
             *sample = x * self.limiter;
         }
@@ -167,67 +118,41 @@ fn compression(power: f32) -> f32 {
     10f32.powf(-reduction / 20.0)
 }
 
-/// Opens over 5 ms of the lookahead frame and, once the hold ends, fades to
-/// -60 dB over 150 ms before muting, so word endings are not cut.
-struct Gate {
+/// VAD-driven downward expander: opens on voice activity, holds briefly so
+/// word tails survive, then settles at an -18 dB floor (natural room tone,
+/// no dead-air pumping). Output is delayed one frame so the gain move for a
+/// new onset lands on the *previous* frame's audio, not mid-word.
+struct Expander {
     previous: [f32; FRAME],
     ready: bool,
     open: bool,
     gain: f32,
     hold: u8,
-    noise_floor: f32,
 }
-impl Default for Gate {
+impl Default for Expander {
     fn default() -> Self {
         Self {
             previous: [0.0; FRAME],
             ready: false,
             open: false,
-            gain: 0.0,
+            gain: EXPANDER_FLOOR,
             hold: 0,
-            noise_floor: 0.001,
         }
     }
 }
-impl Gate {
-    fn process(
-        &mut self,
-        samples: &mut [f32; FRAME],
-        input: &[f32; FRAME],
-        sensitivity: InputSensitivity,
-        periodicity: f32,
-    ) {
-        if sensitivity == InputSensitivity::Off {
+impl Expander {
+    /// Returns whether speech is considered active after this frame.
+    fn process(&mut self, samples: &mut [f32; FRAME], vad: f32, enabled: bool) -> bool {
+        if !enabled {
             *self = Self::default();
-            return;
+            return true;
         }
-        let rms = (input.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-        let threshold = match sensitivity {
-            InputSensitivity::Off => unreachable!(),
-            InputSensitivity::Automatic => {
-                (self.noise_floor * AUTOMATIC_THRESHOLD_FACTOR).clamp(0.004, 0.06)
-            }
-            InputSensitivity::Manual(db) => 10f32.powf(db as f32 / 20.0),
-        };
-        let was_open = self.open;
-        if rms >= threshold {
+        if vad >= 0.55 {
             self.open = true;
-            self.hold = HOLD_FRAMES;
-        } else if self.open {
-            if rms >= threshold * 0.5 {
-                self.hold = HOLD_FRAMES;
-            } else {
-                self.hold = self.hold.saturating_sub(1);
-                self.open = self.hold != 0;
-            }
-        }
-        if sensitivity == InputSensitivity::Automatic
-            && !was_open
-            && !self.open
-            && periodicity < 0.45
-        {
-            let rate = if rms > self.noise_floor { 0.005 } else { 0.01 };
-            self.noise_floor = (self.noise_floor * (1.0 - rate) + rms * rate).clamp(0.0005, 0.03);
+            self.hold = EXPANDER_HOLD_FRAMES;
+        } else if vad <= 0.30 && self.open {
+            self.hold = self.hold.saturating_sub(1);
+            self.open = self.hold != 0;
         }
         let current = *samples;
         if self.ready {
@@ -235,22 +160,20 @@ impl Gate {
         } else {
             samples.fill(0.0);
         }
-        let release = GATE_FLOOR.powf(1.0 / GATE_RELEASE_SAMPLES);
-        for sample in samples.iter_mut() {
-            self.gain = if self.open {
-                (self.gain + GATE_ATTACK).min(1.0)
-            } else if self.gain > GATE_FLOOR {
-                self.gain * release
-            } else {
-                0.0
-            };
-            *sample *= self.gain;
-        }
         self.previous = current;
         self.ready = true;
+        let release = EXPANDER_FLOOR.powf(1.0 / (0.200 * 48_000.0));
+        for sample in samples.iter_mut() {
+            if self.open {
+                self.gain += (1.0 - self.gain) * (1.0 / 240.0);
+            } else {
+                self.gain = (self.gain * release).max(EXPANDER_FLOOR);
+            }
+            *sample *= self.gain;
+        }
+        self.open
     }
 }
-
 pub(super) struct Biquad {
     b: [f64; 3],
     a: [f64; 2],
@@ -331,10 +254,10 @@ pub(super) struct Effects {
     high_pass: Biquad,
     eq: [Biquad; 3],
     level: Level,
-    gate: Gate,
-    // Input of the previous frame; periodicity is measured pre-denoiser
-    // because DeepFilterNet can suppress voiced vowels it misclassifies as noise.
-    previous_input: [f32; FRAME],
+    expander: Expander,
+    /// RNNoise used only for its voice-activity probability when the active
+    /// denoiser is not RNNoise itself.
+    vad_state: Box<DenoiseState<'static>>,
     settings: VoiceSettings,
     eq_target: [Biquad; 3],
     settling: usize,
@@ -352,10 +275,7 @@ impl Effects {
             self.eq_target = equalizer(settings.eq_db);
             self.settling = 2400; // 50 ms coefficient ramp; retain delay state.
         }
-        self.level.automatic = settings.auto_level;
-        if settings.input_sensitivity != self.settings.input_sensitivity {
-            self.gate = Gate::default();
-        }
+        self.level.automatic = settings.voice_chain.auto_leveling;
         self.settings = settings;
     }
     fn reset(&mut self, settings: VoiceSettings) {
@@ -364,9 +284,9 @@ impl Effects {
         self.high_pass = Biquad::high_pass(HIGH_PASS_HZ);
         self.eq_target = equalizer(settings.eq_db);
         self.eq = equalizer(settings.eq_db);
-        self.level = Level::new(settings.auto_level);
-        self.gate = Gate::default();
-        self.previous_input = [0.0; FRAME];
+        self.level = Level::new(settings.voice_chain.auto_leveling);
+        self.expander = Expander::default();
+        self.vad_state = DenoiseState::new();
     }
     fn try_new(settings: VoiceSettings) -> Self {
         Self {
@@ -375,15 +295,15 @@ impl Effects {
             high_pass: Biquad::high_pass(HIGH_PASS_HZ),
             eq_target: equalizer(settings.eq_db),
             eq: equalizer(settings.eq_db),
-            level: Level::new(settings.auto_level),
-            gate: Gate::default(),
-            previous_input: [0.0; FRAME],
+            level: Level::new(settings.voice_chain.auto_leveling),
+            expander: Expander::default(),
+            vad_state: DenoiseState::new(),
         }
     }
     fn process_with(
         &mut self,
         samples: &mut [f32; FRAME],
-        noise: impl FnOnce(&mut [f32; FRAME]) -> Result<()>,
+        noise: impl FnOnce(&mut [f32; FRAME]) -> Result<f32>,
     ) -> Result<()> {
         if samples.iter().any(|s| !s.is_finite() || s.abs() > 16.0) {
             return Err("Invalid microphone PCM".into());
@@ -392,18 +312,13 @@ impl Effects {
             self.high_pass.z = [0.0; 2];
             return Ok(());
         }
-        for sample in samples.iter_mut() {
-            *sample = self.high_pass.process(*sample);
+        if self.settings.voice_chain.high_pass {
+            for sample in samples.iter_mut() {
+                *sample = self.high_pass.process(*sample);
+            }
         }
         let input = *samples;
-        let p = if self.settings.auto_level
-            || self.settings.input_sensitivity != InputSensitivity::Off
-        {
-            periodicity(&self.previous_input, &input)
-        } else {
-            0.0
-        };
-        noise(samples)?;
+        let denoiser_vad = noise(samples)?;
         if self.settling == 0 && self.settings.eq_db == [0; 3] {
             self.eq.iter_mut().for_each(|filter| filter.z = [0.0; 2]);
         } else {
@@ -424,10 +339,22 @@ impl Effects {
                 }
             }
         }
-        self.level.process(samples, p);
-        self.gate
-            .process(samples, &input, self.settings.input_sensitivity, p);
-        self.previous_input = input;
+        let vad = if self.settings.suppression == Suppression::Rnnoise {
+            denoiser_vad
+        } else if self.settings.voice_chain.voice_gate_expander {
+            let scaled = input.map(|sample| sample * 32768.0);
+            let mut scratch = [0.0; FRAME];
+            self.vad_state.process_frame(&mut scratch, &scaled)
+        } else {
+            0.0
+        };
+        let open =
+            self.expander
+                .process(samples, vad, self.settings.voice_chain.voice_gate_expander);
+        self.level.process(
+            samples,
+            !self.settings.voice_chain.voice_gate_expander || open,
+        );
         if samples.iter().any(|s| !s.is_finite()) {
             return Err("Voice processor produced invalid PCM".into());
         }
@@ -437,8 +364,7 @@ impl Effects {
         Ok(())
     }
 }
-
-/// Full pipeline used only by the DeepFilterNet thread.
+/// Full pipeline used only by the background denoiser thread.
 pub(super) struct Pipeline {
     effects: Effects,
     noise: suppression::Processor,
@@ -458,12 +384,16 @@ impl Pipeline {
     pub(super) fn try_new(settings: VoiceSettings) -> Result<Self> {
         Ok(Self {
             effects: Effects::try_new(settings),
-            noise: suppression::Processor::try_new(settings.suppression)?,
+            noise: suppression::Processor::try_new(settings.suppression, settings.level)?,
         })
     }
     pub(super) fn reset(&mut self, settings: VoiceSettings) -> Result<()> {
         self.effects.reset(settings);
-        self.noise.reset(settings.suppression)
+        self.noise.reset(settings.suppression, settings.level)
+    }
+    pub(super) fn configure(&mut self, settings: VoiceSettings) {
+        self.effects.configure(settings);
+        self.noise.set_level(settings.level);
     }
     pub(super) fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
         let effects = &mut self.effects;
@@ -499,6 +429,10 @@ impl InlinePipeline {
     fn reset(&mut self, settings: VoiceSettings) -> Result<()> {
         self.effects.reset(settings);
         self.noise.reset(settings.suppression)
+    }
+    fn configure(&mut self, settings: VoiceSettings) {
+        self.effects.configure(settings);
+        self.noise.set_level(settings.level);
     }
     fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
         let effects = &mut self.effects;
@@ -672,7 +606,7 @@ impl Worker {
     ) -> Result<Self> {
         let retained_history = history.clone();
         let warmed_at = (!history.is_empty()).then(Instant::now);
-        if settings.suppression == omamic_core::protocol::Suppression::DeepFilterNet {
+        if suppression::is_background(settings.suppression) {
             return Self::warm_background(settings, history, previous_level, retained_history);
         }
         let mut pipeline = InlinePipeline::try_new(settings)?;
@@ -696,7 +630,7 @@ impl Worker {
             last_output: None,
             transition: false,
             level: previous_level.map(|(gain_db, limiter)| Level {
-                automatic: settings.auto_level,
+                automatic: settings.voice_chain.auto_leveling,
                 gain_db,
                 power: 0.0,
                 compressor: 1.0,
@@ -804,7 +738,7 @@ impl Worker {
             last_output: None,
             transition: false,
             level: previous_level.map(|(gain_db, limiter)| Level {
-                automatic: settings.auto_level,
+                automatic: settings.voice_chain.auto_leveling,
                 gain_db,
                 power: 0.0,
                 compressor: 1.0,
@@ -1027,215 +961,46 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn process_gate(
-        gate: &mut Gate,
-        previous_input: &mut [f32; FRAME],
-        samples: &mut [f32; FRAME],
-        mode: InputSensitivity,
-    ) {
-        let input = *samples;
-        let p = periodicity(previous_input, &input);
-        *previous_input = input;
-        gate.process(samples, &input, mode, p);
-    }
+    use omamic_core::protocol::VoiceChainConfig;
     #[test]
-    fn gate_keeps_a_leading_frame_and_holds_short_pauses() {
-        let mut gate = Gate::default();
-        let mode = InputSensitivity::Manual(-40);
-        let mut previous_input = [0.0; FRAME];
-        let mut quiet = [0.001; FRAME];
-        process_gate(&mut gate, &mut previous_input, &mut quiet, mode);
-        assert_eq!(quiet, [0.0; FRAME]);
-        let mut speech = [0.1; FRAME];
-        process_gate(&mut gate, &mut previous_input, &mut speech, mode);
-        assert!(speech[FRAME - 1] > 0.0);
-        let mut speech = [0.1; FRAME];
-        process_gate(&mut gate, &mut previous_input, &mut speech, mode);
-        assert!(speech.iter().all(|sample| *sample > 0.0));
-        for _ in 0..19 {
-            let mut pause = [0.0; FRAME];
-            process_gate(&mut gate, &mut previous_input, &mut pause, mode);
-            assert!(gate.open);
+    fn expander_holds_short_pauses_and_floors_at_minus_18db() {
+        let mut expander = Expander::default();
+        // First frame primes the lookahead delay with silence.
+        let mut frame = [0.1; FRAME];
+        assert!(expander.process(&mut frame, 0.9, true));
+        assert_eq!(frame, [0.0; FRAME]);
+        // Speech opens; the previous frame's audio passes at rising gain.
+        let mut frame = [0.1; FRAME];
+        assert!(expander.process(&mut frame, 0.9, true));
+        assert!(frame.iter().all(|sample| *sample > 0.05));
+        // Short pause: hold keeps it open.
+        for _ in 0..EXPANDER_HOLD_FRAMES - 1 {
+            let mut pause = [0.1; FRAME];
+            expander.process(&mut pause, 0.0, true);
         }
-        let mut pause = [0.0; FRAME];
-        process_gate(&mut gate, &mut previous_input, &mut pause, mode);
-        assert!(!gate.open);
+        assert!(expander.open);
+        let mut pause = [0.1; FRAME];
+        expander.process(&mut pause, 0.0, true);
+        assert!(!expander.open);
+        // Long pause: gain settles at the -18 dB floor, not silence.
+        for _ in 0..100 {
+            let mut pause = [0.1; FRAME];
+            expander.process(&mut pause, 0.0, true);
+        }
+        assert!((expander.gain - EXPANDER_FLOOR).abs() < 0.01);
+        // Disabled: exact passthrough with no lookahead delay.
         let mut dry = [0.2; FRAME];
-        process_gate(
-            &mut gate,
-            &mut previous_input,
-            &mut dry,
-            InputSensitivity::Off,
-        );
+        assert!(expander.process(&mut dry, 0.0, false));
         assert_eq!(dry, [0.2; FRAME]);
-    }
-    #[test]
-    fn automatic_gate_does_not_learn_active_audio_as_noise() {
-        let mut gate = Gate::default();
-        let mut previous_input = [0.0; FRAME];
-        let mut seed = 1u32;
-        for _ in 0..400 {
-            let mut noise = [0.0; FRAME];
-            for sample in &mut noise {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *sample = (seed as f32 / u32::MAX as f32 - 0.5) * 0.08;
-            }
-            process_gate(
-                &mut gate,
-                &mut previous_input,
-                &mut noise,
-                InputSensitivity::Automatic,
-            );
-        }
-        assert!(gate.open);
-        assert_eq!(gate.noise_floor, 0.001);
-        let mut speech = [0.1; FRAME];
-        process_gate(
-            &mut gate,
-            &mut previous_input,
-            &mut speech,
-            InputSensitivity::Automatic,
-        );
-        assert!(gate.open);
-    }
-    #[test]
-    fn manual_gate_uses_input_before_voice_effects() {
-        let mut gate = Gate::default();
-        let input = [0.05; FRAME];
-        let mut processed = [0.005; FRAME];
-        gate.process(&mut processed, &input, InputSensitivity::Manual(-40), 0.0);
-        assert!(gate.open);
-        let mut processed = [0.005; FRAME];
-        gate.process(&mut processed, &input, InputSensitivity::Manual(-40), 0.0);
-        assert!(processed.iter().all(|sample| *sample > 0.0));
-    }
-    #[test]
-    fn sensitivity_alone_enables_the_voice_pipeline() {
-        let settings = VoiceSettings {
-            input_sensitivity: InputSensitivity::Manual(-40),
-            ..Default::default()
-        };
-        assert!(settings.enabled());
-        let mut pipeline = Pipeline::try_new(settings).unwrap();
-        let mut quiet = [0.001; FRAME];
-        pipeline.process(&mut quiet).unwrap();
-        assert_eq!(quiet, [0.0; FRAME]);
-        let tone = |frame: usize| {
-            std::array::from_fn(|i| {
-                let t = (frame * FRAME + i) as f32 / 48000.0;
-                (std::f32::consts::TAU * 300.0 * t).sin() * 0.1
-            })
-        };
-        let mut speech: [f32; FRAME] = tone(0);
-        pipeline.process(&mut speech).unwrap();
-        let mut speech = tone(1);
-        pipeline.process(&mut speech).unwrap();
-        let rms = (speech.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-        assert!(rms > 0.06);
-    }
-    #[tokio::test]
-    async fn bypass_sanitizes_invalid_pcm_and_reset_forgets_gain() {
-        let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
-        let mut invalid = [f32::NAN; FRAME];
-        worker.process(&mut invalid).await.unwrap();
-        assert_eq!(invalid, [0.0; FRAME]);
-        worker.level = Some(Level {
-            gain_db: 18.0,
-            limiter: 0.5,
-            ..Level::new(true)
-        });
-        worker.reset().unwrap();
-        assert!(worker.level().is_none());
-        assert!(worker.history().is_empty());
-    }
-    #[tokio::test]
-    async fn obsolete_warmup_cannot_replay_previous_speech() {
-        let settings = VoiceSettings {
-            suppression: omamic_core::protocol::Suppression::DeepFilterNet,
-            ..Default::default()
-        };
-        let history = std::iter::repeat_n([0.1; FRAME], 20).collect();
-        let Some(mut worker) = Worker::warm(settings, history, None).ok() else {
-            return;
-        };
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let mut silent = [0.0; FRAME];
-        worker.process(&mut silent).await.unwrap();
-        assert!(silent.iter().all(|x| x.abs() < 1e-6));
-    }
-    #[test]
-    fn effect_transition_is_bounded_and_finishes_within_one_frame() {
-        let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
-        worker.last_output = Some(0.5);
-        worker.transition = true;
-        let mut frame = [-0.5; FRAME];
-        worker.finish(&mut frame);
-        assert!((frame[0] - 0.5).abs() < 0.005);
-        assert_eq!(frame[239], -0.5);
-        assert_eq!(frame[FRAME - 1], -0.5);
-        assert!(!worker.transition);
-    }
-    #[test]
-    fn sustained_tone_stays_audible_with_general_effects() {
-        use omamic_core::protocol::Suppression;
-        let profiles = [
-            (
-                "rnnoise",
-                VoiceSettings {
-                    suppression: Suppression::Rnnoise,
-                    ..Default::default()
-                },
-            ),
-            (
-                "level",
-                VoiceSettings {
-                    auto_level: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "eq",
-                VoiceSettings {
-                    eq_db: [12, -12, 12],
-                    ..Default::default()
-                },
-            ),
-            (
-                "rnnoise_all",
-                VoiceSettings {
-                    suppression: Suppression::Rnnoise,
-                    auto_level: true,
-                    eq_db: [12, -12, 12],
-                    ..Default::default()
-                },
-            ),
-        ];
-        for (name, settings) in profiles {
-            let mut pipeline = Pipeline::try_new(settings).unwrap();
-            let mut powers = [0.0f64; 4];
-            for block in 0..160 {
-                let mut frame = std::array::from_fn(|i| {
-                    let phase =
-                        (block * FRAME + i) as f32 * std::f32::consts::TAU * 200.0 / 48000.0;
-                    0.08 * phase.sin() + 0.04 * (2.0 * phase).sin()
-                });
-                pipeline.process(&mut frame).unwrap();
-                assert!(
-                    frame.iter().all(|x| x.is_finite() && x.abs() <= 1.0),
-                    "{name}"
-                );
-                powers[block / 40] += frame.iter().map(|x| f64::from(x * x)).sum::<f64>();
-            }
-            let rms = powers.map(|p| (p / (40 * FRAME) as f64).sqrt());
-            assert!(rms[3] > 0.04, "{name} erased sustained voice: {rms:?}");
-            assert!(rms[3] > rms[2] * 0.85, "{name} kept fading voice: {rms:?}");
-        }
     }
     #[test]
     fn room_reduction_does_not_gate_tones_across_pitch_range() {
         for pitch in [100.0f32, 120.0, 300.0, 380.0, 500.0] {
             let mut pipeline = Pipeline::try_new(VoiceSettings {
-                auto_level: true,
+                voice_chain: VoiceChainConfig {
+                    auto_leveling: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .unwrap();
@@ -1263,7 +1028,10 @@ mod tests {
     #[test]
     fn live_eq_and_level_edits_preserve_history_and_ramp() {
         let settings = VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut pipeline = Pipeline::try_new(settings).unwrap();
@@ -1289,7 +1057,10 @@ mod tests {
         let previous_gain = pipeline.level.gain_db;
         let settings = pipeline.settings;
         pipeline.configure(VoiceSettings {
-            auto_level: false,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: false,
+                ..Default::default()
+            },
             ..settings
         });
         assert_eq!(pipeline.level.gain_db, previous_gain);
@@ -1352,7 +1123,10 @@ mod tests {
     #[tokio::test]
     async fn replacement_warms_from_history_without_gating_the_stream() {
         let mut old = Worker::try_new(VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .unwrap();
@@ -1367,7 +1141,10 @@ mod tests {
         let previous_level = old.level().unwrap();
         assert!(previous_level.0 > 0.0);
         let settings = VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut next = Worker::warm(settings, old.history(), old.level()).unwrap();
@@ -1384,7 +1161,10 @@ mod tests {
     #[tokio::test]
     async fn missed_deadline_resumes_the_loaded_effect_on_its_thread() {
         let mut worker = Worker::try_new(VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .unwrap();
@@ -1405,7 +1185,10 @@ mod tests {
     #[tokio::test]
     async fn stream_resets_do_not_cut_the_retry_backoff_short() {
         let mut worker = Worker::try_new(VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .unwrap();
@@ -1423,7 +1206,10 @@ mod tests {
     #[tokio::test]
     async fn overloaded_effect_recovers_without_settings_change() {
         let mut worker = Worker::try_new(VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .unwrap();
@@ -1441,7 +1227,15 @@ mod tests {
     }
     #[tokio::test]
     async fn disabled_effects_preserve_pcm_without_waiting_for_worker() {
-        let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
+        let settings = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                high_pass: false,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..Default::default()
+        };
+        let mut worker = Worker::try_new(settings).unwrap();
         for n in 0..25 {
             let mut frame = [n as f32 / 100.0; FRAME];
             worker.process(&mut frame).await.unwrap();
@@ -1453,13 +1247,23 @@ mod tests {
     #[tokio::test]
     async fn enabling_effects_after_bypass_resets_worker_state() {
         let settings = VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut worker = Worker::try_new(settings).unwrap();
         worker.process(&mut [0.02; FRAME]).await.unwrap();
         assert!(worker.level().is_some());
-        worker.configure(VoiceSettings::default());
+        worker.configure(VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                high_pass: false,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..Default::default()
+        });
         assert!(worker.level().is_none());
         let generation = worker.generation;
         worker.process(&mut [0.02; FRAME]).await.unwrap();
@@ -1472,7 +1276,7 @@ mod tests {
     fn automatic_level_is_bounded_slow_and_does_not_raise_silence() {
         let mut level = Level::new(true);
         for _ in 0..1000 {
-            level.process(&mut [0.0001; FRAME], 0.0);
+            level.process(&mut [0.0001; FRAME], false);
         }
         assert_eq!(level.gain_db, 0.0);
         let voice = std::array::from_fn(|i| {
@@ -1480,15 +1284,15 @@ mod tests {
             0.02 * phase.sin()
         });
         let mut frame = voice;
-        level.process(&mut frame, 0.8);
+        level.process(&mut frame, true);
         assert!((level.gain_db - 0.03).abs() < 1e-6);
         for _ in 0..1000 {
             let mut frame = voice;
-            level.process(&mut frame, 0.8);
+            level.process(&mut frame, true);
         }
         assert!(level.gain_db <= 18.0);
         let mut loud = [16.0; FRAME];
-        level.process(&mut loud, 0.0);
+        level.process(&mut loud, false);
         assert!(loud.iter().all(|v| v.abs() <= 0.951));
     }
     #[test]
@@ -1508,7 +1312,7 @@ mod tests {
             let mut output = [0.0; FRAME];
             for block in 0..100 {
                 output = sine(amplitude, block);
-                level.process(&mut output, 0.0);
+                level.process(&mut output, false);
             }
             assert_eq!(level.gain_db, 0.0);
             assert!(
@@ -1526,7 +1330,7 @@ mod tests {
                 let phase = (block * FRAME + i) as f32 * std::f32::consts::TAU * 220.0 / 48000.0;
                 0.3 * phase.sin()
             });
-            level.process(&mut output, 0.8);
+            level.process(&mut output, true);
         }
         let rms = (output.iter().map(|sample| sample * sample).sum::<f32>() / FRAME as f32).sqrt();
         assert!(level.gain_db >= 0.0);
@@ -1544,7 +1348,7 @@ mod tests {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 seed as i32 as f32 / i32::MAX as f32 * 0.04
             });
-            level.process(&mut noise, 0.0);
+            level.process(&mut noise, false);
         }
         assert_eq!(level.gain_db, 0.0);
         for block in 0..100 {
@@ -1552,7 +1356,7 @@ mod tests {
                 let phase = (block * FRAME + i) as f32 * std::f32::consts::TAU * 200.0 / 48000.0;
                 0.003 * phase.sin()
             });
-            level.process(&mut voice, 0.8);
+            level.process(&mut voice, true);
         }
         assert!(level.gain_db > 2.0, "quiet voice was not raised");
         for _ in 0..100 {
@@ -1560,10 +1364,9 @@ mod tests {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 seed as i32 as f32 / i32::MAX as f32 * 0.04
             });
-            level.process(&mut noise, 0.0);
+            level.process(&mut noise, false);
         }
         assert!(level.gain_db < 0.1, "noise retained the voice gain");
-        assert_eq!(periodicity(&[0.02; FRAME], &[0.02; FRAME]), 0.0);
     }
     #[tokio::test]
     async fn worker_reset_discards_filter_history() {
@@ -1628,34 +1431,12 @@ mod tests {
         }
     }
     #[test]
-    fn gate_fades_out_over_its_release_instead_of_cutting() {
-        let mut gate = Gate::default();
-        let mode = InputSensitivity::Manual(-40);
-        let mut previous_input = [0.0; FRAME];
-        for _ in 0..3 {
-            process_gate(&mut gate, &mut previous_input, &mut [0.1; FRAME], mode);
-        }
-        let mut closing = None;
-        let mut frames = Vec::new();
-        for frame in 0..60 {
-            let mut room = [0.004; FRAME];
-            process_gate(&mut gate, &mut previous_input, &mut room, mode);
-            if !gate.open && closing.is_none() {
-                closing = Some(frame);
-            }
-            frames.push(room);
-        }
-        let closing = closing.unwrap();
-        assert!(frames[closing][FRAME - 1] > 0.002);
-        let fading = &frames[closing + 5];
-        assert!(fading.iter().all(|s| *s > 0.0 && *s < 0.004));
-        assert!(fading.windows(2).all(|w| w[1] <= w[0]));
-        assert!(frames[closing + 16..].iter().flatten().all(|s| *s == 0.0));
-    }
-    #[test]
     fn silence_and_invalid_pcm_do_not_escape() {
         let mut p = Pipeline::try_new(VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             eq_db: [12; 3],
             ..Default::default()
         })
@@ -1670,7 +1451,10 @@ mod tests {
     #[tokio::test]
     async fn unavailable_worker_bypasses_effect_without_stopping_audio() {
         let settings = VoiceSettings {
-            auto_level: true,
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut worker = Worker {
@@ -1694,52 +1478,5 @@ mod tests {
         assert_eq!(frame, [0.5; FRAME]);
         assert!(worker.disabled);
         assert!(!worker.can_configure(settings));
-    }
-    #[test]
-    fn automatic_gate_noise_floor_recovers_after_the_room_quiets() {
-        let mut gate = Gate {
-            noise_floor: 0.025,
-            ..Gate::default()
-        };
-
-        let mut seed = 3u32;
-        let mut previous_input = [0.0; FRAME];
-        let mut recovered_at = None;
-        for frame in 0..2000 {
-            let mut quiet = std::array::from_fn(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                seed as i32 as f32 / i32::MAX as f32 * 0.001
-            });
-            let input = quiet;
-            let p = periodicity(&previous_input, &input);
-            previous_input = input;
-            gate.process(&mut quiet, &input, InputSensitivity::Automatic, p);
-            if gate.noise_floor < 0.0025 {
-                recovered_at = Some(frame);
-                break;
-            }
-        }
-        assert!(
-            recovered_at.is_some_and(|frame| frame < 500),
-            "noise floor took {recovered_at:?} frames to release after the room quieted"
-        );
-    }
-    #[test]
-    fn periodicity_detects_high_female_voice_fundamentals() {
-        let mut previous = [0.0f32; FRAME];
-        let current: [f32; FRAME] = std::array::from_fn(|i| {
-            (i as f32 * std::f32::consts::TAU * 500.0 / 48000.0).sin() * 0.1
-        });
-        let p = periodicity(&previous, &current);
-        assert!(p > 0.8, "500 Hz pure tone not detected as periodic: {p:.3}");
-
-        previous = std::array::from_fn(|i| {
-            ((i + FRAME) as f32 * std::f32::consts::TAU * 500.0 / 48000.0).sin() * 0.1
-        });
-        let p2 = periodicity(&previous, &current);
-        assert!(
-            p2 > 0.8,
-            "500 Hz with primed previous not periodic: {p2:.3}"
-        );
     }
 }

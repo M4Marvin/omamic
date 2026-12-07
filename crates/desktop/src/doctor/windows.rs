@@ -67,6 +67,7 @@ pub(crate) fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         autostart(),
         virtual_mic(),
         mic_privacy(),
+        Check::models(),
         firewall(),
         network_profile(),
     ];

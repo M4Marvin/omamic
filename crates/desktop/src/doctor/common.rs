@@ -57,6 +57,59 @@ impl Check {
         }
     }
 
+    pub fn models() -> Self {
+        #[derive(serde::Deserialize)]
+        struct ModelSpec {
+            label: String,
+            file: String,
+            sha256: String,
+        }
+        let label = "noise suppression models";
+        let fix = "reinstall omamic from the release page; it bundles the verified models";
+        let manifest: std::collections::BTreeMap<String, ModelSpec> =
+            serde_json::from_str(include_str!("../../../../packaging/models.json"))
+                .expect("packaging/models.json is valid");
+        let (mut present, mut missing, mut corrupt) = (Vec::new(), Vec::new(), Vec::new());
+        for spec in manifest.values() {
+            match crate::audio::voice::model_file(&spec.file) {
+                Some(path) => {
+                    let verified = std::fs::read(&path)
+                        .map(|bytes| sha256_hex(&bytes) == spec.sha256)
+                        .unwrap_or(false);
+                    if verified {
+                        present.push(spec.label.clone());
+                    } else {
+                        corrupt.push(spec.label.clone());
+                    }
+                }
+                None => missing.push(spec.label.clone()),
+            }
+        }
+        if !corrupt.is_empty() {
+            Check::fail(
+                label,
+                format!(
+                    "{} model failed its checksum (corrupt or outdated)",
+                    corrupt.join(", ")
+                ),
+                fix,
+            )
+        } else if !missing.is_empty() {
+            Check::warn(
+                label,
+                format!(
+                    "{} model is not installed; only RNNoise is available",
+                    missing.join(", ")
+                ),
+                fix,
+            )
+        } else {
+            Check::pass(
+                label,
+                format!("{} installed and verified", present.join(", ")),
+            )
+        }
+    }
     pub fn print(&self) {
         let tag = match self.verdict {
             Verdict::Pass => "[OK]",
@@ -68,4 +121,12 @@ impl Check {
             println!("       Fix: {fix}");
         }
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

@@ -35,8 +35,8 @@ pub use identity::{
     registry_select, registry_selected, registry_update_address,
 };
 pub use omamic_core::protocol::{
-    Code, DesktopRoutes, Endpoint, InputSensitivity, Route, Suppression, VoiceRuntime,
-    VoiceSettings,
+    Code, DesktopRoutes, Endpoint, Route, Suppression, SuppressionLevel, VoiceChainConfig,
+    VoiceRuntime, VoiceSettings,
 };
 pub use pairing::{Pairing, PairingState, PairingTarget, manual_endpoint, parse_pairing_uri};
 
@@ -98,6 +98,22 @@ enum Suppression {
     None,
     Rnnoise,
     DeepFilterNet,
+    DpdfNet,
+}
+
+#[uniffi::remote(Enum)]
+enum SuppressionLevel {
+    Light,
+    Balanced,
+    Max,
+    CustomDb(u8),
+}
+
+#[uniffi::remote(Record)]
+struct VoiceChainConfig {
+    high_pass: bool,
+    voice_gate_expander: bool,
+    auto_leveling: bool,
 }
 
 #[uniffi::remote(Enum)]
@@ -108,19 +124,12 @@ enum VoiceRuntime {
     Recovering,
 }
 
-#[uniffi::remote(Enum)]
-enum InputSensitivity {
-    Off,
-    Automatic,
-    Manual(i8),
-}
-
 #[uniffi::remote(Record)]
 struct VoiceSettings {
     suppression: Suppression,
-    auto_level: bool,
+    level: SuppressionLevel,
+    voice_chain: VoiceChainConfig,
     eq_db: EqualizerGains,
-    input_sensitivity: InputSensitivity,
 }
 
 #[uniffi::remote(Record)]

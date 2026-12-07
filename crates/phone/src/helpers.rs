@@ -1,7 +1,7 @@
 //! Stateless helpers the Android shell uses after the Elm runtime was removed.
 //! They contain no state, no threads, and no effects.
 
-use crate::{InputSensitivity, Suppression};
+use crate::{Suppression, SuppressionLevel, VoiceChainConfig};
 use omamic_core::protocol::VoiceSettings;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -42,41 +42,37 @@ impl Computer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum SensitivityMode {
-    Off,
-    Automatic,
-    Manual,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceEdit {
     Suppression(Suppression),
-    AutoLevel(bool),
+    Level(i8),
+    HighPass(bool),
+    VoiceGate(bool),
+    AutoLeveling(bool),
     Eq { band: u8, gain: i8 },
-    Sensitivity(SensitivityMode),
-    Threshold(i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceField {
     Suppression,
     Level,
+    HighPass,
+    VoiceGate,
+    AutoLeveling,
     EqLow,
     EqMid,
     EqHigh,
-    Sensitivity,
-    Threshold,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct VoiceDraft {
     pub suppression: Suppression,
-    pub auto_level: bool,
+    /// Attenuation ceiling in dB: 9 (Light), 18 (Balanced), 100 (Max), else custom.
+    pub level_db: i8,
+    pub high_pass: bool,
+    pub voice_gate: bool,
+    pub auto_leveling: bool,
     pub eq: Vec<i8>,
-    pub sensitivity: SensitivityMode,
-    pub threshold: i8,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct VoiceRebase {
     pub draft: VoiceDraft,
@@ -147,26 +143,28 @@ pub fn classify_link(subnets: Option<Vec<Subnet>>, endpoint: Option<String>) -> 
     if on_tether { Link::Usb } else { Link::Tethered }
 }
 
+fn level_from_wire(db: i8) -> SuppressionLevel {
+    match db {
+        9 => SuppressionLevel::Light,
+        18 => SuppressionLevel::Balanced,
+        100 => SuppressionLevel::Max,
+        value => SuppressionLevel::CustomDb(value.clamp(3, 100) as u8),
+    }
+}
+
 #[uniffi::export]
 pub fn voice_from_settings(settings: &VoiceSettings) -> VoiceDraft {
-    let threshold = match settings.input_sensitivity {
-        InputSensitivity::Manual(threshold) => threshold.clamp(-60, -20),
-        _ => -40,
-    };
     VoiceDraft {
         suppression: settings.suppression,
-        auto_level: settings.auto_level,
+        level_db: settings.level.atten_lim_db() as i8,
+        high_pass: settings.voice_chain.high_pass,
+        voice_gate: settings.voice_chain.voice_gate_expander,
+        auto_leveling: settings.voice_chain.auto_leveling,
         eq: vec![
             settings.eq_db[0].clamp(-12, 12),
             settings.eq_db[1].clamp(-12, 12),
             settings.eq_db[2].clamp(-12, 12),
         ],
-        sensitivity: match settings.input_sensitivity {
-            InputSensitivity::Automatic => SensitivityMode::Automatic,
-            InputSensitivity::Manual(_) => SensitivityMode::Manual,
-            InputSensitivity::Off => SensitivityMode::Off,
-        },
-        threshold,
     }
 }
 
@@ -174,13 +172,13 @@ pub fn voice_from_settings(settings: &VoiceSettings) -> VoiceDraft {
 pub fn voice_to_settings(draft: VoiceDraft) -> VoiceSettings {
     VoiceSettings {
         suppression: draft.suppression,
-        auto_level: draft.auto_level,
-        eq_db: [draft.eq[0], draft.eq[1], draft.eq[2]],
-        input_sensitivity: match draft.sensitivity {
-            SensitivityMode::Automatic => InputSensitivity::Automatic,
-            SensitivityMode::Manual => InputSensitivity::Manual(draft.threshold),
-            SensitivityMode::Off => InputSensitivity::Off,
+        level: level_from_wire(draft.level_db),
+        voice_chain: VoiceChainConfig {
+            high_pass: draft.high_pass,
+            voice_gate_expander: draft.voice_gate,
+            auto_leveling: draft.auto_leveling,
         },
+        eq_db: [draft.eq[0], draft.eq[1], draft.eq[2]],
     }
 }
 
@@ -190,30 +188,17 @@ pub fn voice_rebase(
     draft: VoiceDraft,
     dirty: Vec<VoiceField>,
 ) -> VoiceRebase {
-    // Keep the original rebase algorithm.
     let pending: Vec<VoiceField> = dirty
         .into_iter()
         .filter(|field| match field {
             VoiceField::Suppression => actual.suppression != draft.suppression,
-            VoiceField::Level => actual.auto_level != draft.auto_level,
+            VoiceField::Level => actual.level.atten_lim_db() as i8 != draft.level_db,
+            VoiceField::HighPass => actual.voice_chain.high_pass != draft.high_pass,
+            VoiceField::VoiceGate => actual.voice_chain.voice_gate_expander != draft.voice_gate,
+            VoiceField::AutoLeveling => actual.voice_chain.auto_leveling != draft.auto_leveling,
             VoiceField::EqLow => actual.eq_db[0] != draft.eq[0],
             VoiceField::EqMid => actual.eq_db[1] != draft.eq[1],
             VoiceField::EqHigh => actual.eq_db[2] != draft.eq[2],
-            VoiceField::Sensitivity => {
-                let actual_sensitivity = match actual.input_sensitivity {
-                    InputSensitivity::Automatic => SensitivityMode::Automatic,
-                    InputSensitivity::Manual(_) => SensitivityMode::Manual,
-                    InputSensitivity::Off => SensitivityMode::Off,
-                };
-                actual_sensitivity != draft.sensitivity
-            }
-            VoiceField::Threshold => {
-                let actual_threshold = match actual.input_sensitivity {
-                    InputSensitivity::Manual(threshold) => threshold.clamp(-60, -20),
-                    _ => -40,
-                };
-                actual_threshold != draft.threshold
-            }
         })
         .collect();
     let take = |field: VoiceField, draft_value: i64, actual_value: i64| -> i64 {
@@ -236,29 +221,27 @@ pub fn voice_rebase(
         } else {
             actual.suppression
         },
-        auto_level: if pending.contains(&VoiceField::Level) {
-            draft.auto_level
+        level_db: take(
+            VoiceField::Level,
+            draft.level_db as i64,
+            actual.level.atten_lim_db() as i64,
+        ) as i8,
+        high_pass: if pending.contains(&VoiceField::HighPass) {
+            draft.high_pass
         } else {
-            actual.auto_level
+            actual.voice_chain.high_pass
+        },
+        voice_gate: if pending.contains(&VoiceField::VoiceGate) {
+            draft.voice_gate
+        } else {
+            actual.voice_chain.voice_gate_expander
+        },
+        auto_leveling: if pending.contains(&VoiceField::AutoLeveling) {
+            draft.auto_leveling
+        } else {
+            actual.voice_chain.auto_leveling
         },
         eq,
-        sensitivity: if pending.contains(&VoiceField::Sensitivity) {
-            draft.sensitivity
-        } else {
-            match actual.input_sensitivity {
-                InputSensitivity::Automatic => SensitivityMode::Automatic,
-                InputSensitivity::Manual(_) => SensitivityMode::Manual,
-                InputSensitivity::Off => SensitivityMode::Off,
-            }
-        },
-        threshold: take(
-            VoiceField::Threshold,
-            draft.threshold as i64,
-            match actual.input_sensitivity {
-                InputSensitivity::Manual(threshold) => threshold as i64,
-                _ => -40,
-            },
-        ) as i8,
     };
     VoiceRebase {
         draft: rebased,
@@ -271,13 +254,14 @@ pub fn voice_apply_edit(draft: VoiceDraft, edit: VoiceEdit) -> VoiceDraft {
     let mut draft = draft;
     match edit {
         VoiceEdit::Suppression(suppression) => draft.suppression = suppression,
-        VoiceEdit::AutoLevel(level) => draft.auto_level = level,
+        VoiceEdit::Level(db) => draft.level_db = db.clamp(3, 100),
+        VoiceEdit::HighPass(on) => draft.high_pass = on,
+        VoiceEdit::VoiceGate(on) => draft.voice_gate = on,
+        VoiceEdit::AutoLeveling(on) => draft.auto_leveling = on,
         VoiceEdit::Eq { band, gain } => {
             let band = band as usize % 3;
             draft.eq[band] = gain.clamp(-12, 12);
         }
-        VoiceEdit::Sensitivity(sensitivity) => draft.sensitivity = sensitivity,
-        VoiceEdit::Threshold(threshold) => draft.threshold = threshold.clamp(-60, -20),
     }
     draft
 }

@@ -384,7 +384,7 @@ Control records are length-prefixed JSON: 4-byte big-endian length then up to 65
 
 Encoder uses libopus through opusic_c at 48kHz, LowDelay application, complexity 7, VBR on, VBR constraint on, DTX off, with bitrate 80k mic and 192k playback; congestion reduces by 4/5 after >1s and recovers by 5/4 after >10s at crates/core/src/media/codec.rs:34-97 and crates/core/src/protocol.rs:59-68. Decoder uses complexity 5, enforces 480-sample duration, passes empty packet for concealment, and uses FEC false at crates/core/src/media/codec.rs:149-188.
 
-Desktop voice pipeline order is validate, optional bypass, 80Hz high-pass, optional periodicity, denoiser, three-band EQ, auto level/compressor/limiter, sensitivity gate, clamp to -1..1 at crates/desktop/src/audio/voice/worker.rs:325-433. High-pass is 80Hz at crates/desktop/src/audio/voice/worker.rs:19-20; periodicity searches lags 80..480 step 4 at crates/desktop/src/audio/voice/worker.rs:33-78; RNNoise scales by 32768 at crates/desktop/src/audio/voice/suppression.rs:61-71; DeepFilterNet uses DeepFilterNet3_onnx.tar.gz, attenuation limit 24dB, thresholds -15,35,35, hop 480, model and pristine copies at crates/desktop/src/audio/voice/suppression.rs:6,35-59. EQ bands are low shelf 200Hz, peak 1200Hz, high shelf 5000Hz with 2400-sample ramp at crates/desktop/src/audio/voice/worker.rs:338-350. Auto level target -16dBFS, 0..18dB, 0.03/0.12 dB per frame; compressor threshold -10dB, ratio 3, knee 6, 10ms RMS, 5ms attack, 150ms release; gate hold 200ms, 5ms attack, 150ms release to -60dB at crates/desktop/src/audio/voice/worker.rs:16-31,104-246.
+Desktop voice pipeline order is validate, optional bypass, toggleable 80Hz high-pass, attenuation-limited denoiser, three-band EQ, VAD downward expander (-18dB floor, 120ms hold), auto level/compressor/limiter (-1dBFS ceiling), clamp to -1..1 in crates/desktop/src/audio/voice/worker.rs. RNNoise scales by 32768 and returns its voice-activity probability (reused by the expander; sidechain RNNoise when another denoiser is active); DeepFilterNet uses DeepFilterNet3_onnx.tar.gz with native attenuation limit from SuppressionLevel (Light 9dB / Balanced 18dB / Max 100dB), thresholds -15,35,35, hop 480, model and pristine copies in crates/desktop/src/audio/voice/suppression.rs. DPDFNet is parked (not in ALGORITHMS or shipped): Tract's bidirectional-GRU lowering diverges from ONNX Runtime inside the full 48kHz graph although isolated nodes match. EQ bands are low shelf 200Hz, peak 1200Hz, high shelf 5000Hz with 2400-sample ramp at crates/desktop/src/audio/voice/worker.rs:338-350. Auto level target -16dBFS, 0..18dB, 0.03/0.12 dB per frame; compressor threshold -10dB, ratio 2.5, knee 6, 10ms RMS, 15ms attack, 150ms release; expander hold 120ms, 5ms attack, 200ms release to -18dB at crates/desktop/src/audio/voice/worker.rs:16-31,104-246.
 
 ### 5.5 External subprocesses and drivers
 
@@ -629,7 +629,8 @@ Android defaults are compile/target SDK 37, build tools 36.0.0, NDK 28.2.1367635
 | rcgen | 0.14.10 | identity and tests | Used |
 | getrandom | 0.4.3 | nonces/retry | Used |
 | nnnoiseless | 0.5.2 | suppression | Used |
-| tract-core, tract-onnx, tract-pulse, tract-hir | exact 0.21.4 pins | no direct import; df::tract used | source-unused direct pins |
+| tract-core, tract-onnx, tract-pulse, tract-hir | exact 0.21.4 pins | df::tract used; tract-onnx also direct for DPDFNet | tract-onnx used |
+| rustfft | 6.4.1 | suppression | Used; DPDFNet STFT at 16 kHz |
 | ndarray | 0.15.6 | suppression | Used |
 | deep_filter | git rev d375b2d... | suppression | Used |
 | mdns-sd | 0.22.0 | discovery | Used |

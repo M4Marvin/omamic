@@ -589,7 +589,7 @@ impl<'a> Streaming<'a> {
                 return error(Code::RouteConflict);
             }
             let mut settings = self.ports.voice;
-            if !crate::server::available_suppression().contains(&settings.suppression) {
+            if !crate::audio::voice::available_suppression().contains(&settings.suppression) {
                 warning!("saved noise suppression is not installed; starting without it");
                 settings.suppression = omamic_core::protocol::Suppression::None;
             }
@@ -716,7 +716,7 @@ impl<'a> Streaming<'a> {
         if self.voice_change.is_some() {
             return error(Code::Busy);
         }
-        if !crate::server::available_suppression().contains(&settings.suppression) {
+        if !crate::audio::voice::available_suppression().contains(&settings.suppression) {
             return error(Code::Unsupported);
         }
         let current = self.voice.as_ref();
@@ -946,7 +946,7 @@ async fn fill_mic(
     ui: &crate::ui_state::UiState,
 ) -> Result<()> {
     // Inline DSP does not need a frame of receiver lookahead. Only the
-    // DeepFilterNet worker consumes whole frames and keeps that deeper queue.
+    // background denoiser worker consumes whole frames and keeps that deeper queue.
     let lookahead = if voice
         .as_ref()
         .is_some_and(|worker| Worker::is_background(worker))
@@ -1107,7 +1107,13 @@ mod tests {
 
     #[tokio::test]
     async fn every_voice_state_change_reaches_the_phone_as_it_happens() -> Result<()> {
-        let (_client, mut control) = phone(ports(answering_audio_thread())?).await?;
+        let mut ports = ports(answering_audio_thread())?;
+        ports.voice.voice_chain = omamic_core::protocol::VoiceChainConfig {
+            high_pass: false,
+            voice_gate_expander: false,
+            auto_leveling: false,
+        };
+        let (_client, mut control) = phone(ports).await?;
         let runtime = async |control: &mut Control| -> Result<Option<VoiceRuntime>> {
             let Message::Capabilities {
                 desktop: Some(desktop),

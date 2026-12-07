@@ -6,7 +6,7 @@ use crate::stream::Exit;
 use omamic_core::{
     pcm::PcmProducer,
     protocol::{
-        Code, DesktopRoutes, DeviceId, Endpoint, Message, PairOutcome, Record, Route, Suppression,
+        Code, DesktopRoutes, DeviceId, Endpoint, Message, PairOutcome, Record, Route,
         VoiceSettings, close,
     },
     transport::{self, Control},
@@ -505,14 +505,6 @@ async fn own_audio(
     result
 }
 
-pub fn available_suppression() -> Vec<Suppression> {
-    let mut algorithms = vec![Suppression::None, Suppression::Rnnoise];
-    if crate::audio::voice::deep_filter_model().is_some() {
-        algorithms.push(Suppression::DeepFilterNet);
-    }
-    algorithms
-}
-
 async fn pair(
     c: &quinn::Connection,
     control: &mut Control,
@@ -754,7 +746,7 @@ pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
         resolved: ports.output(),
         revision: ports.revision,
         voice: ports.voice,
-        suppression_algorithms: available_suppression(),
+        suppression_algorithms: crate::audio::voice::available_suppression(),
     }
 }
 

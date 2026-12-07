@@ -342,8 +342,82 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         scope.launch { withContext(Dispatchers.IO) { preferences.write(null, null, null, value) } }
     }
 
+    private fun toNativeDraft(draft: audio.omamic.VoiceDraft) =
+        VoiceDraft(
+            suppression = draft.suppression,
+            levelDb = draft.levelDb.toByte(),
+            highPass = draft.highPass,
+            voiceGate = draft.voiceGate,
+            autoLeveling = draft.autoLeveling,
+            eq = draft.eq.map { it.toByte() },
+        )
+
+    private fun toInternalDraft(draft: VoiceDraft): audio.omamic.VoiceDraft =
+        audio.omamic.VoiceDraft(
+            suppression = draft.suppression,
+            levelDb = draft.levelDb.toInt(),
+            highPass = draft.highPass,
+            voiceGate = draft.voiceGate,
+            autoLeveling = draft.autoLeveling,
+            eq = draft.eq.map { it.toInt() },
+        )
+
+    private fun nativeVoiceField(field: audio.omamic.VoiceField): audio.omamic.native.VoiceField =
+        when (field) {
+            audio.omamic.VoiceField.Suppression -> audio.omamic.native.VoiceField.SUPPRESSION
+            audio.omamic.VoiceField.Level -> audio.omamic.native.VoiceField.LEVEL
+            audio.omamic.VoiceField.HighPass -> audio.omamic.native.VoiceField.HIGH_PASS
+            audio.omamic.VoiceField.VoiceGate -> audio.omamic.native.VoiceField.VOICE_GATE
+            audio.omamic.VoiceField.AutoLeveling -> audio.omamic.native.VoiceField.AUTO_LEVELING
+            audio.omamic.VoiceField.EqLow -> audio.omamic.native.VoiceField.EQ_LOW
+            audio.omamic.VoiceField.EqMid -> audio.omamic.native.VoiceField.EQ_MID
+            audio.omamic.VoiceField.EqHigh -> audio.omamic.native.VoiceField.EQ_HIGH
+        }
+
+    private fun internalVoiceField(field: audio.omamic.native.VoiceField): audio.omamic.VoiceField =
+        when (field) {
+            audio.omamic.native.VoiceField.SUPPRESSION -> audio.omamic.VoiceField.Suppression
+            audio.omamic.native.VoiceField.LEVEL -> audio.omamic.VoiceField.Level
+            audio.omamic.native.VoiceField.HIGH_PASS -> audio.omamic.VoiceField.HighPass
+            audio.omamic.native.VoiceField.VOICE_GATE -> audio.omamic.VoiceField.VoiceGate
+            audio.omamic.native.VoiceField.AUTO_LEVELING -> audio.omamic.VoiceField.AutoLeveling
+            audio.omamic.native.VoiceField.EQ_LOW -> audio.omamic.VoiceField.EqLow
+            audio.omamic.native.VoiceField.EQ_MID -> audio.omamic.VoiceField.EqMid
+            audio.omamic.native.VoiceField.EQ_HIGH -> audio.omamic.VoiceField.EqHigh
+        }
     fun voiceEdit(edit: VoiceEdit) {
-        // Voice editing is not wired in this simplified shell.
+        val routes = _view.value.status?.desktopRoutes ?: return
+        val current =
+            _view.value.voiceDraft?.let { toNativeDraft(it) } ?: voiceFromSettings(routes.voice)
+        val applied = voiceApplyEdit(current, edit)
+        val field =
+            when (edit) {
+                is VoiceEdit.Suppression -> audio.omamic.native.VoiceField.SUPPRESSION
+                is VoiceEdit.Level -> audio.omamic.native.VoiceField.LEVEL
+                is VoiceEdit.HighPass -> audio.omamic.native.VoiceField.HIGH_PASS
+                is VoiceEdit.VoiceGate -> audio.omamic.native.VoiceField.VOICE_GATE
+                is VoiceEdit.AutoLeveling -> audio.omamic.native.VoiceField.AUTO_LEVELING
+                is VoiceEdit.Eq ->
+                    when (edit.band.toInt() % 3) {
+                        0 -> audio.omamic.native.VoiceField.EQ_LOW
+                        1 -> audio.omamic.native.VoiceField.EQ_MID
+                        else -> audio.omamic.native.VoiceField.EQ_HIGH
+                    }
+            }
+        val pending = (_view.value.voicePending.map { nativeVoiceField(it) } + field).distinct()
+        val rebased = voiceRebase(routes.voice, applied, pending)
+        _view.value =
+            _view.value.copy(
+                voiceDraft = toInternalDraft(rebased.draft),
+                voicePending = rebased.pending.map { internalVoiceField(it) },
+            )
+        val revision = routes.revision
+        val settings = voiceToSettings(rebased.draft)
+        scope.launch(Dispatchers.IO) {
+            runCatching { engine?.setVoice(revision, settings) }
+                .getOrNull()
+                ?.let { update -> applyStatus(update.status) }
+        }
     }
 
     fun edit(settings: Settings) {
@@ -438,6 +512,17 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             owned = status.owned,
             endpoint = status.connectedEndpoint?.toString(),
         )
+        status.desktopRoutes?.let { routes ->
+            val current =
+                _view.value.voiceDraft?.let { toNativeDraft(it) } ?: voiceFromSettings(routes.voice)
+            val dirty = _view.value.voicePending.map { nativeVoiceField(it) }
+            val rebased = voiceRebase(routes.voice, current, dirty)
+            _view.value =
+                _view.value.copy(
+                    voiceDraft = toInternalDraft(rebased.draft),
+                    voicePending = rebased.pending.map { internalVoiceField(it) },
+                )
+        }
         if (status.microphone.running || status.listening.running || status.state == SessionState.RECONNECTING) {
             service?.holdLocks()
         } else {

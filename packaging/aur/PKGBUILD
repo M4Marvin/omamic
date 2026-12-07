@@ -2,7 +2,7 @@
 # AUR package built from the GitHub release tarball. After bumping pkgver,
 # run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
 pkgname=omamic-bin
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc='Use your Android phone as a microphone and listen to your computer'
 arch=('x86_64' 'aarch64')

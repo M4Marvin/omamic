@@ -171,14 +171,24 @@ internal enum class NoteKind {
 
 internal data class Note(val kind: NoteKind, val detail: String? = null)
 
-internal enum class VoiceField { Suppression, Level, EqLow, EqMid, EqHigh, Sensitivity, Threshold }
+internal enum class VoiceField {
+    Suppression,
+    Level,
+    HighPass,
+    VoiceGate,
+    AutoLeveling,
+    EqLow,
+    EqMid,
+    EqHigh,
+}
 
 internal data class VoiceDraft(
     val suppression: Suppression,
-    val autoLevel: Boolean,
+    val levelDb: Int,
+    val highPass: Boolean,
+    val voiceGate: Boolean,
+    val autoLeveling: Boolean,
     val eq: List<Int>,
-    val sensitivity: SensitivityMode,
-    val threshold: Int,
 )
 
 internal fun Context.inEnglish(): Context =

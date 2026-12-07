@@ -310,34 +310,51 @@ pub enum VoiceRuntime {
 #[serde(default)]
 pub struct VoiceSettings {
     pub suppression: Suppression,
-    pub auto_level: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "SuppressionLevel::is_balanced",
+        deserialize_with = "bounds::level"
+    )]
+    pub level: SuppressionLevel,
+    #[serde(default, skip_serializing_if = "VoiceChainConfig::is_default")]
+    pub voice_chain: VoiceChainConfig,
     #[serde(deserialize_with = "bounds::gains")]
     pub eq_db: [i8; 3],
-    #[serde(
-        skip_serializing_if = "InputSensitivity::is_off",
-        deserialize_with = "bounds::sensitivity"
-    )]
-    pub input_sensitivity: InputSensitivity,
 }
 impl VoiceSettings {
     pub fn enabled(&self) -> bool {
         self.suppression != Suppression::None
-            || self.auto_level
+            || self.voice_chain.auto_leveling
+            || self.voice_chain.voice_gate_expander
             || self.eq_db != [0; 3]
-            || !self.input_sensitivity.is_off()
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputSensitivity {
-    #[default]
-    Off,
-    Automatic,
-    Manual(i8),
+fn default_true() -> bool {
+    true
 }
-impl InputSensitivity {
-    fn is_off(&self) -> bool {
-        matches!(self, Self::Off)
+/// Toggles for the fixed voice chain around the denoiser. Defaults are the
+/// shipped chain: high-pass on, expander on, leveling on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceChainConfig {
+    #[serde(default = "default_true")]
+    pub high_pass: bool,
+    #[serde(default = "default_true")]
+    pub voice_gate_expander: bool,
+    #[serde(default = "default_true")]
+    pub auto_leveling: bool,
+}
+impl Default for VoiceChainConfig {
+    fn default() -> Self {
+        Self {
+            high_pass: true,
+            voice_gate_expander: true,
+            auto_leveling: true,
+        }
+    }
+}
+impl VoiceChainConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +364,34 @@ pub enum Suppression {
     None,
     Rnnoise,
     DeepFilterNet,
+    DpdfNet,
+}
+/// Attenuation ceiling applied inside the denoiser's spectral mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressionLevel {
+    /// Light suppression (~9 dB max attenuation).
+    Light,
+    /// Balanced suppression (~18 dB max attenuation).
+    #[default]
+    Balanced,
+    /// Maximum suppression (unclamped).
+    Max,
+    /// Custom attenuation ceiling in dB (clamped to 3..=100 on decode).
+    CustomDb(u8),
+}
+impl SuppressionLevel {
+    pub fn is_balanced(&self) -> bool {
+        matches!(self, Self::Balanced)
+    }
+    pub fn atten_lim_db(self) -> f32 {
+        match self {
+            Self::Light => 9.0,
+            Self::Balanced => 18.0,
+            Self::Max => 100.0,
+            Self::CustomDb(db) => f32::from(db.clamp(3, 100)),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Code {
@@ -388,7 +433,7 @@ impl Record {
 }
 
 mod bounds {
-    use super::InputSensitivity;
+    use super::SuppressionLevel;
     use serde::{Deserialize, Deserializer, de::Error};
 
     fn check<E: Error>(text: String, max: usize) -> Result<String, E> {
@@ -437,10 +482,10 @@ mod bounds {
         Ok(gains)
     }
 
-    pub fn sensitivity<'de, D: Deserializer<'de>>(d: D) -> Result<InputSensitivity, D::Error> {
-        let value = InputSensitivity::deserialize(d)?;
-        if matches!(value, InputSensitivity::Manual(db) if !(-60..=-20).contains(&db)) {
-            return Err(D::Error::custom("sensitivity must be -60 to -20 dB"));
+    pub fn level<'de, D: Deserializer<'de>>(d: D) -> Result<SuppressionLevel, D::Error> {
+        let value = SuppressionLevel::deserialize(d)?;
+        if matches!(value, SuppressionLevel::CustomDb(db) if !(3..=100).contains(&db)) {
+            return Err(D::Error::custom("custom level must be 3 to 100 dB"));
         }
         Ok(value)
     }
@@ -495,7 +540,7 @@ mod tests {
             r#"{"version":1,"request_id":1,"message":{"type":"GetState","payload":{},"extra":0}}"#,
             r#"{"version":1,"request_id":1,"message":{"type":"Stop","payload":{"stream":"mic","extra":0}}}"#,
             r#"{"version":1,"request_id":1,"message":{"type":"Start","payload":{"stream":"mic","epoch":1,"extra":0}}}"#,
-            r#"{"version":1,"request_id":1,"message":{"type":"ApplyVoice","payload":{"expected_revision":1,"voice":{"auto_level":true,"extra":{"nested":[1,2]}}}}}"#,
+            r#"{"version":1,"request_id":1,"message":{"type":"ApplyVoice","payload":{"expected_revision":1,"voice":{"level":"max","extra":{"nested":[1,2]}}}}}"#,
         ] {
             assert!(Record::decode(json.as_bytes()).is_ok(), "{json}");
         }
@@ -545,7 +590,7 @@ mod tests {
             },
         );
         let wire = record.encode().unwrap();
-        assert_eq!(&wire[4..], br#"{"version":1,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"mic_available":true,"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","auto_level":false,"eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
+        assert_eq!(&wire[4..], br#"{"version":1,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"mic_available":true,"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
         assert!(Record::decode(&wire[4..]).is_ok());
         let mut oversized: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
         oversized["message"]["payload"]["desktop"]["endpoints"] = serde_json::json!(vec![
@@ -586,23 +631,23 @@ mod tests {
         assert!(Endpoint::new("x".repeat(MAX_ENDPOINT_TEXT + 1), "Speakers".into()).is_none());
     }
     #[test]
-    fn input_sensitivity_is_optional_and_bounded() {
-        let plain = r#"{"suppression":"none","auto_level":false,"eq_db":[0,0,0]}"#;
+    fn suppression_level_and_chain_are_optional_and_bounded() {
+        let plain = r#"{"suppression":"none","eq_db":[0,0,0]}"#;
         let settings: VoiceSettings = serde_json::from_str(plain).unwrap();
-        assert_eq!(settings.input_sensitivity, InputSensitivity::Off);
+        assert_eq!(settings.level, SuppressionLevel::Balanced);
+        assert_eq!(settings.voice_chain, VoiceChainConfig::default());
         assert_eq!(serde_json::to_string(&settings).unwrap(), plain);
-        let manual = VoiceSettings {
-            input_sensitivity: InputSensitivity::Manual(-40),
-            ..settings
-        };
-        assert!(manual.enabled());
-        assert_eq!(
-            serde_json::from_str::<VoiceSettings>(&serde_json::to_string(&manual).unwrap())
-                .unwrap(),
-            manual
+        let custom: VoiceSettings =
+            serde_json::from_str(r#"{"suppression":"deep_filter_net","level":{"custom_db":40},"voice_chain":{"high_pass":false},"eq_db":[0,0,0]}"#)
+                .unwrap();
+        assert_eq!(custom.level, SuppressionLevel::CustomDb(40));
+        assert_eq!(custom.level.atten_lim_db(), 40.0);
+        assert!(!custom.voice_chain.high_pass);
+        assert!(custom.voice_chain.voice_gate_expander);
+        assert!(
+            serde_json::from_str::<VoiceSettings>(r#"{"level":{"custom_db":2},"eq_db":[0,0,0]}"#)
+                .is_err()
         );
-        let out_of_range = r#"{"input_sensitivity":{"manual":-10}}"#;
-        assert!(serde_json::from_str::<VoiceSettings>(out_of_range).is_err());
         assert!(serde_json::from_str::<VoiceSettings>(r#"{"eq_db":[13,0,0]}"#).is_err());
     }
     #[test]
@@ -721,7 +766,10 @@ mod tests {
                     expected_revision: 100,
                     voice: VoiceSettings {
                         eq_db: [eq0, eq1, eq2],
-                        auto_level: false,
+                        voice_chain: VoiceChainConfig {
+                            auto_leveling: false,
+                            ..Default::default()
+                        },
                         ..VoiceSettings::default()
                     },
                 },

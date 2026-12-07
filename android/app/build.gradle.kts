@@ -30,8 +30,8 @@ android {
         applicationId = "audio.omamic"
         minSdk = minimumAndroidApi
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.6.0"
+        versionCode = 7
+        versionName = "0.7.0"
         // Lint cannot evaluate nativeAbis, which includes x86_64.
         //noinspection ChromeOsAbiSupport
         ndk { abiFilters += nativeAbis.keys }

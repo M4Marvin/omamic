@@ -3,5 +3,5 @@ mod audit;
 mod suppression;
 mod worker;
 
-pub use suppression::deep_filter_model;
+pub use suppression::{available_suppression, model_file};
 pub use worker::Worker;

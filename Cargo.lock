@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "omamic"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "deep_filter",
  "futures-lite",
@@ -1404,10 +1404,12 @@ dependencies = [
  "quinn",
  "rcgen",
  "rtrb",
+ "rustfft",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tract-onnx",
  "wasapi",
  "windows",
  "windows-core",
@@ -1417,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "omamic-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "audioadapter-buffers",
  "bytes",
@@ -1438,14 +1440,14 @@ dependencies = [
 
 [[package]]
 name = "omamic-drvinst"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "omamic-phone"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -2888,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "uniffi",
 ]

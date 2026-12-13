@@ -75,6 +75,13 @@ impl Hub {
     /// One phone may be awaiting an approval prompt; extra requests during that
     /// window are refused, and prompt spam is rate limited.
     pub fn begin_pairing(&self) -> transport::Result<tokio::sync::OwnedSemaphorePermit> {
+        // Take the single permit before spending the rate-limit budget, so
+        // peers rejected for concurrency cannot burn another phone's quota.
+        let permit = self
+            .approval
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "another pairing request is being reviewed".to_string())?;
         let mut attempts = self.attempts.lock().unwrap();
         if attempts.0.elapsed() >= Duration::from_secs(30) {
             *attempts = (Instant::now(), 0);
@@ -83,11 +90,7 @@ impl Hub {
             return Err("pairing rate limited; try again shortly".into());
         }
         attempts.1 += 1;
-        drop(attempts);
-        self.approval
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "another pairing request is being reviewed".into())
+        Ok(permit)
     }
     pub fn failed(&self) -> bool {
         *self.failed.borrow()
@@ -146,7 +149,7 @@ impl Hub {
         replace: Option<Vec<u8>>,
     ) -> transport::Result<()> {
         let (cert, name) = (cert.to_vec(), name.to_owned());
-        let revoked = replace.clone();
+        let revoked = replace.clone().into_iter().collect();
         self.persist(
             move |trust| {
                 trust
@@ -161,7 +164,7 @@ impl Hub {
     pub async fn forget(self: &Arc<Self>, cert: &[u8]) -> transport::Result<()> {
         let who = self.describe(cert);
         let cert = cert.to_vec();
-        let revoked = Some(cert.clone());
+        let revoked = vec![cert.clone()];
         self.persist(
             move |trust| Ok(trust.forget(&cert)),
             revoked,
@@ -170,6 +173,20 @@ impl Hub {
         .await?;
         info!("forgot {who}");
         Ok(())
+    }
+    /// Forgets every phone with one save, so a failure cannot leave a
+    /// partially revoked registry on disk.
+    pub async fn forget_all(self: &Arc<Self>) -> transport::Result<Vec<String>> {
+        let phones = self.trust().phones;
+        let names: Vec<String> = phones.iter().map(|phone| phone.name.clone()).collect();
+        let revoked = phones
+            .iter()
+            .map(|phone| phone.certificate.clone())
+            .collect();
+        self.persist(move |_| Ok(Trust::default()), revoked, identity::save)
+            .await?;
+        info!("forgot {} phones", names.len());
+        Ok(names)
     }
     pub async fn touch(self: &Arc<Self>, cert: &[u8]) -> transport::Result<()> {
         if self
@@ -185,7 +202,7 @@ impl Hub {
         let cert = cert.to_vec();
         self.persist(
             move |trust| Ok(trust.touched(&cert, now()).unwrap_or_else(|| trust.clone())),
-            None,
+            Vec::new(),
             identity::save,
         )
         .await
@@ -193,7 +210,7 @@ impl Hub {
     async fn persist<F, S>(
         self: &Arc<Self>,
         update: F,
-        revoke: Option<Vec<u8>>,
+        revoke: Vec<Vec<u8>>,
         save: S,
     ) -> transport::Result<()>
     where
@@ -227,8 +244,8 @@ impl Hub {
                 return Err(error.to_string().into());
             }
             *hub.identity.lock().unwrap() = next;
-            if let Some(cert) = revoke {
-                hub.revoke(&cert);
+            for cert in &revoke {
+                hub.revoke(cert);
             }
             Ok(())
         })
@@ -501,7 +518,7 @@ mod tests {
             async move {
                 hub.persist(
                     move |trust| trust.approve(&peer, "Two", 0, None).map_err(|_| "approve"),
-                    None,
+                    Vec::new(),
                     move |path, identity| {
                         let _ = started_tx.send(());
                         resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -548,7 +565,7 @@ mod tests {
                     let two = two.clone();
                     move |trust| Ok(trust.forget(&two))
                 },
-                None,
+                Vec::new(),
                 |path, identity| {
                     identity::save(path, identity)?;
                     Err(Box::new(identity::DurabilityUncertain(

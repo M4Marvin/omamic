@@ -421,7 +421,9 @@ fn serve(
     let _stop_event = server.mainloop.new_io_event(
         stop_wake.as_raw_fd(),
         pulse::mainloop::events::io::FlagSet::INPUT,
-        Box::new(move |_, _, _| drained.drain()),
+        Box::new(move |_, _, _| {
+            let _ = drained.drain();
+        }),
     );
     serve_connected(claim, &mut server, route, &saved, trusted)
 }
@@ -450,7 +452,9 @@ fn serve_connected(
     let _commands_event = server.mainloop.new_io_event(
         commands_wake.as_raw_fd(),
         pulse::mainloop::events::io::FlagSet::INPUT,
-        Box::new(move |_, _, _| drained.drain()),
+        Box::new(move |_, _, _| {
+            let _ = drained.drain();
+        }),
     );
     let ports = Ports {
         mic: producer,

@@ -26,7 +26,12 @@ pub fn verification_code(
         hash.update((part.len() as u32).to_be_bytes());
         hash.update(part);
     }
-    let digest = hash.finalize();
+    // Stretched so a MITM cannot offline-grind the ~20-bit code space
+    // inside the 10 s reveal window: 65,536 extra SHA-256 rounds.
+    let mut digest = hash.finalize();
+    for _ in 0..65_536 {
+        digest = Sha256::digest(digest);
+    }
     let value = u32::from_be_bytes(digest[..4].try_into().expect("four bytes")) % 1_000_000;
     format!("{:03} {:03}", value / 1000, value % 1000)
 }

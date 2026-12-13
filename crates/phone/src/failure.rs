@@ -34,6 +34,10 @@ pub enum Failure {
     Internal {
         detail: String,
     },
+    /// The engine supervisor has actually shut down (typed, not stringly).
+    EngineClosed,
+    /// The engine command channel is full; congestion, not shutdown.
+    EngineBusy,
 }
 
 impl std::fmt::Display for Failure {

@@ -11,7 +11,7 @@ use omamic_core::transport::{self, Control, MediaSender, Result};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -175,6 +175,12 @@ pub struct Direction {
     pub error: Option<Failure>,
 }
 
+/// A poisoned lock is stale state, never a reason to abort the process:
+/// the engine keeps running with the data the last panic left behind.
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Status {
     pub state: SessionState,
@@ -246,7 +252,7 @@ impl Default for Published {
 impl Published {
     /// Publishes `status` if its settled part changed, and returns the version it carries.
     fn offer(&self, status: Status) -> u64 {
-        let mut latest = self.latest.lock().unwrap();
+        let mut latest = lock_unpoisoned(&self.latest);
         if latest
             .status
             .as_ref()
@@ -261,7 +267,7 @@ impl Published {
         }
     }
     fn close(&self) {
-        self.latest.lock().unwrap().closed = true;
+        lock_unpoisoned(&self.latest).closed = true;
         self.changed.notify_all();
     }
 }
@@ -296,12 +302,10 @@ impl Engine {
 
     /// Blocks until the status is newer than version `seen`, or the engine closes.
     pub fn changes(&self, seen: u64) -> std::result::Result<StatusUpdate, Failure> {
-        let mut latest = self.published.latest.lock().unwrap();
+        let mut latest = lock_unpoisoned(&self.published.latest);
         loop {
             if latest.closed {
-                return Err(Failure::Internal {
-                    detail: "engine closed".into(),
-                });
+                return Err(Failure::EngineClosed);
             }
             if latest.version > seen
                 && let Some(status) = &latest.status
@@ -324,12 +328,12 @@ impl Engine {
     pub fn shutdown(&self) {
         self.cancel();
         self.published.close();
-        let tx = self.tx.lock().unwrap().take();
+        let tx = lock_unpoisoned(&self.tx).take();
         drop(tx);
         if std::thread::current().id() == self.worker_thread {
             return;
         }
-        let worker = self.worker.lock().unwrap().take();
+        let worker = lock_unpoisoned(&self.worker).take();
         if let Some(worker) = worker {
             let _ = worker.join();
         }
@@ -360,6 +364,9 @@ impl Engine {
     }
 
     pub fn disconnect(&self) -> std::result::Result<StatusUpdate, Failure> {
+        // Preempt any in-flight Connect/Set instead of queueing behind it.
+        // The run loop resets the one-shot cancel flag after handling it.
+        self.cancel();
         self.request(Command::Disconnect)
     }
 
@@ -410,6 +417,7 @@ impl Engine {
     }
 
     pub fn stop(&self) -> std::result::Result<StatusUpdate, Failure> {
+        self.cancel();
         self.request(Command::Stop)
     }
 }
@@ -420,7 +428,7 @@ impl Engine {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let stopped = cancel_notify.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -458,9 +466,6 @@ impl Engine {
         })
     }
     fn request(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
-        let closed = || Failure::Internal {
-            detail: "engine closed".into(),
-        };
         let (reply, result) = mpsc::sync_channel(1);
         let sender = self
             .tx
@@ -468,10 +473,13 @@ impl Engine {
             .unwrap()
             .as_ref()
             .cloned()
-            .ok_or_else(closed)?;
+            .ok_or(Failure::EngineClosed)?;
         sender
             .try_send(Request { command, reply })
-            .map_err(|_| closed())?;
+            .map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => Failure::EngineBusy,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => Failure::EngineClosed,
+            })?;
         result
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| Failure::ControlTimeout)
@@ -482,14 +490,75 @@ impl Drop for Engine {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
         self.published.close();
-        let tx = self.tx.lock().unwrap().take();
+        let tx = lock_unpoisoned(&self.tx).take();
         drop(tx);
         if std::thread::current().id() != self.worker_thread {
-            let worker = self.worker.lock().unwrap().take();
+            let worker = lock_unpoisoned(&self.worker).take();
             if let Some(worker) = worker {
                 let _ = worker.join();
             }
         }
+    }
+}
+
+/// Baselines for media-error telemetry. The counters themselves live on
+/// the realtime bridge (`Audio`); this lives on `Media` and must be reset
+/// every time the audio is replaced — see `Media::replace_audio`.
+#[derive(Default)]
+struct MediaErrorTracker {
+    logged_push_errors: u64,
+    logged_render_errors: u64,
+    logged_dropped_packets: u64,
+    logged_dropped_datagrams: u64,
+    last_error_log: Option<Instant>,
+}
+
+impl MediaErrorTracker {
+    fn poll(&mut self, audio: &Audio, dropped_datagrams: u64, force_flush: bool) {
+        self.poll_counters(
+            audio.push_errors(),
+            audio.render_errors(),
+            audio.dropped_packets(),
+            dropped_datagrams,
+            force_flush,
+        );
+    }
+
+    fn poll_counters(
+        &mut self,
+        push: u64,
+        render: u64,
+        packets: u64,
+        dropped_datagrams: u64,
+        force_flush: bool,
+    ) {
+        let no_deltas = push.saturating_sub(self.logged_push_errors) == 0
+            && render.saturating_sub(self.logged_render_errors) == 0
+            && packets.saturating_sub(self.logged_dropped_packets) == 0
+            && dropped_datagrams.saturating_sub(self.logged_dropped_datagrams) == 0;
+        if no_deltas {
+            return;
+        }
+        let now = Instant::now();
+        let due = force_flush
+            || self
+                .last_error_log
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+        if !due {
+            return;
+        }
+        self.logged_push_errors = push;
+        self.logged_render_errors = render;
+        self.logged_dropped_packets = packets;
+        self.logged_dropped_datagrams = dropped_datagrams;
+        self.last_error_log = Some(now);
+        crate::platform::log_warning(&format!(
+            "playback media errors: push={push} render={render} dropped_packets={packets} dropped_datagrams={dropped_datagrams}"
+        ));
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -507,6 +576,8 @@ struct Media {
     capture_block: Option<crate::audio::Captured>,
     capture_offset: usize,
     microphone_level: GainLimiter,
+    dropped_datagrams: u64,
+    media_errors: MediaErrorTracker,
 }
 impl Media {
     fn new(connection: quinn::Connection, rms: Arc<AtomicU32>) -> Self {
@@ -524,10 +595,12 @@ impl Media {
             capture_block: None,
             capture_offset: 0,
             microphone_level: GainLimiter::new(1.0),
+            dropped_datagrams: 0,
+            media_errors: MediaErrorTracker::default(),
         }
     }
     fn clear(&mut self) {
-        self.audio.take();
+        self.replace_audio(None);
         self.listening = None;
         self.encoder = None;
         self.captured_len = 0;
@@ -537,6 +610,17 @@ impl Media {
         self.capture_offset = 0;
         self.outbox.pending = None;
         self.outbox.sender = MediaSender::default();
+        self.dropped_datagrams = 0;
+    }
+    /// The only way `audio` is replaced: flush the outgoing audio's final
+    /// error deltas, then reset baselines so the next audio's fresh counters
+    /// can never be compared against the previous audio's totals.
+    fn replace_audio(&mut self, next: Option<Audio>) {
+        if let Some(audio) = &self.audio {
+            self.media_errors.poll(audio, self.dropped_datagrams, true);
+        }
+        self.media_errors.reset();
+        self.audio = next;
     }
     fn listen(&mut self, config: Option<Config>) -> Result<()> {
         self.listening = config;
@@ -552,6 +636,8 @@ impl Media {
                 let packet = packet?;
                 if self.listening.is_some() && let Some(audio) = &mut self.audio {
                     audio.push_packet(&packet);
+                } else {
+                    self.dropped_datagrams += 1;
                 }
                 self.handoffs().await?;
             }
@@ -563,10 +649,16 @@ impl Media {
         Ok(())
     }
     async fn handoffs(&mut self) -> Result<()> {
+        if let Some(audio) = &self.audio {
+            self.media_errors.poll(audio, self.dropped_datagrams, false);
+        }
         let Some(audio) = &mut self.audio else {
             return Ok(());
         };
         if audio.fault() {
+            // A fault discards any partial frame: keeping a full length
+            // would overflow the buffer on the next callback.
+            self.captured_len = 0;
             audio.silence();
             return Ok(());
         }
@@ -603,9 +695,7 @@ impl Media {
             while self.capture_offset < block.len {
                 let s = block.samples[self.capture_offset];
                 self.capture_offset += 1;
-                self.captured[self.captured_len] = sanitize(s);
-                self.captured_len += 1;
-                if self.captured_len < FRAME {
+                if !push_sample(&mut self.captured, &mut self.captured_len, s) {
                     continue;
                 }
                 if audio.fault() {
@@ -622,7 +712,6 @@ impl Media {
                     audio.silence();
                     return Err(Failure::AudioDiscontinuity.into());
                 }
-                self.captured_len = 0;
                 self.outbox.pending = Some(len);
                 e.adapt(self.outbox.flush(&self.connection).await?)?;
             }
@@ -632,6 +721,20 @@ impl Media {
     }
 }
 
+/// Copies one captured sample into the frame buffer and reports whether the
+/// frame became full. The length is reset as the frame completes, before any
+/// caller can bail out on a fault: a full length left behind would overflow
+/// the buffer on the very next sample.
+fn push_sample(buffer: &mut [f32], len: &mut usize, sample: f32) -> bool {
+    buffer[*len] = sanitize(sample);
+    *len += 1;
+    if *len < buffer.len() {
+        return false;
+    }
+    *len = 0;
+    true
+}
+
 /// The encoded microphone packet on its way out. It stays pending until the
 /// transport takes it, because `Media::event` can be cancelled mid-send.
 struct Outbox {
@@ -639,6 +742,8 @@ struct Outbox {
     packet: [u8; MAX_DATAGRAM],
     pending: Option<usize>,
     dropped: u64,
+    last_oversized_logged: u64,
+    last_oversize_log: Option<Instant>,
 }
 
 impl Outbox {
@@ -648,6 +753,8 @@ impl Outbox {
             packet: [0; MAX_DATAGRAM],
             pending: None,
             dropped: 0,
+            last_oversized_logged: 0,
+            last_oversize_log: None,
         }
     }
 
@@ -657,6 +764,20 @@ impl Outbox {
             return Ok(true);
         };
         let sent = self.sender.send(connection, &self.packet[..len]).await?;
+        let oversized = self.sender.oversized();
+        if oversized != self.last_oversized_logged {
+            let now = Instant::now();
+            let due = self
+                .last_oversize_log
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+            if due {
+                self.last_oversized_logged = oversized;
+                self.last_oversize_log = Some(now);
+                crate::platform::log_warning(&format!(
+                    "media packet exceeded path limit; dropped ({oversized} total)"
+                ));
+            }
+        }
         if !sent {
             self.dropped += 1;
         }
@@ -1004,7 +1125,7 @@ impl Connected {
         audio.start()?;
         self.media.last_capture_at = Instant::now();
         [self.media.settings.mic, self.media.settings.playback] = enabled;
-        self.media.audio = Some(audio);
+        self.media.replace_audio(Some(audio));
         self.media.listen(self.media.listening)
     }
 
@@ -1043,7 +1164,7 @@ impl Connected {
             self.running[1].is_some() && self.media.listening.is_none(),
         ];
         let restarts = stream_restarts(&self.media.settings, desired, missing_codec);
-        self.media.audio.take();
+        self.media.replace_audio(None);
         self.media.capture_block = None;
         self.media.capture_offset = 0;
         self.media.captured_len = 0;
@@ -1284,6 +1405,7 @@ enum Event {
     Connection(Result<()>),
     Retry,
     Observe,
+    Telemetry,
 }
 
 struct Supervisor {
@@ -1299,6 +1421,14 @@ struct Supervisor {
     retry_auto_route: bool,
     audio_recoveries: u32,
     last_recovery: Instant,
+    buffer_min_ms: f64,
+    buffer_sum_ms: f64,
+    buffer_samples: u64,
+    buffer_max_ms: f64,
+    rtt_min_ms: f64,
+    rtt_sum_ms: f64,
+    rtt_samples: u64,
+    rtt_max_ms: f64,
 }
 
 impl Supervisor {
@@ -1316,6 +1446,14 @@ impl Supervisor {
             retry_auto_route: false,
             audio_recoveries: 0,
             last_recovery: Instant::now(),
+            buffer_min_ms: f64::INFINITY,
+            buffer_sum_ms: 0.0,
+            buffer_samples: 0,
+            buffer_max_ms: 0.0,
+            rtt_min_ms: f64::INFINITY,
+            rtt_sum_ms: 0.0,
+            rtt_samples: 0,
+            rtt_max_ms: 0.0,
         }
     }
 
@@ -1352,6 +1490,95 @@ impl Supervisor {
         if self.recovery == Recovery::Automatic && self.desired.reconnect && self.active() {
             self.retry_soon();
         }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.buffer_min_ms = f64::INFINITY;
+        self.buffer_sum_ms = 0.0;
+        self.buffer_samples = 0;
+        self.buffer_max_ms = 0.0;
+        self.rtt_min_ms = f64::INFINITY;
+        self.rtt_sum_ms = 0.0;
+        self.rtt_samples = 0;
+        self.rtt_max_ms = 0.0;
+    }
+
+    fn sample_telemetry(&mut self) {
+        let Some(c) = self.connected.as_deref() else {
+            return;
+        };
+        if let Some(audio) = c
+            .media
+            .audio
+            .as_ref()
+            .filter(|_| c.media.listening.is_some())
+        {
+            let buffer = audio.listening().buffer_ms;
+            if buffer < self.buffer_min_ms {
+                self.buffer_min_ms = buffer;
+            }
+            if buffer > self.buffer_max_ms {
+                self.buffer_max_ms = buffer;
+            }
+            self.buffer_sum_ms += buffer;
+            self.buffer_samples += 1;
+        }
+        let rtt = c.media.connection.rtt().as_secs_f64() * 1000.0;
+        if rtt < self.rtt_min_ms {
+            self.rtt_min_ms = rtt;
+        }
+        if rtt > self.rtt_max_ms {
+            self.rtt_max_ms = rtt;
+        }
+        self.rtt_sum_ms += rtt;
+        self.rtt_samples += 1;
+    }
+
+    /// Periodic (10 s) and final streaming telemetry on the supervisor task;
+    /// never called from the realtime audio thread.
+    fn log_telemetry(&mut self, final_flush: bool) {
+        self.sample_telemetry();
+        let Some(c) = self.connected.as_deref() else {
+            self.reset_telemetry();
+            return;
+        };
+        if c.media.audio.is_none() {
+            self.reset_telemetry();
+            return;
+        }
+        let stats = c
+            .media
+            .audio
+            .as_ref()
+            .filter(|_| c.media.listening.is_some())
+            .map(|audio| audio.listening());
+        let info = c.media.audio.as_ref().map(|audio| audio.info());
+        let (buffer_min, buffer_avg) = if self.buffer_samples > 0 {
+            (
+                self.buffer_min_ms,
+                self.buffer_sum_ms / self.buffer_samples as f64,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let (rtt_min, rtt_avg) = if self.rtt_samples > 0 {
+            (self.rtt_min_ms, self.rtt_sum_ms / self.rtt_samples as f64)
+        } else {
+            (0.0, 0.0)
+        };
+        crate::platform::log_warning(&format!(
+            "streaming telemetry{}: late={} concealed={} buffer_ms min={buffer_min:.1} avg={buffer_avg:.1} max={:.1} transport_drops={} rtt_ms min={rtt_min:.1} avg={rtt_avg:.1} max={:.1} source={} input_xruns={} output_xruns={}",
+            if final_flush { " final" } else { "" },
+            stats.map_or(0, |s| s.late),
+            stats.map_or(0, |s| s.concealed),
+            self.buffer_max_ms,
+            c.media.outbox.dropped,
+            self.rtt_max_ms,
+            info.map_or(0, |i| i.source),
+            info.map_or(0, |i| i.input_xruns),
+            info.map_or(0, |i| i.output_xruns),
+        ));
+        self.reset_telemetry();
     }
 
     fn status(&self) -> Status {
@@ -1400,6 +1627,7 @@ impl Supervisor {
         requests: &mut tokio::sync::mpsc::Receiver<Request>,
         cancel: &tokio::sync::Notify,
         observe: &mut tokio::time::Interval,
+        telemetry: &mut tokio::time::Interval,
     ) -> Event {
         // The protocol has no push for ownership changes, so a phone that is
         // only watching asks the computer who owns the audio, except over a
@@ -1431,6 +1659,7 @@ impl Supervisor {
             result = connection => Event::Connection(result),
             _ = retry => Event::Retry,
             _ = observe.tick(), if observing => Event::Observe,
+            _ = telemetry.tick() => Event::Telemetry,
         }
     }
 
@@ -1500,6 +1729,7 @@ impl Supervisor {
                 self.settle(result);
             }
             Command::Stop => {
+                self.log_telemetry(true);
                 self.stop_wanting_audio();
                 self.error = None;
                 if let Some(c) = self.connected.as_mut()
@@ -1511,11 +1741,17 @@ impl Supervisor {
                 }
             }
             Command::Disconnect => {
+                self.log_telemetry(true);
                 self.stop_wanting_audio();
                 self.connected = None;
                 self.error = None;
             }
-            Command::Set { settings } => self.set(settings, cancel).await,
+            Command::Set { settings } => {
+                if !settings.mic && !settings.playback {
+                    self.log_telemetry(true);
+                }
+                self.set(settings, cancel).await
+            }
         }
     }
 
@@ -1786,11 +2022,24 @@ async fn run(
     let mut supervisor = Supervisor::new(identity, published.level.clone());
     let mut observe = tokio::time::interval(OBSERVE_PERIOD);
     observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut telemetry = tokio::time::interval(Duration::from_secs(10));
+    telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     published.offer(supervisor.status());
     loop {
-        match supervisor.next(&mut requests, &cancel, &mut observe).await {
-            Event::Cancelled => supervisor.cancel(),
-            Event::Request(None) => break,
+        match supervisor
+            .next(&mut requests, &cancel, &mut observe, &mut telemetry)
+            .await
+        {
+            Event::Cancelled => {
+                supervisor.log_telemetry(true);
+                supervisor.cancel();
+                // One-shot: a cancel consumed while idle must not poison the next Set.
+                cancelled.store(false, Ordering::Release);
+            }
+            Event::Request(None) => {
+                supervisor.log_telemetry(true);
+                break;
+            }
             Event::Request(Some(request)) => {
                 if matches!(request.command, Command::Set { .. })
                     && cancelled.load(Ordering::Acquire)
@@ -1802,15 +2051,23 @@ async fn run(
                         _ = supervisor.command(request.command, &cancel) => {}
                     }
                 }
+                // One-shot cancel (e.g. Engine::stop preempting a Connect):
+                // reset so later commands are not poisoned. Shutdown still
+                // exits via the closed request channel / published state.
+                cancelled.store(false, Ordering::Release);
                 let status = supervisor.status();
                 let version = published.offer(status.clone());
                 let _ = request.reply.send(StatusUpdate { version, status });
             }
             Event::HandedOff(result) => supervisor.handed_off(result).await,
             Event::Connection(Ok(())) => {}
-            Event::Connection(Err(error)) => supervisor.connection_failed(error).await,
+            Event::Connection(Err(error)) => {
+                supervisor.log_telemetry(true);
+                supervisor.connection_failed(error).await
+            }
             Event::Retry => supervisor.reconnect(&cancel).await,
             Event::Observe => supervisor.observe().await,
+            Event::Telemetry => supervisor.log_telemetry(false),
         }
         if let Some(c) = supervisor.connected.as_mut()
             && std::mem::take(&mut c.capture_lost)
@@ -1825,6 +2082,7 @@ async fn run(
             supervisor.connection_failed(error).await;
         }
         supervisor.check_audio_devices().await;
+        supervisor.sample_telemetry();
         published.offer(supervisor.status());
     }
 }
@@ -1832,6 +2090,64 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_returns_engine_closed_on_shutdown() {
+        let published = Arc::new(Published::default());
+        published.close();
+        let engine = Engine {
+            tx: Mutex::new(None),
+            worker: Mutex::new(None),
+            worker_thread: std::thread::current().id(),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            published,
+        };
+        assert!(matches!(engine.changes(0), Err(Failure::EngineClosed)));
+        assert!(matches!(
+            engine.request(Command::Status),
+            Err(Failure::EngineClosed)
+        ));
+    }
+
+    #[test]
+    fn a_completed_frame_leaves_the_buffer_ready_for_the_next_sample() {
+        let mut buffer = [0.0f32; FRAME];
+        let mut len = 0;
+        for _ in 0..FRAME - 1 {
+            assert!(!push_sample(&mut buffer, &mut len, 0.25));
+        }
+        assert!(push_sample(&mut buffer, &mut len, 0.25), "frame completes");
+        // The length is already reset, so the fault path cannot strand it.
+        assert_eq!(len, 0);
+        assert!(!push_sample(&mut buffer, &mut len, 0.5));
+        assert_eq!(len, 1);
+        assert_eq!(buffer[0], 0.5);
+    }
+
+    #[test]
+    fn media_error_tracker_flushes_final_deltas_and_resets() {
+        let mut tracker = MediaErrorTracker::default();
+        // First errors log immediately and become the baseline.
+        tracker.poll_counters(3, 2, 1, 4, false);
+        assert_eq!(tracker.logged_push_errors, 3);
+        assert_eq!(tracker.logged_render_errors, 2);
+        // Errors inside the rate window accumulate without moving baselines.
+        tracker.poll_counters(5, 2, 1, 4, false);
+        assert_eq!(tracker.logged_push_errors, 3);
+        // Teardown flush reports the final deltas despite the rate window.
+        tracker.poll_counters(5, 4, 1, 4, true);
+        assert_eq!(tracker.logged_push_errors, 5);
+        assert_eq!(tracker.logged_render_errors, 4);
+        // Audio restart: baselines reset (replace_audio), fresh counters at
+        // zero produce no deltas and no spurious log.
+        tracker.reset();
+        tracker.poll_counters(0, 0, 0, 0, false);
+        assert_eq!(tracker.logged_push_errors, 0);
+        assert!(tracker.last_error_log.is_none());
+        tracker.poll_counters(1, 0, 0, 0, false);
+        assert_eq!(tracker.logged_push_errors, 1);
+    }
 
     /// One computer answering at two addresses, as over Wi-Fi and USB.
     fn computer() -> Result<(Identity, [SocketAddr; 2])> {

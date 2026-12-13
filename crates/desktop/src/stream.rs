@@ -1,5 +1,5 @@
 use crate::audio::voice::Worker;
-use crate::log::{info, warning};
+use crate::log::{error, info, warning};
 use crate::pairing::Hub;
 use crate::server::{
     CaptureRoute, Pending, Ports, capture_active, desktop_routes, find_endpoint, install_capture,
@@ -11,7 +11,6 @@ use omamic_core::{
         receiver::{CHUNK, Receiver},
     },
     optional,
-    pcm::PcmProducer,
     protocol::{
         Code, Config, DesktopRoutes, Endpoint, FRAME, MAX_DATAGRAM, Message, Record, Route, Stream,
         VoiceRuntime, VoiceSettings,
@@ -147,6 +146,25 @@ struct Streaming<'a> {
     packet: [u8; MAX_DATAGRAM],
     sender: MediaSender,
     origin: Instant,
+    push_errors: u64,
+    last_push_error_log: Option<Instant>,
+    dropped_no_receiver: u64,
+    /// Datagrams discarded because no consumer asked for audio recently.
+    dropped_idle: u64,
+    last_demand_at: Option<Instant>,
+    fill_mic_timeouts: u64,
+    render_errors: u64,
+    last_logged_oversized: u64,
+    last_oversize_log: Option<Instant>,
+    last_fill_timeout_log: Option<Instant>,
+    last_render_error_log: Option<Instant>,
+    last_logged_push_errors: u64,
+    last_logged_dropped_no_receiver: u64,
+    last_logged_dropped_idle: u64,
+    buffer_min_ms: f64,
+    buffer_sum_ms: f64,
+    buffer_samples: u64,
+    buffer_max_ms: f64,
 }
 
 pub async fn run(
@@ -158,6 +176,8 @@ pub async fn run(
     let advertised = desktop_routes(ports).await;
     let mut stream = Streaming::new(c, control, ports, hub, advertised);
     let result = stream.serve().await;
+    stream.telemetry_summary(true);
+    stream.flush_media_errors();
     stream.ports.reset.store(true, Ordering::Release);
     let next = match stream.voice_change.take() {
         Some(VoiceChange::Committing { next, .. }) => *next,
@@ -196,6 +216,24 @@ impl<'a> Streaming<'a> {
             packet: [0; MAX_DATAGRAM],
             sender: MediaSender::default(),
             origin: Instant::now(),
+            push_errors: 0,
+            last_push_error_log: None,
+            dropped_no_receiver: 0,
+            dropped_idle: 0,
+            last_demand_at: None,
+            fill_mic_timeouts: 0,
+            render_errors: 0,
+            last_logged_oversized: 0,
+            last_oversize_log: None,
+            last_fill_timeout_log: None,
+            last_render_error_log: None,
+            last_logged_push_errors: 0,
+            last_logged_dropped_no_receiver: 0,
+            last_logged_dropped_idle: 0,
+            buffer_min_ms: f64::INFINITY,
+            buffer_sum_ms: 0.0,
+            buffer_samples: 0,
+            buffer_max_ms: 0.0,
         })
     }
 
@@ -204,6 +242,8 @@ impl<'a> Streaming<'a> {
         self.ports.reset.store(true, Ordering::Release);
         while self.ports.demand.pop().is_ok() {}
         self.drain_capture();
+        let mut telemetry = tokio::time::interval(Duration::from_secs(10));
+        telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -240,7 +280,11 @@ impl<'a> Streaming<'a> {
                     ready?;
                     self.audio_ready().await?;
                 }
+                _ = telemetry.tick() => {
+                    self.telemetry_summary(false);
+                }
             }
+            self.sample_buffer();
             self.publish_voice_runtime().await?;
         }
     }
@@ -474,7 +518,11 @@ impl<'a> Streaming<'a> {
                     return self.error(request_id, Code::RouteConflict).await;
                 };
                 if let Err(error) = persisted {
-                    warning!("route applied but settings persistence failed: {error}");
+                    warning!("settings persist failed: {error}");
+                    // The route stays where it was and no revision moves: an
+                    // unpersisted change must not diverge the revision the
+                    // phone will resend.
+                    return self.error(request_id, Code::Invalid).await;
                 }
                 self.ports.label = label(&route, &self.advertised.endpoints);
                 self.install(route, next);
@@ -482,6 +530,11 @@ impl<'a> Streaming<'a> {
                 self.ports.revision = self.next_revision()?;
                 self.session.revision = self.ports.revision;
                 self.sender = MediaSender::default();
+                if persisted.is_err() {
+                    // The route works for this session but will not survive a
+                    // restart, so say so instead of pretending it was saved.
+                    return self.error(request_id, Code::Invalid).await;
+                }
                 self.reply(request_id, self.status()).await
             }
             (Some(RouteWork::Reopen { start, .. }), RouteDone::Reopen(reopened)) => {
@@ -541,7 +594,11 @@ impl<'a> Streaming<'a> {
                 self.hub.forget(&cert).await?;
                 return Ok(Some(Exit::Unpaired));
             }
-            Message::Release {} => return Ok(Some(Exit::Released(id))),
+            Message::Release {} => {
+                self.telemetry_summary(true);
+                self.flush_media_errors();
+                return Ok(Some(Exit::Released(id)));
+            }
             Message::GetOwnership {} => self.hub.status(self.c),
             Message::GetState {} => self.status(),
             Message::Capabilities { .. } => {
@@ -552,7 +609,11 @@ impl<'a> Streaming<'a> {
                 Some(message) => message,
                 None => return Ok(None),
             },
-            Message::Stop { stream } => self.stop(stream).await?,
+            Message::Stop { stream } => {
+                let message = self.stop(stream).await?;
+                self.flush_media_errors();
+                message
+            }
             Message::ApplyVoice {
                 expected_revision,
                 voice,
@@ -585,6 +646,8 @@ impl<'a> Streaming<'a> {
             return error(code);
         }
         if config.stream == Stream::Mic {
+            // A new epoch starts with no demand: the first one clears.
+            self.last_demand_at = None;
             if !self.ports.mic_available.load(Ordering::Acquire) {
                 return error(Code::RouteConflict);
             }
@@ -597,7 +660,23 @@ impl<'a> Streaming<'a> {
                 request_id,
                 config,
                 worker: tokio::task::spawn_blocking(move || {
-                    let worker = Worker::try_new(settings)?;
+                    let worker = match Worker::try_new(settings) {
+                        Ok(worker) => worker,
+                        Err(error) => {
+                            // A corrupt/unloadable model must not reject the
+                            // mic start: fall back to no suppression instead.
+                            if settings.suppression == omamic_core::protocol::Suppression::None {
+                                return Err(error.to_string());
+                            }
+                            error!(
+                                "voice model {:?} failed to load ({error}); starting without suppression",
+                                settings.suppression
+                            );
+                            let mut fallback = settings;
+                            fallback.suppression = omamic_core::protocol::Suppression::None;
+                            Worker::try_new(fallback).map_err(|error| error.to_string())?
+                        }
+                    };
                     let receiver = Receiver::try_new(config).map_err(|error| error.to_string())?;
                     Ok::<_, String>((worker, receiver))
                 }),
@@ -685,6 +764,9 @@ impl<'a> Streaming<'a> {
         }
         self.session.stop(stream);
         if stream == Stream::Mic {
+            // No consumer will ask for microphone audio until a new start.
+            self.last_demand_at = None;
+            self.telemetry_summary(true);
             retire(self.voice.take());
             self.receiver = None;
             self.mic.clear();
@@ -788,11 +870,36 @@ impl<'a> Streaming<'a> {
 
     fn datagram(&mut self, datagram: &[u8]) -> Result<()> {
         let Some(receiver) = &mut self.receiver else {
+            self.dropped_no_receiver += 1;
             return Ok(());
         };
+        // PipeWire pauses the capture node on idle and nobody drains the
+        // receiver, so pushing would overflow the 32-slot ring every 320 ms
+        // and reset Opus/rubato three times a second. Drop instead; the first
+        // demand after the gap clears once.
+        if self
+            .last_demand_at
+            .is_none_or(|at| at.elapsed() > Duration::from_millis(150))
+        {
+            self.dropped_idle += 1;
+            return Ok(());
+        }
         let generation = receiver.generation();
-        let _ = receiver.push(datagram, self.origin.elapsed().as_secs_f64());
-        if receiver.generation() != generation {
+        let err = receiver
+            .push(datagram, self.origin.elapsed().as_secs_f64())
+            .err();
+        let generation_changed = receiver.generation() != generation;
+        if let Some(err) = err {
+            self.push_errors += 1;
+            let now = Instant::now();
+            let due = self
+                .last_push_error_log
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+            if due {
+                self.report_media_errors(Some(err));
+            }
+        }
+        if generation_changed {
             self.mic.clear();
             self.ports.reset.store(true, Ordering::Release);
             if let Some(voice) = &mut self.voice {
@@ -800,6 +907,99 @@ impl<'a> Streaming<'a> {
             }
         }
         Ok(())
+    }
+
+    fn report_media_errors(&mut self, err: Option<&'static str>) {
+        self.last_logged_push_errors = self.push_errors;
+        self.last_logged_dropped_no_receiver = self.dropped_no_receiver;
+        self.last_logged_dropped_idle = self.dropped_idle;
+        self.last_push_error_log = Some(Instant::now());
+        match err {
+            Some(err) => warning!(
+                "playback receiver push failed: {err} ({} total, {} dropped_no_receiver)",
+                self.push_errors,
+                self.dropped_no_receiver
+            ),
+            None => warning!(
+                "playback receiver errors: push_errors={} dropped_no_receiver={}",
+                self.push_errors,
+                self.dropped_no_receiver
+            ),
+        }
+    }
+
+    fn sample_buffer(&mut self) {
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        let buffer = receiver.buffer_ms();
+        if buffer < self.buffer_min_ms {
+            self.buffer_min_ms = buffer;
+        }
+        if buffer > self.buffer_max_ms {
+            self.buffer_max_ms = buffer;
+        }
+        self.buffer_sum_ms += buffer;
+        self.buffer_samples += 1;
+    }
+
+    /// Periodic (10 s) and final media telemetry on the async serve loop;
+    /// never called from an audio callback.
+    fn telemetry_summary(&mut self, final_flush: bool) {
+        self.sample_buffer();
+        if self.receiver.is_none() && self.buffer_samples == 0 {
+            return;
+        }
+        let (late, concealed, resets, headroom) =
+            self.receiver.as_ref().map_or((0, 0, 0, 0.0), |r| {
+                (
+                    r.late_packets(),
+                    r.concealed_frames(),
+                    r.resets(),
+                    r.dynamic_headroom_ms(),
+                )
+            });
+        let (min, avg) = if self.buffer_samples > 0 {
+            (
+                self.buffer_min_ms,
+                self.buffer_sum_ms / self.buffer_samples as f64,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        info!(
+            "media telemetry{}: late={} concealed={} resets={} buffer_ms min={min:.1} avg={avg:.1} max={:.1} dynamic_headroom_ms={headroom:.1} fill_mic_timeouts={} render_errors={} oversized={} push_errors={} dropped_no_receiver={} dropped_idle={}",
+            if final_flush { " final" } else { "" },
+            late,
+            concealed,
+            resets,
+            self.buffer_max_ms,
+            self.fill_mic_timeouts,
+            self.render_errors,
+            self.sender.oversized(),
+            self.push_errors,
+            self.dropped_no_receiver,
+            self.dropped_idle
+        );
+        self.buffer_min_ms = f64::INFINITY;
+        self.buffer_sum_ms = 0.0;
+        self.buffer_samples = 0;
+        self.buffer_max_ms = 0.0;
+        self.last_logged_push_errors = self.push_errors;
+        self.last_logged_dropped_no_receiver = self.dropped_no_receiver;
+        self.last_logged_dropped_idle = self.dropped_idle;
+        self.last_logged_oversized = self.sender.oversized();
+    }
+
+    /// Logs deltas not yet reported (teardown paths: Stop, Release, exit),
+    /// so final counts are never stranded when the session ends.
+    fn flush_media_errors(&mut self) {
+        if self.push_errors != self.last_logged_push_errors
+            || self.dropped_no_receiver != self.last_logged_dropped_no_receiver
+            || self.dropped_idle != self.last_logged_dropped_idle
+        {
+            self.report_media_errors(None);
+        }
     }
 
     async fn audio_ready(&mut self) -> Result<()> {
@@ -818,6 +1018,10 @@ impl<'a> Streaming<'a> {
 
     async fn fill_demand(&mut self) -> Result<()> {
         while let Ok(demand) = self.ports.demand.pop() {
+            // Zero-frame demands (PipeWire warming up) are not real drains.
+            if demand.frames > 0 {
+                self.last_demand_at = Some(Instant::now());
+            }
             let Some(receiver) = &mut self.receiver else {
                 continue;
             };
@@ -834,19 +1038,32 @@ impl<'a> Streaming<'a> {
                 continue;
             }
             let now = demand.at.saturating_duration_since(self.origin);
-            tokio::time::timeout(
+            let filled = tokio::time::timeout(
                 Duration::from_millis(40),
-                fill_mic(
-                    &mut self.ports.mic,
-                    receiver,
-                    demand.frames,
-                    now.as_secs_f64(),
-                    &mut self.mic,
-                    self.voice.as_mut(),
-                    &self.ports.ui,
-                ),
+                self.fill_mic(demand.frames, now.as_secs_f64()),
             )
-            .await??;
+            .await;
+            match filled {
+                Ok(result) => result?,
+                // One slow frame must not tear down the session: drop this
+                // demand's partial audio, count it, and let the ring underrun
+                // cleanly until the next demand.
+                Err(_elapsed) => {
+                    self.fill_mic_timeouts += 1;
+                    self.mic.clear();
+                    let now = Instant::now();
+                    let due = self
+                        .last_fill_timeout_log
+                        .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+                    if due {
+                        self.last_fill_timeout_log = Some(now);
+                        warning!(
+                            "fill_mic timed out; dropped demand ({} total)",
+                            self.fill_mic_timeouts
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -885,6 +1102,18 @@ impl<'a> Streaming<'a> {
             let size = encoder.encode(&self.captured, &mut self.packet, limit)?;
             let sent = self.sender.send(self.c, &self.packet[..size]).await?;
             encoder.adapt(sent)?;
+            let oversized = self.sender.oversized();
+            if oversized != self.last_logged_oversized {
+                let now = Instant::now();
+                let due = self
+                    .last_oversize_log
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+                if due {
+                    self.last_logged_oversized = oversized;
+                    self.last_oversize_log = Some(now);
+                    warning!("media packet exceeded path limit; dropped ({oversized} total)");
+                }
+            }
         }
         Ok(())
     }
@@ -908,6 +1137,80 @@ impl<'a> Streaming<'a> {
                 self.reopen(None);
             }
         }
+    }
+    async fn fill_mic(&mut self, frames: usize, now: f64) -> Result<()> {
+        let Some(receiver) = self.receiver.as_mut() else {
+            return Ok(());
+        };
+        // Inline DSP does not need a frame of receiver lookahead. Only the
+        // background denoiser worker consumes whole frames and keeps that
+        // deeper queue.
+        let lookahead = if self.voice.as_ref().is_some_and(Worker::is_background) {
+            FRAME
+        } else {
+            CHUNK
+        };
+        receiver.set_render_quantum(frames.max(lookahead));
+        let mut remaining = frames.min(omamic_core::pcm::CAPACITY);
+        while remaining > 0 {
+            if self.mic.offset == self.mic.len {
+                let generation = receiver.generation();
+                let decode = if self.voice.is_some() {
+                    FRAME
+                } else {
+                    lookahead
+                };
+                for chunk in self.mic.samples[..decode].as_chunks_mut::<CHUNK>().0 {
+                    // One failed frame is silence for that chunk, not a
+                    // dead session: the stream keeps going and the phone
+                    // hears a blip instead of nothing.
+                    if let Err(error) = receiver.render(now, chunk) {
+                        self.render_errors += 1;
+                        let at = Instant::now();
+                        let due = self
+                            .last_render_error_log
+                            .is_none_or(|last| at.duration_since(last) >= Duration::from_secs(5));
+                        if due {
+                            self.last_render_error_log = Some(at);
+                            warning!(
+                                "receiver render failed; substituting silence ({error}) ({} total)",
+                                self.render_errors
+                            );
+                        }
+                        receiver.clear();
+                        chunk.fill(0.0);
+                    }
+                }
+                if let Some(voice) = self.voice.as_mut() {
+                    if receiver.generation() != generation {
+                        voice.reset()?;
+                    }
+                    let samples = &mut self.mic.samples;
+                    voice.process(samples).await?;
+                }
+                self.mic.offset = 0;
+                self.mic.len = decode;
+            }
+            let take = remaining
+                .min(self.mic.len - self.mic.offset)
+                .min(self.ports.mic.free_samples());
+            if take == 0 {
+                break;
+            }
+            let slice = &mut self.mic.samples[self.mic.offset..self.mic.offset + take];
+            if self.ports.ui.is_muted() {
+                slice.fill(0.0);
+                self.ports.ui.set_mic_level(0.0);
+            } else {
+                let peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                self.ports.ui.set_mic_level(peak);
+            }
+            let taken = slice;
+            self.ports.mic.push(taken);
+            self.mic.offset += take;
+            remaining -= take;
+        }
+        Ok(())
     }
 }
 
@@ -934,64 +1237,6 @@ impl MicBlock {
         self.offset = 0;
         self.len = 0;
     }
-}
-
-async fn fill_mic(
-    producer: &mut PcmProducer,
-    receiver: &mut Receiver,
-    frames: usize,
-    now: f64,
-    mic: &mut MicBlock,
-    mut voice: Option<&mut Worker>,
-    ui: &crate::ui_state::UiState,
-) -> Result<()> {
-    // Inline DSP does not need a frame of receiver lookahead. Only the
-    // background denoiser worker consumes whole frames and keeps that deeper queue.
-    let lookahead = if voice
-        .as_ref()
-        .is_some_and(|worker| Worker::is_background(worker))
-    {
-        FRAME
-    } else {
-        CHUNK
-    };
-    receiver.set_render_quantum(frames.max(lookahead));
-    let mut remaining = frames.min(omamic_core::pcm::CAPACITY);
-    while remaining > 0 {
-        if mic.offset == mic.len {
-            let generation = receiver.generation();
-            let decode = if voice.is_some() { FRAME } else { lookahead };
-            for chunk in mic.samples[..decode].as_chunks_mut::<CHUNK>().0 {
-                receiver.render(now, chunk)?;
-            }
-            if let Some(voice) = &mut voice {
-                if receiver.generation() != generation {
-                    voice.reset()?;
-                }
-                voice.process(&mut mic.samples).await?;
-            }
-            mic.offset = 0;
-            mic.len = decode;
-        }
-        let take = remaining
-            .min(mic.len - mic.offset)
-            .min(producer.free_samples());
-        if take == 0 {
-            break;
-        }
-        let slice = &mut mic.samples[mic.offset..mic.offset + take];
-        if ui.is_muted() {
-            slice.fill(0.0);
-            ui.set_mic_level(0.0);
-        } else {
-            let peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-            ui.set_mic_level(peak);
-        }
-        producer.push(slice);
-        mic.offset += take;
-        remaining -= take;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

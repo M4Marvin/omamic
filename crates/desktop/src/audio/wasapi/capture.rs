@@ -20,6 +20,8 @@ pub fn outputs() -> Result<Vec<Endpoint>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     Ok((0..devices.get_nbr_devices()?)
         .filter_map(|i| devices.get_device_at_index(i).ok())
+        // Mirroring CABLE Input would re-enter the virtual mic and howl.
+        .filter(|device| !super::is_cable(device))
         .filter_map(|device| {
             Endpoint::new(
                 device.get_id().ok()?,
@@ -42,6 +44,11 @@ pub fn select(route: &Route) -> Result<Device> {
     };
     if device.get_direction() != Direction::Render {
         return Err("the chosen device is not an output".into());
+    }
+    // Whatever picked this device (a saved route, Windows' default, a
+    // person), mirroring VB-CABLE would feed the phone back into itself.
+    if super::is_cable(&device) {
+        return Err("cannot mirror VB-CABLE output (would create an audio feedback loop)".into());
     }
     Ok(device)
 }

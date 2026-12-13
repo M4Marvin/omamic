@@ -3,6 +3,7 @@ package audio.omamic
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -44,13 +45,24 @@ internal data class NearbyComputer(
  * concurrent resolveService calls fail with ALREADY_ACTIVE.
  */
 internal class NearbyDiscovery(
-    context: Context,
+    private val context: Context,
     /** The worker everything here is confined to; never the main thread. */
     worker: Handler,
     private val failed: (UiText) -> Unit = {},
     private val changed: (List<NearbyComputer>) -> Unit,
 ) {
     private val nsd = context.getSystemService(NsdManager::class.java)
+
+    /**
+     * Android drops mDNS multicast while the Wi-Fi firmware is in power save,
+     * which makes computers invisible to a scanning phone. Held only while
+     * discovery runs.
+     */
+    private val multicastLock by lazy {
+        (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createMulticastLock("omamic-nsd")
+            ?.apply { setReferenceCounted(false) }
+    }
     private val worker = worker
     private val entries = linkedMapOf<String, NearbyComputer>()
     private val found = linkedMapOf<String, NsdServiceInfo>()
@@ -74,6 +86,7 @@ internal class NearbyDiscovery(
         }
         wanted = true
         if (listener != null) return
+        multicastLock?.let { lock -> runCatching { if (!lock.isHeld) lock.acquire() } }
         val next =
             object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(type: String) = Unit
@@ -327,6 +340,7 @@ internal class NearbyDiscovery(
             return
         }
         wanted = false
+        multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
         clear()
         val previous = listener
         listener = null

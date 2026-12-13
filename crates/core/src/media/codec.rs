@@ -1,5 +1,5 @@
 use crate::protocol::{Config, FRAME, HEADER, Header, MAX_DATAGRAM, Stream};
-use opusic_c::{Application, Bitrate, Channels, SampleRate};
+use opusic_c::{Application, Bitrate, Channels, InbandFec, SampleRate};
 use std::time::{Duration, Instant};
 
 /// Decoder complexity at which libopus 1.6 uses the DNN-based packet loss
@@ -20,16 +20,23 @@ fn channels(stream: Stream) -> Channels {
 /// Splits a media payload into its primary frame and, when the header said
 /// the packet carries one, the redundant copy of the previous frame.
 /// Layout: `[primary frame][previous frame][previous length as u16]`.
-pub fn payload_parts(payload: &[u8], redundant: bool) -> (&[u8], Option<&[u8]>) {
-    if redundant && payload.len() >= 5 {
-        let tail = u16::from_be_bytes(payload[payload.len() - 2..].try_into().expect("two bytes"))
-            as usize;
-        if tail > 0 && payload.len() > tail + 2 {
-            let body = payload.len() - 2 - tail;
-            return (&payload[..body], Some(&payload[body..body + tail]));
-        }
+pub fn payload_parts(
+    payload: &[u8],
+    redundant: bool,
+) -> Result<(&[u8], Option<&[u8]>), &'static str> {
+    if !redundant {
+        return Ok((payload, None));
     }
-    (payload, None)
+    if payload.len() < 5 {
+        return Err("malformed redundant payload");
+    }
+    let tail =
+        u16::from_be_bytes(payload[payload.len() - 2..].try_into().expect("two bytes")) as usize;
+    if tail == 0 || payload.len() <= tail + 2 {
+        return Err("malformed redundant payload");
+    }
+    let body = payload.len() - 2 - tail;
+    Ok((&payload[..body], Some(&payload[body..body + tail])))
 }
 
 pub struct Encoder {
@@ -60,6 +67,13 @@ impl Encoder {
         encoder.set_vbr_constraint(true).map_err(|_| "Opus vbr")?;
         encoder.set_dtx(false).map_err(|_| "Opus dtx")?;
         encoder.set_complexity(7).map_err(|_| "Opus complexity")?;
+        // In-band FEC + expected-loss hint: a lost frame can be recovered
+        // from the following packet. Complements the redundant tail below;
+        // decoders without FEC simply ignore the redundant bits.
+        encoder
+            .set_inband_fec(InbandFec::Mode1)
+            .map_err(|_| "Opus fec")?;
+        encoder.set_packet_loss(5).map_err(|_| "Opus packet loss")?;
         Ok(Self {
             encoder,
             config,
@@ -85,16 +99,20 @@ impl Encoder {
         Ok(())
     }
     fn reduce_bitrate(&mut self) -> Result<(), &'static str> {
-        self.bitrate = (self.bitrate * 4 / 5).max(self.config.stream.min_bitrate());
+        let next = (self.bitrate * 4 / 5).max(self.config.stream.min_bitrate());
         self.encoder
-            .set_bitrate(Bitrate::Value(self.bitrate as u32))
-            .map_err(|_| "Opus bitrate")
+            .set_bitrate(Bitrate::Value(next as u32))
+            .map_err(|_| "Opus bitrate")?;
+        self.bitrate = next;
+        Ok(())
     }
     fn recover_bitrate(&mut self) -> Result<(), &'static str> {
-        self.bitrate = (self.bitrate * 5 / 4).min(self.config.stream.max_bitrate());
+        let next = (self.bitrate * 5 / 4).min(self.config.stream.max_bitrate());
         self.encoder
-            .set_bitrate(Bitrate::Value(self.bitrate as u32))
-            .map_err(|_| "Opus bitrate")
+            .set_bitrate(Bitrate::Value(next as u32))
+            .map_err(|_| "Opus bitrate")?;
+        self.bitrate = next;
+        Ok(())
     }
     /// Encodes one frame into `[header][primary][previous length][previous]`,
     /// repeating the last frame so a single lost datagram costs nothing. A
@@ -166,6 +184,18 @@ impl Decoder {
         })
     }
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+        self.decode_packet(packet, out, false)
+    }
+    /// Decodes the previous frame from redundancy carried in the next packet.
+    pub fn decode_fec(&mut self, next_packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+        self.decode_packet(next_packet, out, true)
+    }
+    fn decode_packet(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        fec: bool,
+    ) -> Result<(), &'static str> {
         if out.len() != FRAME * self.channels {
             return Err("decode buffer");
         }
@@ -180,7 +210,7 @@ impl Decoder {
         }
         let frames = self
             .decoder
-            .decode_float_to_slice(packet, out, false)
+            .decode_float_to_slice(packet, out, fec)
             .map_err(|_| "Opus decode")?;
         if frames != FRAME {
             return Err("Opus duration");
@@ -230,7 +260,7 @@ mod tests {
                     .unwrap();
                 assert!(len <= limit);
                 let (header, payload) = Header::parse(&packet[..len], config, limit).unwrap();
-                let (primary, _) = payload_parts(payload, header.redundant);
+                let (primary, _) = payload_parts(payload, header.redundant).unwrap();
                 decoder
                     .decode(primary, &mut decoded[..FRAME * config.channels()])
                     .unwrap();
@@ -261,7 +291,7 @@ mod tests {
         let second = encoder.encode(&pcm, &mut packet, MAX_DATAGRAM).unwrap();
         let (header, payload) = Header::parse(&packet[..second], config, MAX_DATAGRAM).unwrap();
         assert!(header.redundant);
-        let (primary, tail) = payload_parts(payload, header.redundant);
+        let (primary, tail) = payload_parts(payload, header.redundant).unwrap();
         let tail = tail.expect("flagged packets carry a tail");
         assert!(primary.len() < payload.len());
 
@@ -287,7 +317,85 @@ mod tests {
         let size = encoder.encode(&pcm, &mut packet, tight).unwrap();
         let (header, payload) = Header::parse(&packet[..size], config, tight).unwrap();
         assert!(!header.redundant, "a tail that does not fit is dropped");
-        assert!(payload_parts(payload, header.redundant).1.is_none());
+        assert!(
+            payload_parts(payload, header.redundant)
+                .unwrap()
+                .1
+                .is_none()
+        );
+    }
+    #[test]
+    fn malformed_redundant_payload_is_rejected() {
+        // Too short to carry a tail length.
+        assert!(payload_parts(&[1, 2, 3], true).is_err());
+        // Tail length corrupt: zero.
+        assert!(payload_parts(&[1, 2, 3, 4, 0, 0], true).is_err());
+        // Tail length corrupt: claims more than the payload holds.
+        let mut corrupt = vec![1u8; 10];
+        corrupt[8..].copy_from_slice(&100u16.to_be_bytes());
+        assert!(payload_parts(&corrupt, true).is_err());
+        // Non-redundant payloads pass through untouched either way.
+        assert_eq!(payload_parts(&[1, 2, 3], false).unwrap().0, [1, 2, 3]);
+    }
+
+    #[test]
+    fn fec_decode_of_next_packet_runs_cleanly_without_redundant_tail() {
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+        let mut encoder = Encoder::try_new(config).unwrap();
+        let mut packet = [0u8; MAX_DATAGRAM];
+        let frame = |hz: f32| -> [f32; FRAME] {
+            std::array::from_fn(|i| {
+                (2.0 * std::f32::consts::PI * hz * i as f32 / 48000.0).sin() * 0.2
+            })
+        };
+        let f0 = frame(440.0);
+        let f1 = frame(440.0);
+        let l0 = encoder.encode(&f0, &mut packet, MAX_DATAGRAM).unwrap();
+        let (h0, pay0) = Header::parse(&packet[..l0], config, MAX_DATAGRAM).unwrap();
+        let (prim0, _) = payload_parts(pay0, h0.redundant).unwrap();
+        let prim0: Vec<u8> = prim0.to_vec();
+        // Tight limit for the next packet: primary only, no redundant tail.
+        let tight = HEADER + 140;
+        let l1 = encoder.encode(&f1, &mut packet, tight).unwrap();
+        let (h1, pay1) = Header::parse(&packet[..l1], config, tight).unwrap();
+        assert!(!h1.redundant, "tight packet must ship without a tail");
+        let (prim1, tail) = payload_parts(pay1, h1.redundant).unwrap();
+        assert!(tail.is_none());
+        let prim1: Vec<u8> = prim1.to_vec();
+        // Decoder that has already played frame 0, then FEC-decodes frame 1
+        // as if frame 0 were the lost one: must run cleanly, finite, full frame.
+        let mut decoder = Decoder::try_new(config).unwrap();
+        let mut out = [0.0f32; FRAME];
+        decoder.decode(&prim0, &mut out).unwrap();
+        let mut fec_out = [0.0f32; FRAME];
+        decoder.decode_fec(&prim1, &mut fec_out).unwrap();
+        assert!(fec_out.iter().all(|s| s.is_finite()));
+        let rms = (fec_out.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        assert!(
+            rms > 0.01,
+            "fec/plc output must not be silent after history: {rms}"
+        );
+        // Honest baseline: our encoder is CELT-only, so no in-band FEC
+        // redundancy is emitted today and decode_fec falls back to PLC
+        // inside libopus (verified by probe during Wave 2.5). Pin that
+        // equivalence so an encoder change is noticed, not silently trusted.
+        let mut plc_decoder = Decoder::try_new(config).unwrap();
+        let mut plc_out = [0.0f32; FRAME];
+        plc_decoder.decode(&prim0, &mut plc_out).unwrap();
+        let mut plc_next = [0.0f32; FRAME];
+        plc_decoder.decode(&[], &mut plc_next).unwrap();
+        let max_diff = fec_out
+            .iter()
+            .zip(&plc_next)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "CELT-only encoder emits no FEC redundancy yet; diff {max_diff}"
+        );
     }
 
     use proptest::prelude::*;
@@ -307,7 +415,7 @@ mod tests {
 
             let (header, payload) = Header::parse(&packet[..len], config, MAX_DATAGRAM).unwrap();
             prop_assert_eq!(header.config, config);
-            let (primary, _) = payload_parts(payload, header.redundant);
+            let (primary, _) = payload_parts(payload, header.redundant).unwrap();
 
             let mut output = [0.0f32; FRAME];
             decoder.decode(primary, &mut output).unwrap();

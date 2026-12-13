@@ -8,14 +8,6 @@ use windows::Win32::Networking::NetworkListManager::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_GETIDLIST_FILTER_ENUMERATOR, CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status,
-    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL,
-    CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_SUCCESS, DN_HAS_PROBLEM,
-};
-use windows_sys::Win32::Devices::Properties::{
-    DEVPKEY_Device_HardwareIds, DEVPKEY_Device_ProblemCode, DEVPROPTYPE,
-};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -25,7 +17,6 @@ const MIC_CONSENT_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
 const MIC_NONPACKAGED_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const OMAMIC_VAD_HWID: &str = r"ROOT\omamic_vad";
 
 #[derive(Debug, Clone)]
 pub struct Readiness {
@@ -40,11 +31,9 @@ pub fn readiness() -> Readiness {
     let net = network_profile();
     let mic_ready = matches!(mic.verdict, Verdict::Pass);
     let mic_label = if mic_ready {
-        "omamic Microphone ready".into()
-    } else if matches!(mic.verdict, Verdict::Warn) {
-        "Using fallback mic".into()
+        "VB-CABLE ready".into()
     } else {
-        "Driver issue".into()
+        "Install VB-CABLE".into()
     };
     let network_ready = matches!(net.verdict, Verdict::Pass);
     let network_label = if network_ready {
@@ -174,10 +163,46 @@ fn service() -> Check {
     }
 }
 
+/// The executable a Run-key command starts, quoted or bare, with `.exe`
+/// matched case-insensitively and the classic environment variables an
+/// installer may have left inside the path expanded.
+fn executable_of(command: &str) -> Option<String> {
+    let command = command.trim();
+    let raw = match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?.to_owned(),
+        None => {
+            let lowered = command.to_ascii_lowercase();
+            let end = lowered.find(".exe")? + ".exe".len();
+            command.get(..end)?.to_owned()
+        }
+    };
+    let expand = |name: &str| std::env::var(name).unwrap_or_default();
+    let exe = raw
+        .replace("%LOCALAPPDATA%", &expand("LOCALAPPDATA"))
+        .replace("%PROGRAMFILES%", &expand("ProgramFiles"));
+    let name = std::path::Path::new(&exe)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    name.contains("omamic").then_some(exe)
+}
+
 fn autostart() -> Check {
     let label = "sign-in autostart";
     match read_hkcu_string(RUN_SUBKEY, "omamic") {
-        Some(cmd) if !cmd.trim().is_empty() => Check::pass(label, format!("enabled ({cmd})")),
+        Some(cmd) if !cmd.trim().is_empty() => {
+            let present =
+                executable_of(&cmd).is_some_and(|exe| std::path::Path::new(&exe).is_file());
+            if present {
+                Check::pass(label, format!("enabled ({cmd})"))
+            } else {
+                Check::warn(
+                    label,
+                    format!("registered path no longer exists ({cmd})"),
+                    "re-run the omamic installer to restore automatic startup",
+                )
+            }
+        }
         _ => Check::warn(
             label,
             "not registered in HKCU Run",
@@ -192,210 +217,46 @@ fn mic_privacy() -> Check {
     evaluate_mic_privacy(main.as_deref(), non_packaged.as_deref())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum VadHealth {
-    Healthy,
-    Problem { code: u32, disabled: bool },
-    Missing,
-}
-
-fn devnode_hardware_ids(devinst: u32) -> Vec<String> {
-    let mut prop_type: DEVPROPTYPE = 0;
-    let mut len = 0u32;
-    // SAFETY: queries property byte length for `devinst`.
-    let status = unsafe {
-        CM_Get_DevNode_PropertyW(
-            devinst,
-            &DEVPKEY_Device_HardwareIds,
-            &mut prop_type,
-            std::ptr::null_mut(),
-            &mut len,
-            0,
-        )
-    };
-    if status != CR_BUFFER_SMALL || len == 0 {
-        return Vec::new();
-    }
-    let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-    let mut bytes = (buf.len() * 2) as u32;
-    // SAFETY: `buf` is sized for `bytes` writable bytes.
-    let status = unsafe {
-        CM_Get_DevNode_PropertyW(
-            devinst,
-            &DEVPKEY_Device_HardwareIds,
-            &mut prop_type,
-            buf.as_mut_ptr().cast(),
-            &mut bytes,
-            0,
-        )
-    };
-    if status != CR_SUCCESS {
-        return Vec::new();
-    }
-    buf.split(|&c| c == 0)
-        .take_while(|s| !s.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
-}
-
-fn devnode_problem_code(devinst: u32) -> Option<u32> {
-    let mut prop_type: DEVPROPTYPE = 0;
-    let mut code = 0u32;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    // SAFETY: `code` is a writable 4-byte u32 out buffer.
-    let status = unsafe {
-        CM_Get_DevNode_PropertyW(
-            devinst,
-            &DEVPKEY_Device_ProblemCode,
-            &mut prop_type,
-            std::ptr::addr_of_mut!(code).cast(),
-            &mut len,
-            0,
-        )
-    };
-    (status == CR_SUCCESS).then_some(code)
-}
-
-pub fn check_omamic_vad_health() -> VadHealth {
-    let filter = wide("ROOT");
-    let mut len = 0u32;
-    // SAFETY: queries required WCHAR count for ROOT device IDs.
-    let status = unsafe {
-        CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), CM_GETIDLIST_FILTER_ENUMERATOR)
-    };
-    if status != CR_SUCCESS || len <= 1 {
-        return VadHealth::Missing;
-    }
-
-    let mut list = vec![0u16; len as usize];
-    // SAFETY: `list` has `len` WCHARs as returned above.
-    let status = unsafe {
-        CM_Get_Device_ID_ListW(
-            filter.as_ptr(),
-            list.as_mut_ptr(),
-            len,
-            CM_GETIDLIST_FILTER_ENUMERATOR,
-        )
-    };
-    if status != CR_SUCCESS {
-        return VadHealth::Missing;
-    }
-
-    let mut found_problem: Option<VadHealth> = None;
-    for id_slice in list.split(|&c| c == 0).take_while(|s| !s.is_empty()) {
-        let mut wide_id = id_slice.to_vec();
-        wide_id.push(0);
-        let mut devinst = 0u32;
-        // SAFETY: `wide_id` is NUL-terminated and `devinst` is a valid out pointer.
-        if unsafe { CM_Locate_DevNodeW(&mut devinst, wide_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
-            != CR_SUCCESS
-        {
-            continue;
-        }
-        let hwids = devnode_hardware_ids(devinst);
-        if !hwids
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case(OMAMIC_VAD_HWID))
-        {
-            continue;
-        }
-        let mut dev_status = 0u32;
-        let mut problem = 0u32;
-        // SAFETY: `dev_status` and `problem` are valid stack locals.
-        let got_status =
-            unsafe { CM_Get_DevNode_Status(&mut dev_status, &mut problem, devinst, 0) };
-        let prop_problem = devnode_problem_code(devinst);
-        let effective_problem = prop_problem.or(
-            if got_status == CR_SUCCESS && (dev_status & DN_HAS_PROBLEM) != 0 {
-                Some(problem)
-            } else {
-                None
-            },
-        );
-        match effective_problem {
-            Some(code) if code != 0 => {
-                found_problem = Some(VadHealth::Problem {
-                    code,
-                    disabled: code == 22, // CM_PROB_DISABLED
-                });
-            }
-            _ => return VadHealth::Healthy,
-        }
-    }
-
-    found_problem.unwrap_or(VadHealth::Missing)
-}
-
 fn virtual_mic() -> Check {
     let label = "virtual microphone";
-    match check_omamic_vad_health() {
-        VadHealth::Healthy => {
-            if crate::audio::wasapi::vad_interface_present() {
-                Check::pass(
-                    label,
-                    "omamic Microphone (ROOT\\omamic_vad) active and ready",
-                )
-            } else {
-                Check::warn(
-                    label,
-                    "ROOT\\omamic_vad device node exists, but its audio interface is not active yet",
-                    "re-run `omamic-drvinst.exe install \"C:\\Program Files\\omamic\\driver\\omamic-vad.inf\"` as administrator",
-                )
-            }
-        }
-        VadHealth::Problem { code: 10, .. } => Check::fail(
+    if crate::audio::wasapi::vbcable_present() {
+        Check::pass(
             label,
-            "omamic Microphone failed to start (Code 10)",
-            "run `omamic-drvinst.exe uninstall` then reinstall via the omamic installer (or verify driver signature)",
-        ),
-        VadHealth::Problem { disabled: true, .. } => Check::fail(
+            "VB-CABLE active (select CABLE Output in calling apps)",
+        )
+    } else {
+        Check::fail(
             label,
-            "omamic Microphone is disabled in Device Manager (Code 22)",
-            "enable omamic Microphone in Device Manager or Windows Sound settings (run: start ms-settings:sound)",
-        ),
-        VadHealth::Problem { code, .. } => Check::fail(
-            label,
-            format!("omamic Microphone reported PnP problem code {code}"),
-            "re-run the omamic installer as administrator to repair the driver",
-        ),
-        VadHealth::Missing => {
-            if crate::audio::wasapi::vbcable_present() {
-                Check::warn(
-                    label,
-                    "omamic Microphone driver not installed; using VB-CABLE fallback",
-                    "re-run the omamic installer to install the native zero-reboot omamic Microphone driver",
-                )
-            } else {
-                Check::fail(
-                    label,
-                    "omamic Microphone (ROOT\\omamic_vad) is not installed",
-                    "run the omamic installer as administrator (or `omamic-drvinst.exe install ...`)",
-                )
-            }
-        }
+            "VB-CABLE virtual audio driver is not installed",
+            "install VB-CABLE from https://vb-audio.com/Cable/ and restart omamic",
+        )
     }
 }
 
 fn firewall() -> Check {
     let label = "firewall";
+    let rule = format!("omamic (UDP {PORT})");
     let ok = Command::new("netsh")
         .args([
             "advfirewall",
             "firewall",
             "show",
             "rule",
-            "name=omamic (UDP 47165)",
+            &format!("name={rule}"),
         ])
         .output()
         .is_ok_and(|out| out.status.success());
     if ok {
         Check::pass(label, format!("Windows Firewall rule allows UDP {PORT}"))
     } else {
+        let exe = std::env::current_exe()
+            .map(|exe| exe.display().to_string())
+            .unwrap_or_else(|_| r"C:\Program Files\omamic\omamic.exe".into());
         Check::warn(
             label,
-            format!("scoped rule \"omamic (UDP {PORT})\" not found"),
+            format!("scoped rule \"{rule}\" not found"),
             format!(
-                "netsh advfirewall firewall add rule name=\"omamic (UDP {PORT})\" dir=in action=allow program=\"C:\\Program Files\\omamic\\omamic.exe\" protocol=UDP localport={PORT} profile=private,domain"
+                "netsh advfirewall firewall add rule name=\"{rule}\" dir=in action=allow program=\"{exe}\" protocol=UDP localport={PORT} profile=private,domain"
             ),
         )
     }

@@ -7,7 +7,10 @@ use omamic_core::{
 };
 use std::{
     net::SocketAddr,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -43,6 +46,8 @@ pub struct PairingTarget {
     pub endpoint: SocketAddr,
     pub fingerprint: String,
     pub name: String,
+    /// Present only in a QR pairing URI; enables token-bound auto-approval.
+    pub token: Option<String>,
 }
 
 /// Parses and validates an `omamic` pairing URI (`https://omamic.m4marvin.com/pair#...`
@@ -56,6 +61,7 @@ pub fn parse_pairing_uri(uri: String) -> Option<PairingTarget> {
         endpoint: parsed.endpoint(),
         fingerprint: parsed.fingerprint,
         name: parsed.name,
+        token: parsed.token,
     })
 }
 
@@ -100,6 +106,9 @@ struct Shared {
     state: Mutex<PairingState>,
     changed: Condvar,
     confirm: Arc<Notify>,
+    /// Set once accepted: true is on the wire: a late cancel must not abandon
+    /// a pairing the computer is already committing.
+    committed: AtomicBool,
 }
 impl Shared {
     fn set(&self, next: PairingState) {
@@ -130,6 +139,7 @@ impl Pairing {
         expected: String,
         name: String,
         trusted: bool,
+        token: Option<String>,
     ) -> std::result::Result<Arc<Self>, Failure> {
         let invalid = |detail: &str| Failure::Internal {
             detail: detail.into(),
@@ -139,6 +149,9 @@ impl Pairing {
                 && (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit())))
             || name.is_empty()
             || name.chars().count() > 64
+            || token
+                .as_ref()
+                .is_some_and(|t| t.len() != 32 || !t.bytes().all(|b| b.is_ascii_hexdigit()))
             || identity.certificate.is_empty()
             || identity.private_key.is_empty()
         {
@@ -149,6 +162,7 @@ impl Pairing {
             state: Mutex::new(PairingState::Connecting),
             changed: Condvar::new(),
             confirm,
+            committed: AtomicBool::new(false),
         });
         let cancel = Arc::new(Notify::new());
         let worker_state = state.clone();
@@ -163,10 +177,13 @@ impl Pairing {
                     .and_then(|runtime| {
                         runtime.block_on(pair(
                             identity,
-                            address,
-                            expected,
-                            name,
-                            trusted,
+                            Ask {
+                                address,
+                                expected,
+                                name,
+                                trusted,
+                                token,
+                            },
                             worker_state.clone(),
                             worker_cancel,
                         ))
@@ -203,7 +220,9 @@ impl Pairing {
     }
 
     pub fn cancel(&self) {
-        self.cancel.notify_one();
+        if !self.state.committed.load(Ordering::Acquire) {
+            self.cancel.notify_one();
+        }
     }
 }
 
@@ -216,15 +235,23 @@ impl Drop for Pairing {
     }
 }
 
-async fn pair(
-    identity: Identity,
+/// What a pairing attempt asks for, bundled so the entry points never grow
+/// another parameter.
+struct Ask {
     address: SocketAddr,
     expected: String,
     name: String,
     trusted: bool,
+    token: Option<String>,
+}
+
+async fn pair(
+    identity: Identity,
+    ask: Ask,
     state: Arc<Shared>,
     cancel: Arc<Notify>,
 ) -> Result<PairingState> {
+    let address = ask.address;
     let bind = if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -237,7 +264,7 @@ async fn pair(
     )?);
     let result = tokio::select! {
         _ = cancel.notified() => Ok(PairingState::Cancelled),
-        result = exchange(&endpoint, &identity.certificate, address, &expected, name, trusted, &state) => result,
+        result = exchange(&endpoint, &identity.certificate, &ask, &state, &cancel) => result,
     };
     // The runtime ends with this call; without waiting, CLOSE is never sent and
     // the computer keeps prompting for a phone that already gave up.
@@ -249,12 +276,12 @@ async fn pair(
 async fn exchange(
     endpoint: &quinn::Endpoint,
     phone: &[u8],
-    address: SocketAddr,
-    expected: &str,
-    name: String,
-    trusted: bool,
+    ask: &Ask,
     state: &Shared,
+    cancel: &Notify,
 ) -> Result<PairingState> {
+    let address = ask.address;
+    let expected = ask.expected.as_str();
     let connection = tokio::time::timeout(
         Duration::from_secs(5),
         endpoint.connect(address, "omamic.local")?,
@@ -274,8 +301,9 @@ async fn exchange(
     let mut control = Control::new(connection.open_bi().await?);
     let request = Message::PairRequest {
         id,
-        name,
+        name: ask.name.clone(),
         commitment: commitment(&nonce),
+        token: ask.token.clone(),
     };
     control.write(&Record::new(1, request)).await?;
     let reply = tokio::time::timeout(Duration::from_secs(10), control.read()).await??;
@@ -306,11 +334,48 @@ async fn exchange(
     };
     match outcome {
         PairOutcome::Accepted => {
-            // Trusted mode never rests in Confirming: the pairing is pinned
-            // the moment the computer accepts, with no code to compare.
-            if !trusted {
+            // The desktop has NOT persisted trust yet: it waits for our
+            // confirm, so a cancel here leaves nothing pinned on either side.
+            if !ask.trusted {
                 state.set(PairingState::Confirming { code });
-                state.confirm.notified().await;
+                let confirmed = tokio::select! {
+                    _ = state.confirm.notified() => true,
+                    _ = cancel.notified() => false,
+                };
+                if !confirmed {
+                    let _ = control
+                        .write(&Record::new(
+                            1,
+                            Message::PairConfirm {
+                                id,
+                                accepted: false,
+                            },
+                        ))
+                        .await;
+                    return Ok(PairingState::Cancelled);
+                }
+            }
+            control
+                .write(&Record::new(1, Message::PairConfirm { id, accepted: true }))
+                .await?;
+            // The commitment is irreversible from here: ignore later cancels
+            // and let the computer finish its durable save.
+            state.committed.store(true, Ordering::Release);
+            control.send.finish().ok();
+            // The computer saves trust only after this confirm; its final
+            // PairResult is the commit acknowledgement.
+            let committed =
+                tokio::time::timeout(omamic_core::protocol::APPROVAL_WINDOW, control.read()).await;
+            match committed {
+                Ok(Ok(Record {
+                    message:
+                        Message::PairResult {
+                            id: final_id,
+                            outcome: PairOutcome::Accepted,
+                        },
+                    ..
+                })) if final_id == id => {}
+                _ => return Err(Failure::PairingUnavailable.into()),
             }
             Ok(PairingState::Accepted {
                 certificate: desktop,
@@ -383,6 +448,7 @@ mod tests {
                 id,
                 name,
                 commitment: committed,
+                token: _,
             } = request.message
             else {
                 return Err::<(), transport::Error>("pairing request missing".into());
@@ -402,6 +468,23 @@ mod tests {
             control
                 .write(&Record::new(1, Message::PairResult { id, outcome }))
                 .await?;
+            // Mirror the real desktop: trust is committed only after the
+            // phone confirms the code.
+            if outcome == PairOutcome::Accepted {
+                let Message::PairConfirm {
+                    id: confirm_id,
+                    accepted,
+                } = control.read().await?.message
+                else {
+                    return Err("pairing confirm missing".into());
+                };
+                if confirm_id != id || !accepted {
+                    return Err("pairing declined by phone".into());
+                }
+                control
+                    .write(&Record::new(1, Message::PairResult { id, outcome }))
+                    .await?;
+            }
             control.send.finish()?;
             let _ = tokio::time::timeout(Duration::from_secs(2), control.send.stopped()).await;
             Ok(())
@@ -418,14 +501,18 @@ mod tests {
             Duration::from_secs(5),
             pair(
                 crate::identity::create_identity()?,
-                address,
-                expected,
-                "Test phone".into(),
-                false,
+                Ask {
+                    address,
+                    expected,
+                    name: "Test phone".into(),
+                    trusted: false,
+                    token: None,
+                },
                 Arc::new(Shared {
                     state: Mutex::new(PairingState::Connecting),
                     changed: Condvar::new(),
                     confirm,
+                    committed: std::sync::atomic::AtomicBool::new(false),
                 }),
                 Arc::new(Notify::new()),
             ),
@@ -433,6 +520,51 @@ mod tests {
         .await?;
         listener.abort();
         result
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_at_confirming_sends_a_refusal_and_never_accepts() -> Result<()> {
+        let (address, listener) = computer(PairOutcome::Accepted)?;
+        let pairing = Pairing::new(
+            crate::identity::create_identity()?,
+            address,
+            String::new(),
+            "Test phone".into(),
+            false,
+            None,
+        )?;
+        // Wait until both screens show the code, then refuse it.
+        let mut state = pairing.state();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(state, PairingState::Confirming { .. }) {
+            assert!(
+                Instant::now() < deadline,
+                "never reached Confirming: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            state = pairing.state();
+        }
+        pairing.cancel();
+        let mut state = pairing.state();
+        while matches!(
+            state,
+            PairingState::Connecting
+                | PairingState::Reviewing { .. }
+                | PairingState::Confirming { .. }
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "cancel did not settle: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            state = pairing.state();
+        }
+        assert_eq!(state, PairingState::Cancelled);
+        // The fake desktop aborts when the phone refuses, proving the refusal
+        // was actually sent (a silent drop would surface as a timeout).
+        let served = tokio::time::timeout(Duration::from_secs(5), listener).await??;
+        assert!(served.is_err(), "desktop should have seen the refusal");
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -444,6 +576,7 @@ mod tests {
             String::new(),
             "Test phone".into(),
             true,
+            None,
         )?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut state = PairingState::Connecting;
@@ -479,6 +612,7 @@ mod tests {
             String::new(),
             "Test phone".into(),
             false,
+            None,
         )?;
         pairing.confirm();
         let mut state = pairing.state();
@@ -559,6 +693,7 @@ mod tests {
             String::new(),
             "Test phone".into(),
             false,
+            None,
         )?;
         let connection = server.accept().await.ok_or("no phone")?.await?;
         let mut control = Control::new(connection.accept_bi().await?);

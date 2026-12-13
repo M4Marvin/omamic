@@ -1434,15 +1434,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "time",
  "tokio",
-]
-
-[[package]]
-name = "omamic-drvinst"
-version = "0.7.0"
-dependencies = [
- "windows-sys 0.61.2",
 ]
 
 [[package]]

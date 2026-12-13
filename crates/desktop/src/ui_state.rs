@@ -1,11 +1,35 @@
+// The Windows shell (tray and pairing window) is the only reader of this
+// state; Linux drives the same fields through the server. Keep the read API
+// compiled for both and only enforce dead-code on the platform that uses it.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// A single-use QR pairing token, valid for five minutes.
+struct QrToken {
+    token: String,
+    expires_at: Instant,
+}
+
+/// Compares secrets without an early exit, so timing reveals nothing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[allow(dead_code)] // Only the Windows pairing window drives activation.
+const QR_TOKEN_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
     Suspend,
     Resume,
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub struct UiState {
@@ -15,7 +39,9 @@ pub struct UiState {
     mic_level_bits: AtomicU32,
     mic_available: AtomicBool,
     paired_empty: AtomicBool,
-    qr_pairing_active: AtomicBool,
+    qr_token: Mutex<Option<QrToken>>,
+    /// The pairing URI without a token, restored when the window closes.
+    pairing_base: Mutex<Option<String>>,
     just_paired_phone: Mutex<Option<String>>,
     pairing_uri: Mutex<Option<String>>,
     pairing_endpoint: Mutex<Option<String>>,
@@ -23,7 +49,7 @@ pub struct UiState {
     suspended: AtomicBool,
     power_tx: mpsc::UnboundedSender<PowerEvent>,
     power_rx: Mutex<Option<mpsc::UnboundedReceiver<PowerEvent>>>,
-    refresh_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    refresh_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl UiState {
@@ -36,7 +62,8 @@ impl UiState {
             mic_level_bits: AtomicU32::new(0.0f32.to_bits()),
             mic_available: AtomicBool::new(mic_available),
             paired_empty: AtomicBool::new(false),
-            qr_pairing_active: AtomicBool::new(false),
+            qr_token: Mutex::new(None),
+            pairing_base: Mutex::new(None),
             just_paired_phone: Mutex::new(None),
             pairing_uri: Mutex::new(None),
             pairing_endpoint: Mutex::new(None),
@@ -49,17 +76,20 @@ impl UiState {
     }
 
     pub fn set_refresh_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
-        *self.refresh_cb.lock().unwrap() = Some(Box::new(cb));
+        *lock_unpoisoned(&self.refresh_cb) = Some(Arc::new(cb));
     }
 
     pub fn notify_ui(&self) {
-        if let Some(cb) = self.refresh_cb.lock().unwrap().as_ref() {
+        // Clone under the lock and call it outside: a callback that touches
+        // UiState would otherwise deadlock against this same mutex.
+        let cb = lock_unpoisoned(&self.refresh_cb).clone();
+        if let Some(cb) = cb {
             cb();
         }
     }
 
     pub fn take_power_rx(&self) -> Option<mpsc::UnboundedReceiver<PowerEvent>> {
-        self.power_rx.lock().unwrap().take()
+        lock_unpoisoned(&self.power_rx).take()
     }
 
     pub fn send_power_event(&self, event: PowerEvent) {
@@ -70,14 +100,9 @@ impl UiState {
         let _ = self.power_tx.send(event);
     }
 
-    #[allow(dead_code)]
-    pub fn is_suspended(&self) -> bool {
-        self.suspended.load(Ordering::Acquire)
-    }
-
     pub fn set_connected(&self, phone: Option<String>) {
-        *self.connected_phone.lock().unwrap() = phone;
-        if self.connected_phone.lock().unwrap().is_none() {
+        *lock_unpoisoned(&self.connected_phone) = phone;
+        if lock_unpoisoned(&self.connected_phone).is_none() {
             self.rtt_ms.store(u32::MAX, Ordering::Release);
             self.mic_level_bits
                 .store(0.0f32.to_bits(), Ordering::Release);
@@ -86,7 +111,7 @@ impl UiState {
     }
 
     pub fn connected_phone(&self) -> Option<String> {
-        self.connected_phone.lock().unwrap().clone()
+        lock_unpoisoned(&self.connected_phone).clone()
     }
 
     pub fn set_rtt_ms(&self, rtt: Option<u32>) {
@@ -105,8 +130,7 @@ impl UiState {
     }
 
     pub fn toggle_muted(&self) -> bool {
-        let next = !self.muted.load(Ordering::Acquire);
-        self.muted.store(next, Ordering::Release);
+        let next = !self.muted.fetch_xor(true, Ordering::AcqRel);
         if next {
             self.mic_level_bits
                 .store(0.0f32.to_bits(), Ordering::Release);
@@ -146,43 +170,154 @@ impl UiState {
         self.paired_empty.load(Ordering::Acquire)
     }
 
-    pub fn set_qr_pairing_active(&self, active: bool) {
-        self.qr_pairing_active.store(active, Ordering::Release);
+    /// Starts a QR window with a fresh single-use token and publishes the
+    /// URI carrying it. Returns the token for the window to show.
+    pub fn activate_qr_pairing(&self) -> std::io::Result<String> {
+        let mut bytes = [0u8; 16];
+        if let Err(error) = getrandom::fill(&mut bytes) {
+            // Never mint an all-zero token: without entropy there is no
+            // secret, so leave QR pairing off rather than weaken it.
+            crate::log::error!("could not generate a QR pairing token: {error}");
+            *lock_unpoisoned(&self.qr_token) = None;
+            return Err(std::io::Error::other(error.to_string()));
+        }
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        *lock_unpoisoned(&self.qr_token) = Some(QrToken {
+            token: token.clone(),
+            expires_at: Instant::now() + QR_TOKEN_TTL,
+        });
+        if let Some(base) = lock_unpoisoned(&self.pairing_base).as_ref() {
+            *lock_unpoisoned(&self.pairing_uri) = Some(format!("{base}&t={token}"));
+        }
+        self.notify_ui();
+        Ok(token)
     }
 
-    pub fn qr_pairing_active(&self) -> bool {
-        self.qr_pairing_active.load(Ordering::Acquire)
+    pub fn deactivate_qr_pairing(&self) {
+        *lock_unpoisoned(&self.qr_token) = None;
+        *lock_unpoisoned(&self.pairing_uri) = lock_unpoisoned(&self.pairing_base).clone();
+        self.notify_ui();
+    }
+
+    /// Whether the token matches and is unexpired, without consuming it: the
+    /// token is spent only once the pairing actually commits.
+    pub fn matches_qr_token(&self, candidate: &str) -> bool {
+        let slot = lock_unpoisoned(&self.qr_token);
+        slot.as_ref().is_some_and(|current| {
+            Instant::now() < current.expires_at
+                && constant_time_eq(current.token.as_bytes(), candidate.as_bytes())
+        })
+    }
+
+    /// Consumes the token if it matches and has not expired: QR approval is
+    /// single-use, so a replayed request falls back to the human prompt.
+    pub fn consume_qr_token(&self, candidate: &str) -> bool {
+        let mut slot = lock_unpoisoned(&self.qr_token);
+        let Some(current) = slot.as_ref() else {
+            return false;
+        };
+        if Instant::now() >= current.expires_at {
+            return false;
+        }
+        if constant_time_eq(current.token.as_bytes(), candidate.as_bytes()) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_just_paired_phone(&self, phone: Option<String>) {
-        *self.just_paired_phone.lock().unwrap() = phone;
+        *lock_unpoisoned(&self.just_paired_phone) = phone;
         self.notify_ui();
     }
 
     pub fn just_paired_phone(&self) -> Option<String> {
-        self.just_paired_phone.lock().unwrap().clone()
+        lock_unpoisoned(&self.just_paired_phone).clone()
     }
 
     pub fn set_pairing_info(&self, uri: String, endpoint: String) {
-        *self.pairing_uri.lock().unwrap() = Some(uri);
-        *self.pairing_endpoint.lock().unwrap() = Some(endpoint);
+        // A network change while the QR window is open must not invalidate
+        // the code already on screen.
+        let token = lock_unpoisoned(&self.qr_token)
+            .as_ref()
+            .filter(|token| Instant::now() < token.expires_at)
+            .map(|token| token.token.clone());
+        *lock_unpoisoned(&self.pairing_base) = Some(uri.clone());
+        *lock_unpoisoned(&self.pairing_uri) = Some(match token {
+            Some(token) => format!("{uri}&t={token}"),
+            None => uri,
+        });
+        *lock_unpoisoned(&self.pairing_endpoint) = Some(endpoint);
         self.notify_ui();
     }
 
     pub fn pairing_uri(&self) -> Option<String> {
-        self.pairing_uri.lock().unwrap().clone()
+        lock_unpoisoned(&self.pairing_uri).clone()
     }
 
     pub fn pairing_endpoint(&self) -> Option<String> {
-        self.pairing_endpoint.lock().unwrap().clone()
+        lock_unpoisoned(&self.pairing_endpoint).clone()
     }
 
     pub fn set_update_version(&self, version: Option<String>) {
-        *self.update_version.lock().unwrap() = version;
+        *lock_unpoisoned(&self.update_version) = version;
         self.notify_ui();
     }
 
     pub fn update_version(&self) -> Option<String> {
-        self.update_version.lock().unwrap().clone()
+        lock_unpoisoned(&self.update_version).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_of(ui: &UiState) -> String {
+        lock_unpoisoned(&ui.qr_token)
+            .as_ref()
+            .expect("token stored")
+            .token
+            .clone()
+    }
+
+    #[test]
+    fn qr_token_is_single_use_and_replay_proof() {
+        let ui = UiState::new(true);
+        ui.set_pairing_info(
+            "omamic://pair#v=1&ip=127.0.0.1&port=47165".into(),
+            "127.0.0.1:47165".into(),
+        );
+        let token = ui.activate_qr_pairing().expect("rng works");
+        assert_eq!(token.len(), 32);
+        assert!(ui.matches_qr_token(&token));
+        // The published URI carries the token.
+        assert!(ui.pairing_uri().unwrap().ends_with(&format!("&t={token}")));
+        assert!(!ui.matches_qr_token("0".repeat(32).as_str()), "wrong token");
+        assert!(ui.consume_qr_token(&token), "first use matches");
+        assert!(!ui.consume_qr_token(&token), "second use must fail");
+        assert!(!ui.matches_qr_token(&token), "spent token matches nothing");
+        // Closing the window restores the token-free URI.
+        ui.deactivate_qr_pairing();
+        assert_eq!(
+            ui.pairing_uri().unwrap(),
+            "omamic://pair#v=1&ip=127.0.0.1&port=47165"
+        );
+    }
+
+    #[test]
+    fn qr_token_expires_after_its_ttl() {
+        let ui = UiState::new(true);
+        let token = ui.activate_qr_pairing().expect("rng works");
+        assert!(ui.matches_qr_token(&token));
+        assert!(ui.consume_qr_token(&token));
+        // A token past its expiry is dead even if unused.
+        ui.activate_qr_pairing().expect("rng works");
+        let fresh = token_of(&ui);
+        lock_unpoisoned(&ui.qr_token).as_mut().unwrap().expires_at =
+            Instant::now() - Duration::from_secs(1);
+        assert!(!ui.matches_qr_token(&fresh));
+        assert!(!ui.consume_qr_token(&fresh));
     }
 }

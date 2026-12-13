@@ -32,4 +32,8 @@ impl Device {
 
 pub fn log_panics() {}
 
+pub fn log_warning(message: &str) {
+    eprintln!("omamic: {message}");
+}
+
 pub fn raise_thread_priority() {}

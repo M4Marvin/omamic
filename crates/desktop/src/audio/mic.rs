@@ -2,7 +2,6 @@ use crate::log::debug;
 use omamic_core::pcm::PcmConsumer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// State the virtual microphone's render callback shares with its stream.
 #[derive(Default)]
@@ -56,28 +55,13 @@ pub fn render(
     size
 }
 
-#[derive(Default)]
-pub struct Backoff {
-    attempt: u32,
-}
-
-impl Backoff {
-    pub fn next(&mut self) -> Duration {
-        let base_ms = 250_u64 << self.attempt.min(5);
-        self.attempt = self.attempt.saturating_add(1);
-        let jitter = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos() as u64
-            % (base_ms / 4 + 1);
-        Duration::from_millis(base_ms - base_ms / 4 + jitter)
-    }
-}
+pub use super::backoff::Backoff;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use omamic_core::pcm;
+    use std::time::Duration;
 
     #[test]
     fn requested_frames_are_bounded_and_format_reset_is_silent() {

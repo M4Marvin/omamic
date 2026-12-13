@@ -3,7 +3,7 @@ use crate::log::warning;
 use crate::ui_state::{PowerEvent, UiState};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -14,9 +14,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDI_APPLICATION, LoadIconW,
     MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSEXW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CANCELMODE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSEXW,
 };
 const PBT_APMSUSPEND: u32 = 4;
 const PBT_APMRESUMESUSPEND: u32 = 7;
@@ -34,6 +35,9 @@ const CMD_UPDATE: usize = 1004;
 const CMD_QUIT: usize = 1005;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Set before the quit is posted, so a restart race can never leave a tray
+/// thread running for a `TrayHandle` that is already gone.
+static TRAY_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -59,6 +63,8 @@ pub fn format_tooltip(ui: &UiState) -> String {
 struct TrayState {
     ui: Arc<UiState>,
     on_quit: Box<dyn Fn() + Send>,
+    /// Broadcast by Explorer when it restarts; the icon must be re-added.
+    taskbar_created: u32,
 }
 
 pub struct TrayHandle {
@@ -67,8 +73,12 @@ pub struct TrayHandle {
 
 impl Drop for TrayHandle {
     fn drop(&mut self) {
+        TRAY_QUIT_REQUESTED.store(true, Ordering::Release);
         let raw = TRAY_HWND.load(Ordering::Acquire);
         if raw != 0 {
+            // SAFETY: a modal TrackPopupMenu would swallow the quit message
+            // and leave the thread (and this join) blocked, so cancel it first.
+            unsafe { PostMessageW(raw as HWND, WM_CANCELMODE, 0, 0) };
             // SAFETY: asks the tray window thread to exit cleanly.
             unsafe { PostMessageW(raw as HWND, WM_TRAY_QUIT, 0, 0) };
         }
@@ -105,6 +115,7 @@ pub fn start(
             });
     }
 
+    TRAY_QUIT_REQUESTED.store(false, Ordering::Release);
     let thread = std::thread::Builder::new()
         .name("omamic-tray".into())
         .spawn(move || run_loop(ui, open_initial_qr, Box::new(on_quit)))
@@ -137,9 +148,13 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
     // SAFETY: registers hidden tray message window class.
     unsafe { RegisterClassExW(&wc) };
 
+    let taskbar_created = wide("TaskbarCreated");
+    // SAFETY: registers (or fetches) the Explorer broadcast message id.
+    let taskbar_created = unsafe { RegisterWindowMessageW(taskbar_created.as_ptr()) };
     let state = Box::into_raw(Box::new(TrayState {
         ui: Arc::clone(&ui),
         on_quit,
+        taskbar_created,
     }));
 
     // SAFETY: creates a top-level hidden window (receives `WM_POWERBROADCAST` + tray callbacks).
@@ -166,6 +181,26 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
     }
 
     TRAY_HWND.store(hwnd as isize, Ordering::Release);
+    // The handle could be dropped while `CreateWindowExW` ran: exit before
+    // the message loop so a startup race can never hang `TrayHandle::drop`.
+    if TRAY_QUIT_REQUESTED.load(Ordering::Acquire) {
+        pairing_window::close_if_open();
+        // SAFETY: no message loop was entered, so nothing else owns `hwnd`.
+        unsafe { DestroyWindow(hwnd) };
+        let mut msg = std::mem::MaybeUninit::<MSG>::uninit();
+        loop {
+            // SAFETY: `msg` is written by the call and read only after.
+            let got = unsafe { GetMessageW(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0) };
+            if got <= 0 {
+                break;
+            }
+            // SAFETY: `msg` was initialized by `GetMessageW`.
+            unsafe { TranslateMessage(msg.as_ptr()) };
+            // SAFETY: `msg` was initialized by `GetMessageW`.
+            unsafe { DispatchMessageW(msg.as_ptr()) };
+        }
+        return;
+    }
     add_or_update_tray(hwnd, &ui, true);
 
     if open_initial_qr {
@@ -438,6 +473,9 @@ unsafe extern "system" fn wnd_proc(
             1
         }
         WM_TRAY_QUIT => {
+            // The pairing window belongs to this thread too: tear it down on
+            // it, before the thread's message loop is gone.
+            pairing_window::close_if_open();
             // SAFETY: destroys the tray window on shutdown.
             unsafe { DestroyWindow(hwnd) };
             0
@@ -468,7 +506,25 @@ unsafe extern "system" fn wnd_proc(
             unsafe { PostQuitMessage(0) };
             0
         }
-        // SAFETY: forwards unhandled messages to default window proc.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        msg => {
+            // SAFETY: retrieves `TrayState`; null until `WM_CREATE` stores it.
+            let ptr = unsafe {
+                GetWindowLongPtrW(
+                    hwnd,
+                    windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                )
+            } as *const TrayState;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` is valid until `WM_DESTROY`.
+                let state = unsafe { &*ptr };
+                if msg != 0 && msg == state.taskbar_created {
+                    // Explorer restarted and forgot every icon: add ours back.
+                    add_or_update_tray(hwnd, &state.ui, true);
+                    return 0;
+                }
+            }
+            // SAFETY: forwards unhandled messages to default window proc.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }

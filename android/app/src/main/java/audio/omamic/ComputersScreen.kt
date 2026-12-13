@@ -43,6 +43,7 @@ internal fun Computers(
     busy: Boolean,
     select: (SavedComputer) -> Unit,
     pair: (Computer) -> Unit,
+    scan: (String, Boolean) -> Unit,
     confirmPair: () -> Unit,
     cancelPair: () -> Unit,
     refresh: () -> Unit,
@@ -61,7 +62,7 @@ internal fun Computers(
             }
         }
     }
-    AddComputer(ui, busy, pair, confirmPair, cancelPair, refresh)
+    AddComputer(ui, busy, pair, scan, confirmPair, cancelPair, refresh)
 }
 
 /** The computer this phone uses: its name, the "Using now" tag, and whether it answers. */
@@ -112,6 +113,7 @@ internal fun AddComputer(
     ui: UiState,
     busy: Boolean,
     pair: (Computer) -> Unit,
+    scan: (String, Boolean) -> Unit,
     confirmPair: () -> Unit,
     cancelPair: () -> Unit,
     refresh: () -> Unit,
@@ -176,7 +178,7 @@ internal fun AddComputer(
         }
     }
     if (manualDialog) ManualPairDialog(dismiss = { manualDialog = false }, pair = pair)
-    if (scanDialog) ScanQrDialog(dismiss = { scanDialog = false }, pair = pair)
+    if (scanDialog) ScanQrDialog(dismiss = { scanDialog = false }, scan = scan)
 }
 
 /** The code moment: the brand bars, the computer's name, and one code to compare. */
@@ -320,7 +322,7 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
                                 endpoint = it.toString(),
                                 endpoints = listOf(it.toString()),
                                 version = protocolVersion().toString(),
-                            )
+                            ),
                         )
                         dismiss()
                     }
@@ -337,7 +339,7 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
 }
 
 @Composable
-private fun ScanQrDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
+private fun ScanQrDialog(dismiss: () -> Unit, scan: (String, Boolean) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var rawUri by remember { mutableStateOf("") }
     val parsed = PairingUriParser.parse(rawUri)
@@ -347,17 +349,8 @@ private fun ScanQrDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
         val contents = result.data?.getStringExtra("SCAN_RESULT")
             ?: result.data?.dataString
         if (contents != null) {
-            val target = PairingUriParser.parse(contents)
-            if (target != null) {
-                pair(
-                    Computer(
-                        name = target.name,
-                        fingerprint = target.fingerprint,
-                        endpoint = target.endpoint,
-                        endpoints = listOf(target.endpoint),
-                        version = protocolVersion().toString(),
-                    )
-                )
+            if (PairingUriParser.parse(contents) != null) {
+                scan(contents, true)
                 dismiss()
             } else {
                 rawUri = contents
@@ -413,15 +406,8 @@ private fun ScanQrDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
             TextButton(
                 onClick = {
                     parsed?.let {
-                        pair(
-                            Computer(
-                                name = it.name,
-                                fingerprint = it.fingerprint,
-                                endpoint = it.endpoint,
-                                endpoints = listOf(it.endpoint),
-                                version = protocolVersion().toString(),
-                            )
-                        )
+                        // Pasted text is a link, not a camera scan: no trust.
+                        scan(rawUri.trim(), false)
                         dismiss()
                     }
                 },

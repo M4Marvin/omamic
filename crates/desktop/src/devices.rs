@@ -201,18 +201,10 @@ async fn handle<S: AsyncRead + AsyncWrite>(stream: S, hub: &Arc<Hub>) -> io::Res
                 Err(error) => Response::Error(error),
             }
         }
-        Ok(Request::ForgetAll) => {
-            let mut names = Vec::new();
-            let mut failed = None;
-            for phone in hub.trust().phones {
-                if let Err(error) = hub.forget(&phone.certificate).await {
-                    failed = Some(error.to_string());
-                    break;
-                }
-                names.push(phone.name);
-            }
-            failed.map_or(Response::ForgotAll(names), Response::Error)
-        }
+        Ok(Request::ForgetAll) => match hub.forget_all().await {
+            Ok(names) => Response::ForgotAll(names),
+            Err(error) => Response::Error(error.to_string()),
+        },
         Err(_) => Response::Error("invalid request".into()),
     };
     let mut bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;

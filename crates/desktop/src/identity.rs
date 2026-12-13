@@ -72,6 +72,24 @@ pub fn agent_lock(dir: &Path) -> Result<Option<fs::File>> {
     }
 }
 
+/// IPv4-only wildcard binds came from identities written before the
+/// dual-stack listener; move them to `[::]:<port>` once, durably, so phones
+/// advertising IPv6 endpoints can always reach the daemon.
+fn migrate_bind(identity: &mut Identity, path: &Path) {
+    if let std::net::SocketAddr::V4(v4) = identity.bind
+        && v4.ip().is_unspecified()
+    {
+        let migrated = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, v4.port()));
+        identity.bind = migrated;
+        match save(path, identity) {
+            Ok(()) => crate::log::info!("migrated bind address from {v4} to {migrated}"),
+            Err(error) => {
+                crate::log::warning!("failed to persist dual-stack bind migration: {error}")
+            }
+        }
+    }
+}
+
 pub fn load_or_create(path: &Path) -> Result<Identity> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -83,10 +101,11 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
             if plain.len() > MAX_ENCODED {
                 return Err("identity too large".into());
             }
-            let identity: Identity = serde_json::from_slice(&plain)?;
+            let mut identity: Identity = serde_json::from_slice(&plain)?;
             if identity.registry_version != 1 {
                 return Err("unsupported device registry version".into());
             }
+            migrate_bind(&mut identity, path);
             Ok(identity)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -98,7 +117,8 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
                 certificate: generated.cert.der().to_vec(),
                 private_key: generated.signing_key.serialize_der(),
                 trust: Trust::default(),
-                bind: std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, PORT)),
+                // Dual-stack: Android mDNS advertises IPv6 endpoints too.
+                bind: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, PORT)),
             };
             save(path, &identity)?;
             Ok(identity)
@@ -112,6 +132,28 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn an_ipv4_wildcard_identity_migrates_to_dual_stack_on_disk() {
+        let dir = std::env::temp_dir().join("omamic-migrate-bind");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("identity.json");
+        let identity = Identity {
+            registry_version: 1,
+            certificate: vec![1],
+            private_key: vec![2],
+            bind: "0.0.0.0:47165".parse().unwrap(),
+            trust: Trust::default(),
+        };
+        save(&path, &identity).unwrap();
+
+        let loaded = load_or_create(&path).unwrap();
+        assert_eq!(loaded.bind, "[::]:47165".parse().unwrap());
+        // The migration is durable: the file says so too.
+        let stored = load_or_create(&path).unwrap();
+        assert_eq!(stored.bind, "[::]:47165".parse().unwrap());
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn pairing_commit_is_private_and_durable() {
         let mut nonce = [0; 8];

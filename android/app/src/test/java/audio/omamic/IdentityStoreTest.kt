@@ -69,6 +69,19 @@ class IdentityStoreTest {
     }
 
     @Test
+    fun a_corrupt_identity_is_discarded_and_a_fresh_one_is_minted() {
+        file().delete()
+        file().writeBytes(ByteArray(32) { 0x5A })
+        // Returns null instead of throwing, and removes the damaged file.
+        assertNull(store().readRaw())
+        assertFalse(file().exists())
+        // The next use mints a usable identity instead of crash-looping.
+        val phone = store().phone()
+        assertTrue(phone.certificate.isNotEmpty() && phone.privateKey.isNotEmpty())
+        assertArrayEquals(phone.certificate, store().phone().certificate)
+    }
+
+    @Test
     fun a_fresh_phone_has_an_identity_and_no_computers() {
         file().delete()
         val phone = store().phone()

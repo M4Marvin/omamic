@@ -1,19 +1,21 @@
 mod capture;
-mod vad;
 
+use crate::audio::backoff::Backoff;
 use crate::log::{error, warning};
 use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Ports};
 use capture::{Capture, Result};
 use omamic_core::wake::Wake;
-use omamic_core::{pcm, protocol::Route};
+use omamic_core::{
+    pcm,
+    protocol::{Endpoint, Route},
+};
 use std::{
-    ffi::c_void,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use wasapi::{
     AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks, Direction, Handle,
@@ -30,14 +32,20 @@ use windows_sys::Win32::System::Threading::{
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
-static STOP_SIGNAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static STOP_SIGNAL: Mutex<isize> = Mutex::new(0);
 fn stop() {
     STOP.store(true, Ordering::Release);
-    let signal = STOP_SIGNAL.load(Ordering::Acquire);
-    if !signal.is_null() {
-        // SAFETY: run() clears STOP_SIGNAL before it closes the event.
-        unsafe { SetEvent(signal) };
+    let signal = lock_stop_signal();
+    if *signal != 0 {
+        // SAFETY: the guard keeps run() from closing the event behind us.
+        unsafe { SetEvent(*signal as HANDLE) };
     }
+}
+
+fn lock_stop_signal() -> std::sync::MutexGuard<'static, isize> {
+    STOP_SIGNAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 unsafe extern "system" fn shutdown(_: u32) -> i32 {
     stop();
@@ -104,9 +112,12 @@ impl Drop for Com {
 /// device; the adapter reports its driver service (`VBAudioVACMME` for
 /// VB-CABLE) as a device property.
 fn is_cable(device: &wasapi::Device) -> bool {
-    let Ok(id) = device.get_id() else {
-        return false;
-    };
+    device.get_id().is_ok_and(|id| is_cable_id(&id))
+}
+
+/// Whether an MMDevice endpoint id hangs off the VB-CABLE adapter. The
+/// pairing window reuses this on raw endpoint ids from IMMDevice::GetId.
+pub fn is_cable_id(id: &str) -> bool {
     let mut node_id: Vec<u16> = format!("SWD\\MMDEVAPI\\{id}")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -170,11 +181,6 @@ fn adapter_service(node: u32) -> Option<String> {
         .into()
 }
 
-/// Returns `true` if the `omamic-vad` kernel driver interface is currently active.
-pub fn vad_interface_present() -> bool {
-    vad::interface_present()
-}
-
 /// Returns `true` if a VB-CABLE render endpoint is present and active.
 pub fn vbcable_present() -> bool {
     let com_init = wasapi::initialize_mta().is_ok();
@@ -192,29 +198,15 @@ pub fn vbcable_present() -> bool {
     found
 }
 
-enum MicSink {
-    Vad(vad::VadSink),
-    VbCable(Render),
-}
+struct MicSink(Render);
 
 impl MicSink {
     fn open() -> Result<Self> {
-        match vad::VadSink::open() {
-            Ok(sink) => Ok(Self::Vad(sink)),
-            Err(vad_err) => match Render::open() {
-                Ok(render) => Ok(Self::VbCable(render)),
-                Err(cable_err) => {
-                    Err(format!("omamic-vad unavailable ({vad_err}); {cable_err}").into())
-                }
-            },
-        }
+        Render::open().map(Self)
     }
 
     fn event_handle(&self) -> HANDLE {
-        match self {
-            Self::Vad(sink) => sink.timer_handle(),
-            Self::VbCable(render) => render.event.as_handle().0,
-        }
+        self.0.event.as_handle().0
     }
 
     fn write_period(
@@ -229,32 +221,22 @@ impl MicSink {
         if restart {
             consumer.clear();
         }
-        let frames = match self {
-            Self::Vad(sink) => {
-                let frames = vad::VAD_QUANTUM_FRAMES;
-                consumer.render(&mut mono[..frames * 4]);
-                sink.write_pcm_bytes(&mono[..frames * 4])?;
-                frames
-            }
-            Self::VbCable(render) => {
-                let frames = render.client.get_available_space_in_frames()? as usize;
-                if frames > pcm::CAPACITY {
-                    return Err("WASAPI render backlog".into());
-                }
-                consumer.render(&mut mono[..frames * 4]);
-                for (source, dest) in mono[..frames * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(stereo.as_chunks_mut::<8>().0.iter_mut())
-                {
-                    dest[..4].copy_from_slice(source);
-                    dest[4..].copy_from_slice(source);
-                }
-                render.render.write_to_device(&stereo[..frames * 8], None)?;
-                frames
-            }
-        };
+        let render = &self.0;
+        let frames = render.client.get_available_space_in_frames()? as usize;
+        if frames > pcm::CAPACITY {
+            return Err("WASAPI render backlog".into());
+        }
+        consumer.render(&mut mono[..frames * 4]);
+        for (source, dest) in mono[..frames * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(stereo.as_chunks_mut::<8>().0.iter_mut())
+        {
+            dest[..4].copy_from_slice(source);
+            dest[4..].copy_from_slice(source);
+        }
+        render.render.write_to_device(&stereo[..frames * 8], None)?;
         if frames > 0
             && demand
                 .push(Demand {
@@ -286,7 +268,7 @@ impl Render {
                     .get_description()
                     .is_ok_and(|pin| pin == "CABLE Input")
             })
-            .ok_or("install VB-CABLE, then select CABLE Output in calling apps; listening remains available")?;
+            .ok_or("VB-CABLE is not installed; install VB-CABLE and select CABLE Output in calling apps (listen-back remains available)")?;
         let mut client = device.get_iaudioclient()?;
         client.initialize_client(
             &WaveFormat::new(32, 32, SampleType::Float, pcm::RATE as usize, 2, None),
@@ -387,9 +369,11 @@ fn serve_devices(
     mut capture: Option<String>,
 ) {
     if wasapi::initialize_mta().ok().is_err() {
+        error!("COM unavailable on the device thread; no device changes will be seen");
         return;
     }
     let _com = Com;
+    let mut last_outputs: Vec<Endpoint> = capture::outputs().unwrap_or_default();
     let mut callbacks = DeviceEventCallbacks::new();
     let default = notify.clone();
     callbacks.set_default_device_callback(move |direction, role, _| {
@@ -404,15 +388,16 @@ fn serve_devices(
     let removed = notify.clone();
     callbacks.set_device_removed_callback(move |_| drop(removed.send(DeviceWork::Changed)));
     callbacks.set_property_value_callback(move |_, _| drop(notify.send(DeviceWork::Changed)));
-    let _registration = match DeviceEnumerator::new()
+    // Without notifications the thread must still follow devices, so the
+    // receive below falls back to a periodic poll.
+    let registration = DeviceEnumerator::new()
         .and_then(|devices| devices.register_notification_callback(callbacks))
-    {
-        Ok(registration) => registration,
-        Err(error) => {
-            error!("device notifications unavailable: {error}");
-            return;
-        }
-    };
+        .inspect_err(|error| {
+            warning!(
+                "device notifications unavailable: {error}; falling back to periodic device poll"
+            )
+        })
+        .ok();
     let reopen = |route: &Route, capture: &mut Option<String>| {
         let opened = Capture::open(route)
             .inspect_err(|error| warning!("capture route unavailable: {error}"))
@@ -422,8 +407,17 @@ fn serve_devices(
     };
     loop {
         let follow = matches!(route, Route::Mirror { name: None });
-        let Ok(received) = work.recv() else {
-            return;
+        let received = if registration.is_some() {
+            work.recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            work.recv_timeout(Duration::from_secs(3))
+        };
+        let received = match received {
+            Ok(received) => received,
+            // Poll for device changes when notifications are unavailable.
+            Err(mpsc::RecvTimeoutError::Timeout) => DeviceWork::Changed,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let next = match received {
             DeviceWork::Command((CaptureOperation::Inventory(reply), _permit)) => {
@@ -451,7 +445,13 @@ fn serve_devices(
             DeviceWork::Reopen if follow => Some(reopen(&route, &mut capture)),
             DeviceWork::Reopen => None,
             DeviceWork::Changed => {
-                outputs.send_replace(());
+                // The 3 s poll also lands here: only a real device change
+                // may wake the phone's route list, not the timer.
+                let current = capture::outputs().unwrap_or_default();
+                if current != last_outputs {
+                    outputs.send_replace(());
+                    last_outputs = current;
+                }
                 if !mic_available.load(Ordering::Acquire)
                     && let Ok(sink) = MicSink::open()
                     && ready.send(Ready::Render(Opened(sink))).is_err()
@@ -484,13 +484,35 @@ pub fn run(
     if tone {
         return Err("The PipeWire tone fixture is Linux-only".into());
     }
-    wasapi::initialize_mta().ok()?;
-    let _com = Com;
-    crate::platform::pro_audio_thread();
     // SAFETY: static handler only stores an atomic flag; no UI or allocation.
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(shutdown), 1);
     }
+    let mut backoff = Backoff::default();
+    while !STOP.load(Ordering::Acquire) {
+        let started = Instant::now();
+        let served = serve(claim, route.clone(), trusted);
+        if STOP.load(Ordering::Acquire) {
+            return served;
+        }
+        if let Err(error) = served {
+            warning!("{error}");
+        }
+        // A session that ran a while earns a fresh, short backoff.
+        if started.elapsed() >= Duration::from_secs(30) {
+            backoff = Backoff::default();
+        }
+        let delay = backoff.next();
+        warning!("restarting WASAPI audio in {} ms", delay.as_millis());
+        std::thread::sleep(delay);
+    }
+    Ok(())
+}
+
+fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<bool>) -> Result<()> {
+    wasapi::initialize_mta().ok()?;
+    let _com = Com;
+    crate::platform::pro_audio_thread();
     let saved = crate::settings::load()?;
     let route = route.unwrap_or(match &saved.route {
         Some(route @ Route::Mirror { .. }) => route.clone(),
@@ -577,7 +599,7 @@ pub fn run(
     };
     let mut mono = [0u8; pcm::CAPACITY * 4];
     let mut stereo = [0u8; pcm::CAPACITY * 8];
-    STOP_SIGNAL.store(signal.0, Ordering::Release);
+    *lock_stop_signal() = signal.0 as isize;
     while !STOP.load(Ordering::Acquire) && !devices.is_finished() {
         while let Ok(next) = ready.try_recv() {
             match next {
@@ -663,8 +685,14 @@ pub fn run(
         // whole loop, the device events while `render` and `capture` own them.
         unsafe { WaitForMultipleObjects(count as u32, events.as_ptr(), 0, INFINITE) };
     }
-    STOP_SIGNAL.store(std::ptr::null_mut(), Ordering::Release);
-    network.finish()?;
+    // Clear the handle under the same lock that `stop()` reads, so the
+    // event can never be signalled after it is closed.
+    *lock_stop_signal() = 0;
+    // Release the port before the loop rebinds it, but a teardown error is
+    // not what the retry is for.
+    if let Err(error) = network.finish() {
+        warning!("network shutdown failed: {error}");
+    }
     if !STOP.load(Ordering::Acquire) {
         return Err("the device thread stopped".into());
     }

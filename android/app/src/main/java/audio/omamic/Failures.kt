@@ -96,6 +96,10 @@ internal fun failureSurface(failure: Failure, direction: Int? = null, host: Stri
             FailureSurface(hostText(R.string.failure_pairing_full), FailureKind.INLINE)
         is Failure.PromptUnavailable ->
             FailureSurface(text(R.string.failure_prompt_unavailable), FailureKind.INLINE, FailureAction.RETRY)
+        is Failure.EngineClosed ->
+            FailureSurface(text(R.string.failure_internal), FailureKind.BANNER, FailureAction.COPY_LOGS)
+        is Failure.EngineBusy ->
+            FailureSurface(text(R.string.failure_internal), FailureKind.TOAST)
         is Failure.Internal ->
             // The detail stays out of the UI; it lives in the diagnostics report.
             FailureSurface(text(R.string.failure_internal), FailureKind.BANNER, FailureAction.COPY_LOGS)

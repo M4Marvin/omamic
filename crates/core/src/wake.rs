@@ -33,18 +33,35 @@ impl Wake {
 
     pub fn signal(&self) {
         let value = 1u64;
-        // SAFETY: valid eventfd and 8-byte input; a nonblocking write never
-        // waits, and a saturated counter just coalesces wakeups.
-        unsafe {
-            libc::write(self.as_raw_fd(), (&value as *const u64).cast(), 8);
+        loop {
+            // SAFETY: valid eventfd and 8-byte input; a nonblocking write never
+            // waits, and a saturated counter just coalesces wakeups.
+            let written =
+                unsafe { libc::write(self.as_raw_fd(), (&value as *const u64).cast(), 8) };
+            if written >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
         }
     }
 
-    pub fn drain(&self) {
-        let mut value = 0u64;
-        // SAFETY: valid nonblocking eventfd and 8-byte output buffer.
-        unsafe {
-            libc::read(self.as_raw_fd(), (&mut value as *mut u64).cast(), 8);
+    pub fn drain(&self) -> bool {
+        loop {
+            let mut value = 0u64;
+            // SAFETY: valid nonblocking eventfd and 8-byte output buffer.
+            let read = unsafe { libc::read(self.as_raw_fd(), (&mut value as *mut u64).cast(), 8) };
+            if read == 8 {
+                return true;
+            }
+            if read < 0 {
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => {
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            return false;
         }
     }
 }
@@ -87,8 +104,9 @@ impl WakeListener {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let mut guard = self.fd.readable().await?;
-            self.fd.get_ref().drain();
-            guard.clear_ready();
+            if self.fd.get_ref().drain() {
+                guard.clear_ready();
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         self.wake.0.notified().await;

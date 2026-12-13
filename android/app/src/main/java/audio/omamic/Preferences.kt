@@ -42,14 +42,6 @@ internal fun settingsFrom(bundle: Bundle): Settings =
         rawSupported = bundle.getBoolean("raw_supported"),
     )
 
-/** The stored preferences, as the core loaded them. */
-internal data class LoadedPrefs(
-    val source: Int?,
-    val playbackGain: Float?,
-    val reconnect: Boolean?,
-    val trusted: Boolean?,
-)
-
 internal data class PreferenceDraft(
     val source: Int? = null,
     val playbackGain: Float? = null,
@@ -99,17 +91,6 @@ internal class Preferences(private val context: Context) {
 
     suspend fun writeTrusted(value: Boolean) {
         context.preferences.edit { p -> p[trusted] = value }
-    }
-
-    /** The stored knobs, as the core asked for them. */
-    suspend fun load(): LoadedPrefs {
-        val p = context.preferences.data.first()
-        return LoadedPrefs(
-            source = p[source],
-            playbackGain = p[playbackGain],
-            reconnect = p[reconnect],
-            trusted = p[trusted],
-        )
     }
 
     /** Applies the core's patch; a null field leaves its knob alone. */

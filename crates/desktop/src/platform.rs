@@ -6,14 +6,29 @@ use std::{
 
 pub fn directory() -> io::Result<PathBuf> {
     #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let base = std::env::var_os("LOCALAPPDATA").and_then(usable);
     #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")));
+    let base = state_home(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"));
     base.map(|p| p.join("omamic"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "User state directory unavailable"))
 }
+
+/// An empty or relative override (an unset shell variable exported as "")
+/// would otherwise drop state into the working directory.
+fn usable(path: std::ffi::OsString) -> Option<PathBuf> {
+    let path = PathBuf::from(path);
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(not(windows))]
+fn state_home(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    xdg.and_then(usable)
+        .or_else(|| home.and_then(usable).map(|home| home.join(".local/state")))
+}
+
 /// Raises the calling thread above ordinary desktop work. It refills audio
 /// rings every few milliseconds, and a refusal only keeps the default priority.
 #[cfg(target_os = "linux")]
@@ -241,4 +256,22 @@ fn crypt(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
     // SAFETY: `pbData` came from LocalAlloc in DPAPI and is freed once.
     unsafe { LocalFree(output.pbData.cast()) };
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_state_home_is_not_a_directory() {
+        #[cfg(not(windows))]
+        {
+            let home = state_home(Some("".into()), Some("/home/person".into()));
+            assert_eq!(home, Some(PathBuf::from("/home/person/.local/state")));
+            let relative = state_home(Some("relative".into()), Some("/home/person".into()));
+            assert_eq!(relative, Some(PathBuf::from("/home/person/.local/state")));
+        }
+        assert_eq!(usable("".into()), None);
+        assert_eq!(usable("relative/dir".into()), None);
+    }
 }

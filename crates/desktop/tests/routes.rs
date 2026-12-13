@@ -65,6 +65,7 @@ async fn enroll(connection: &quinn::Connection, fixture: &mut Fixture) {
                 id: DeviceId(id),
                 name: "Test phone".into(),
                 commitment: omamic_core::session::commitment(&nonce),
+                token: None,
             },
         ))
         .await

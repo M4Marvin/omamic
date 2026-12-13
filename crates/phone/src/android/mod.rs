@@ -183,6 +183,22 @@ pub fn log_panics() {
     });
 }
 
+/// One warning line to logcat; called from the engine thread, never realtime.
+pub fn log_warning(message: &str) {
+    unsafe extern "C" {
+        fn __android_log_write(
+            priority: libc::c_int,
+            tag: *const libc::c_char,
+            text: *const libc::c_char,
+        ) -> libc::c_int;
+    }
+    if let Ok(text) = std::ffi::CString::new(message) {
+        // SAFETY: both C strings stay live for the synchronous log call.
+        // Priority 5 is Android's WARN level.
+        unsafe { __android_log_write(5, c"OmamicNative".as_ptr(), text.as_ptr()) };
+    }
+}
+
 pub fn raise_thread_priority() {
     // SAFETY: gettid has no preconditions.
     let thread = unsafe { libc::gettid() };

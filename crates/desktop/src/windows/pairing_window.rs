@@ -1,9 +1,10 @@
-use crate::doctor::windows::readiness;
+use crate::doctor::windows::{Readiness, readiness};
 use crate::ui_state::UiState;
 use qrcode::QrCode;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -43,6 +44,17 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Destroys the pairing window. Only the tray thread that owns it may call
+/// this, and `WM_DESTROY` on that thread frees every GDI font, the QR token
+/// and the `ACTIVE_HWND` slot.
+pub fn close_if_open() {
+    let raw = ACTIVE_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `raw` is a live window handle owned by the calling thread.
+        unsafe { DestroyWindow(raw as HWND) };
+    }
+}
+
 pub fn notify_if_open() {
     let raw = ACTIVE_HWND.load(Ordering::Acquire);
     if raw != 0 {
@@ -63,7 +75,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     }
 
     ui.set_just_paired_phone(None);
-    ui.set_qr_pairing_active(true);
+    let _ = ui.activate_qr_pairing();
 
     let class_name = wide("omamicPairingWindow");
     let title = wide("omamic — Pair Phone");
@@ -115,6 +127,10 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     let state = Box::new(WindowState {
         ui: Arc::clone(ui),
         default_mic_set: false,
+        readiness: readiness(),
+        last_readiness_at: Instant::now(),
+        fonts: WindowFonts::new(),
+        animating: false,
     });
     let state_ptr = Box::into_raw(state);
 
@@ -138,7 +154,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     if hwnd.is_null() {
         // SAFETY: window creation failed, reclaim `state_ptr`.
         unsafe { drop(Box::from_raw(state_ptr)) };
-        ui.set_qr_pairing_active(false);
+        ui.deactivate_qr_pairing();
         return;
     }
 
@@ -160,6 +176,62 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
 struct WindowState {
     ui: Arc<UiState>,
     default_mic_set: bool,
+    /// PnP and COM are far too slow for a 20 Hz timer, so readiness is cached
+    /// and refreshed on demand or every few seconds.
+    readiness: Readiness,
+    last_readiness_at: Instant,
+    fonts: WindowFonts,
+    animating: bool,
+}
+
+/// The four GDI fonts a paint needs, created once for the window's lifetime.
+struct WindowFonts {
+    regular: HFONT,
+    bold: HFONT,
+    small: HFONT,
+    mono: HFONT,
+}
+impl WindowFonts {
+    fn new() -> Self {
+        Self {
+            regular: create_ui_font(-14, false, false),
+            bold: create_ui_font(-15, true, false),
+            small: create_ui_font(-12, false, false),
+            mono: create_ui_font(-13, false, true),
+        }
+    }
+}
+impl Drop for WindowFonts {
+    fn drop(&mut self) {
+        for font in [self.regular, self.bold, self.small, self.mono] {
+            // SAFETY: each handle was created by this struct and is deleted once.
+            unsafe { DeleteObject(font.cast()) };
+        }
+    }
+}
+
+/// Re-reads readiness only when it can have changed and nobody told us.
+fn refresh_readiness(state: &mut WindowState) {
+    if state.last_readiness_at.elapsed() >= Duration::from_secs(3) {
+        state.readiness = readiness();
+        state.last_readiness_at = Instant::now();
+    }
+}
+
+/// The 50 ms timer exists only to animate the live mic meter.
+fn follow_live_meter(hwnd: HWND, state: &mut WindowState) {
+    let live = state.ui.just_paired_phone().is_some();
+    if live == state.animating {
+        return;
+    }
+    state.animating = live;
+    if live {
+        // SAFETY: the timer belongs to this window and dies with it.
+        unsafe { SetTimer(hwnd, TIMER_REFRESH_ID, 50, None) };
+    } else {
+        // SAFETY: no live meter, so the refresh timer must stop.
+        unsafe { KillTimer(hwnd, TIMER_REFRESH_ID) };
+    }
 }
 
 fn net_pill_rect() -> RECT {
@@ -213,11 +285,27 @@ unsafe extern "system" fn wnd_proc(
                     cs.lpCreateParams as isize,
                 )
             };
-            // SAFETY: 50ms timer drives smooth live mic level meter updates.
-            unsafe { SetTimer(hwnd, TIMER_REFRESH_ID, 50, None) };
+            let ptr = cs.lpCreateParams as *mut WindowState;
+            if !ptr.is_null() {
+                // SAFETY: the state stays alive until `WM_DESTROY`.
+                follow_live_meter(hwnd, unsafe { &mut *ptr });
+            }
             0
         }
         WM_TIMER | WM_PAIRING_REFRESH => {
+            // SAFETY: retrieves `WindowState` pointer stored during `WM_CREATE`.
+            let ptr = unsafe {
+                GetWindowLongPtrW(
+                    hwnd,
+                    windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                )
+            } as *mut WindowState;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` remains valid until `WM_DESTROY`.
+                let state = unsafe { &mut *ptr };
+                refresh_readiness(state);
+                follow_live_meter(hwnd, state);
+            }
             // SAFETY: schedules repaint of the client area.
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
@@ -237,8 +325,7 @@ unsafe extern "system" fn wnd_proc(
                 // SAFETY: `ptr` remains valid until `WM_DESTROY`.
                 let state = unsafe { &mut *ptr };
                 if pt_in_rect(pt, net_pill_rect()) {
-                    let info = readiness();
-                    if !info.network_ready {
+                    if !state.readiness.network_ready {
                         open_uri("ms-settings:network-wifi");
                     }
                 } else if state.ui.just_paired_phone().is_some() {
@@ -297,7 +384,7 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 // SAFETY: `ptr` was allocated with `Box::into_raw` and is freed once here.
                 let state = unsafe { Box::from_raw(ptr) };
-                state.ui.set_qr_pairing_active(false);
+                state.ui.deactivate_qr_pairing();
                 // SAFETY: clears `GWLP_USERDATA` after freeing `WindowState`.
                 unsafe {
                     SetWindowLongPtrW(
@@ -407,13 +494,15 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
     };
     fill_rect_color(hdc, full, COL_BASE);
 
-    let font_regular = create_ui_font(-14, false, false);
-    let font_bold = create_ui_font(-15, true, false);
-    let font_small = create_ui_font(-12, false, false);
-    let font_mono = create_ui_font(-13, false, true);
+    let WindowFonts {
+        regular: font_regular,
+        bold: font_bold,
+        small: font_small,
+        mono: font_mono,
+    } = &state.fonts;
 
     // 1. Readiness Strip (Top)
-    let ready = readiness();
+    let ready = &state.readiness;
     let mic_pill = RECT {
         left: 20,
         top: 16,
@@ -435,7 +524,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
         } else {
             COL_PEACH
         },
-        font_small,
+        *font_small,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
@@ -455,7 +544,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
         } else {
             COL_PEACH
         },
-        font_small,
+        *font_small,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
@@ -472,7 +561,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             &format!("Connected to {phone} — speak to test"),
             title_r,
             COL_TEXT,
-            font_bold,
+            *font_bold,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -508,7 +597,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             "Select omamic Microphone in Discord, Meet, or OBS.",
             hint_r,
             COL_SUBTEXT0,
-            font_regular,
+            *font_regular,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -528,7 +617,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             } else {
                 COL_TEXT
             },
-            font_small,
+            *font_small,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -539,7 +628,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             "Done",
             btn_done,
             COL_BASE,
-            font_bold,
+            *font_bold,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     } else {
@@ -555,13 +644,15 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             "Scan with omamic on your phone",
             title_r,
             COL_TEXT,
-            font_bold,
+            *font_bold,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        if let Some(uri) = state.ui.pairing_uri()
-            && let Ok(code) = QrCode::new(uri.as_bytes())
-        {
+        let code = state
+            .ui
+            .pairing_uri()
+            .and_then(|uri| QrCode::new(uri.as_bytes()).ok());
+        if let Some(code) = code {
             let width = code.width() as i32;
             let quiet = 2;
             let card_size = 196;
@@ -598,6 +689,24 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             }
             // SAFETY: deletes `dark_brush`.
             unsafe { DeleteObject(dark_brush.cast()) };
+        } else {
+            // No URI yet, or a URI too long for a QR symbol: say so instead
+            // of leaving an empty card.
+            let card = RECT {
+                left: 48,
+                top: 90,
+                right: CLIENT_W - 48,
+                bottom: 286,
+            };
+            draw_round_box(hdc, card, COL_MANTLE, COL_SURFACE0, 12);
+            draw_text(
+                hdc,
+                "QR unavailable — enter IP manually",
+                card,
+                COL_SUBTEXT0,
+                *font_regular,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
         }
 
         let ep_text = state
@@ -615,7 +724,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             &ep_text,
             ep_r,
             COL_MAUVE,
-            font_mono,
+            *font_mono,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -630,24 +739,17 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             "Auto-approves while this window is open",
             sub_r,
             COL_SUBTEXT0,
-            font_small,
+            *font_small,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     }
 
-    // SAFETY: deletes `font_regular`.
-    unsafe { DeleteObject(font_regular.cast()) };
-    // SAFETY: deletes `font_bold`.
-    unsafe { DeleteObject(font_bold.cast()) };
-    // SAFETY: deletes `font_small`.
-    unsafe { DeleteObject(font_small.cast()) };
-    // SAFETY: deletes `font_mono`.
-    unsafe { DeleteObject(font_mono.cast()) };
     let _ = DT_LEFT;
     let _ = HBRUSH::default();
 }
 
-/// Attempts to set `omamic Microphone` as the default Windows capture device via `IPolicyConfig`.
+/// Attempts to set the VB-CABLE capture endpoint as the default Windows
+/// microphone, so calling apps pick up what the phone sends without setup.
 fn set_default_omamic_mic() -> bool {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
@@ -656,9 +758,29 @@ fn set_default_omamic_mic() -> bool {
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, STGM_READ,
     };
     use windows::core::{GUID, HRESULT, PCWSTR};
+
+    /// Frees the COM apartment this thread initialized, and nothing when COM
+    /// was already initialized by someone else.
+    struct ComGuard(bool);
+    impl ComGuard {
+        fn init() -> Self {
+            // SAFETY: initializes COM on the calling UI thread.
+            Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: only the call that initialized the apartment
+                // uninitializes it.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     #[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
     unsafe trait IPolicyConfig: windows::core::IUnknown {
@@ -706,10 +828,9 @@ fn set_default_omamic_mic() -> bool {
     const CLSID_POLICY_CONFIG_CLIENT: GUID =
         GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-    // SAFETY: initializes COM on the calling UI thread if not already initialized.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard::init();
 
-    // SAFETY: enumerates active capture endpoints to locate `omamic Microphone`.
+    // SAFETY: enumerates active capture endpoints to locate VB-CABLE.
     let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
     else {
@@ -739,17 +860,33 @@ fn set_default_omamic_mic() -> bool {
         let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
             continue;
         };
-        // SAFETY: converts PROPVARIANT to PWSTR.
+        // SAFETY: converts PROPVARIANT to an owned PWSTR.
         let Ok(name_pwstr) = (unsafe { PropVariantToStringAlloc(&prop) }) else {
             continue;
         };
-        // SAFETY: reads UTF-16 string from `name_pwstr`.
+        // SAFETY: reads the UTF-16 string, then frees the allocated copy.
         let name = unsafe { name_pwstr.to_string() }.unwrap_or_default();
-        if name.to_ascii_lowercase().contains("omamic")
-            // SAFETY: retrieves endpoint ID string.
-            && let Ok(id) = (unsafe { device.GetId() })
+        // SAFETY: the buffer came from PropVariantToStringAlloc, so we own it.
+        unsafe { CoTaskMemFree(Some(name_pwstr.0 as *const c_void)) };
+        // SAFETY: retrieves the endpoint id, also caller-owned.
+        let Ok(id) = (unsafe { device.GetId() }) else {
+            continue;
+        };
+        // SAFETY: reads the UTF-16 endpoint id before freeing it.
+        let id_text = unsafe { id.to_string() }.unwrap_or_default();
+        // SAFETY: the id buffer belongs to us after GetId.
+        unsafe { CoTaskMemFree(Some(id.0 as *const c_void)) };
+        // Name first so people can rename nothing: the devnode service is the
+        // authority, but a localized "CABLE Output" is cheap to trust.
+        if name.to_ascii_lowercase().contains("cable output")
+            || crate::audio::wasapi::is_cable_id(&id_text)
         {
-            target_id = Some(id);
+            target_id = Some(
+                id_text
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>(),
+            );
             break;
         }
     }
@@ -763,24 +900,13 @@ fn set_default_omamic_mic() -> bool {
     else {
         return false;
     };
+    let id = PCWSTR(id.as_ptr());
 
-    // SAFETY: sets `omamic Microphone` as default for Console role.
-    let c_ok = unsafe {
-        policy
-            .set_default_endpoint(PCWSTR(id.0), eConsole.0)
-            .is_ok()
-    };
-    // SAFETY: sets `omamic Microphone` as default for Multimedia role.
-    let m_ok = unsafe {
-        policy
-            .set_default_endpoint(PCWSTR(id.0), eMultimedia.0)
-            .is_ok()
-    };
-    // SAFETY: sets `omamic Microphone` as default for Communications role.
-    let k_ok = unsafe {
-        policy
-            .set_default_endpoint(PCWSTR(id.0), eCommunications.0)
-            .is_ok()
-    };
+    // SAFETY: sets the virtual mic as default for Console role.
+    let c_ok = unsafe { policy.set_default_endpoint(id, eConsole.0).is_ok() };
+    // SAFETY: sets the virtual mic as default for Multimedia role.
+    let m_ok = unsafe { policy.set_default_endpoint(id, eMultimedia.0).is_ok() };
+    // SAFETY: sets the virtual mic as default for Communications role.
+    let k_ok = unsafe { policy.set_default_endpoint(id, eCommunications.0).is_ok() };
     c_ok && m_ok && k_ok
 }

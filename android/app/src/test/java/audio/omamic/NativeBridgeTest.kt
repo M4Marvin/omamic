@@ -50,13 +50,13 @@ class NativeBridgeTest {
             }
             engine.shutdown()
             waiting.join(5_000)
-            assertTrue(released is Failure.Internal)
+            assertTrue(released is Failure.EngineClosed)
         }
     }
 
     @Test
     fun theAppReadsItsProtocolRulesFromTheEngine() {
-        assertEquals("1", PROTOCOL_VERSION)
+        assertEquals("2", PROTOCOL_VERSION)
         assertEquals(47165, defaultPort().toInt())
         assertEquals("omamic-aaaaaaaaaaaaaaaa.local", mdnsHost("a".repeat(64)))
         assertEquals("192.168.1.10:47165", manualEndpoint("192.168.1.10"))
@@ -67,7 +67,7 @@ class NativeBridgeTest {
     @Test
     fun aRustFailureArrivesAsItsKotlinException() {
         assertThrows(Failure.Internal::class.java) {
-            Pairing(registryPhone(registryCreate()), "0.0.0.0:47165", "", "Phone", false).close()
+            Pairing(registryPhone(registryCreate()), "0.0.0.0:47165", "", "Phone", false, null).close()
         }
     }
 }

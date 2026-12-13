@@ -1,3 +1,4 @@
+use crate::protocol::VERSION;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 pub const PAIRING_URL_PREFIX: &str = "https://omamic.m4marvin.com/pair#";
@@ -9,6 +10,7 @@ pub struct PairingUri {
     pub port: u16,
     pub fingerprint: String,
     pub name: String,
+    pub token: Option<String>,
 }
 
 impl PairingUri {
@@ -18,14 +20,18 @@ impl PairingUri {
 
     pub fn format(&self) -> Result<String, &'static str> {
         validate(self)?;
-        Ok(format!(
+        let mut out = format!(
             "{PAIRING_URL_PREFIX}v={}&ip={}&port={}&fp={}&name={}",
             self.version,
             self.ip,
             self.port,
             self.fingerprint.to_ascii_lowercase(),
             percent_encode(&self.name)
-        ))
+        );
+        if let Some(token) = &self.token {
+            out.push_str(&format!("&t={}", token.to_ascii_lowercase()));
+        }
+        Ok(out)
     }
 }
 
@@ -34,7 +40,7 @@ fn valid_ip(ip: Ipv4Addr) -> bool {
 }
 
 fn validate(uri: &PairingUri) -> Result<(), &'static str> {
-    if uri.version != 1 {
+    if uri.version != VERSION {
         return Err("unsupported pairing URI version");
     }
     if !valid_ip(uri.ip) {
@@ -51,6 +57,11 @@ fn validate(uri: &PairingUri) -> Result<(), &'static str> {
         || uri.name.chars().any(char::is_control)
     {
         return Err("invalid computer name");
+    }
+    if let Some(token) = &uri.token
+        && (token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("invalid pairing token");
     }
     Ok(())
 }
@@ -78,6 +89,7 @@ pub fn parse(raw: &str) -> Result<PairingUri, &'static str> {
     let mut port: Option<u16> = None;
     let mut fp: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut token: Option<String> = None;
 
     for pair in params.split('&') {
         if pair.is_empty() {
@@ -85,11 +97,42 @@ pub fn parse(raw: &str) -> Result<PairingUri, &'static str> {
         }
         let (key, val) = pair.split_once('=').ok_or("malformed parameter")?;
         match key {
-            "v" => version = Some(val.parse().map_err(|_| "invalid version")?),
-            "ip" => ip = Some(val.parse().map_err(|_| "invalid ip")?),
-            "port" => port = Some(val.parse().map_err(|_| "invalid port")?),
-            "fp" => fp = Some(val.to_ascii_lowercase()),
-            "name" => name = Some(percent_decode(val)?),
+            "v" => {
+                if version.is_some() {
+                    return Err("duplicate version");
+                }
+                version = Some(val.parse().map_err(|_| "invalid version")?);
+            }
+            "ip" => {
+                if ip.is_some() {
+                    return Err("duplicate ip");
+                }
+                ip = Some(val.parse().map_err(|_| "invalid ip")?);
+            }
+            "port" => {
+                if port.is_some() {
+                    return Err("duplicate port");
+                }
+                port = Some(val.parse().map_err(|_| "invalid port")?);
+            }
+            "fp" => {
+                if fp.is_some() {
+                    return Err("duplicate fingerprint");
+                }
+                fp = Some(val.to_ascii_lowercase());
+            }
+            "name" => {
+                if name.is_some() {
+                    return Err("duplicate name");
+                }
+                name = Some(percent_decode(val)?);
+            }
+            "t" => {
+                if token.is_some() {
+                    return Err("duplicate token");
+                }
+                token = Some(val.to_ascii_lowercase());
+            }
             _ => {}
         }
     }
@@ -100,6 +143,7 @@ pub fn parse(raw: &str) -> Result<PairingUri, &'static str> {
         port: port.ok_or("missing port")?,
         fingerprint: fp.ok_or("missing fingerprint")?,
         name: name.ok_or("missing name")?,
+        token,
     };
     validate(&parsed)?;
     Ok(parsed)
@@ -126,10 +170,6 @@ pub fn percent_decode(input: &str) -> Result<String, &'static str> {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
             b'%' => {
                 if i + 2 >= bytes.len() {
                     return Err("truncated percent escape");
@@ -165,17 +205,18 @@ mod tests {
     fn roundtrips_universal_https_and_custom_scheme_uris() {
         let fp = "0123456789abcdef".repeat(4);
         let original = PairingUri {
-            version: 1,
+            version: VERSION,
             ip: Ipv4Addr::new(192, 168, 1, 42),
             port: 47165,
             fingerprint: fp.clone(),
             name: "Marv's PC (Home)".into(),
+            token: None,
         };
         let encoded = original.format().unwrap();
         assert_eq!(
             encoded,
             format!(
-                "https://omamic.m4marvin.com/pair#v=1&ip=192.168.1.42&port=47165&fp={fp}&name=Marv%27s%20PC%20%28Home%29"
+                "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.42&port=47165&fp={fp}&name=Marv%27s%20PC%20%28Home%29"
             )
         );
         assert_eq!(parse(&encoded), Ok(original.clone()));
@@ -188,14 +229,16 @@ mod tests {
     fn rejects_invalid_and_tampered_pairing_uris() {
         let fp = "a".repeat(64);
         let valid = format!(
-            "https://omamic.m4marvin.com/pair#v=1&ip=192.168.1.10&port=47165&fp={fp}&name=Studio"
+            "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.10&port=47165&fp={fp}&name=Studio"
         );
         assert!(parse(&valid).is_ok());
+        // The superseded v1 wire format is rejected, not silently accepted.
+        assert!(parse(&valid.replace("v=2", "v=1")).is_err());
+        assert!(parse(&valid.replace("v=2", "v=3")).is_err());
 
         for bad in [
             "",
-            "https://evil.example/pair#v=1&ip=192.168.1.10&port=47165&fp=00&name=PC",
-            &valid.replace("v=1", "v=2"),
+            "https://evil.example/pair#v=2&ip=192.168.1.10&port=47165&fp=00&name=PC",
             &valid.replace("ip=192.168.1.10", "ip=0.0.0.0"),
             &valid.replace("ip=192.168.1.10", "ip=224.0.0.1"),
             &valid.replace("ip=192.168.1.10", "ip=255.255.255.255"),
@@ -203,9 +246,81 @@ mod tests {
             &valid.replace(&fp, "deadbeef"),
             &valid.replace("name=Studio", "name="),
             &valid.replace("name=Studio", "name=bad%0Aname"),
-            "https://omamic.m4marvin.com/pair#v=1&ip=192.168.1.10&port=47165&fp=zz",
+            "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.10&port=47165&fp=zz",
         ] {
             assert!(parse(bad).is_err(), "expected error for {bad}");
         }
+    }
+
+    #[test]
+    fn a_version_1_uri_is_rejected_now_that_the_wire_is_version_2() {
+        let fp = "a".repeat(64);
+        let legacy = format!(
+            "https://omamic.m4marvin.com/pair#v=1&ip=192.168.1.10&port=47165&fp={fp}&name=Studio"
+        );
+        assert!(parse(&legacy).is_err());
+        // Formatting is pinned to the current wire version too.
+        let uri = PairingUri {
+            version: 1,
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            port: 47165,
+            fingerprint: fp,
+            name: "Studio".into(),
+            token: None,
+        };
+        assert!(uri.format().is_err());
+    }
+
+    #[test]
+    fn pairing_uri_roundtrip_with_token() {
+        let uri = PairingUri {
+            version: VERSION,
+            ip: Ipv4Addr::new(192, 168, 1, 42),
+            port: 47165,
+            fingerprint: "a".repeat(64),
+            name: "Studio".into(),
+            token: Some("0123456789ABCDEF0123456789abcdef".into()),
+        };
+        let encoded = uri.format().unwrap();
+        assert!(encoded.contains("&t=0123456789abcdef0123456789abcdef"));
+        let parsed = parse(&encoded).unwrap();
+        assert_eq!(
+            parsed.token,
+            Some("0123456789abcdef0123456789abcdef".into())
+        );
+    }
+
+    #[test]
+    fn pairing_uri_rejects_duplicate_keys() {
+        let fp = "a".repeat(64);
+        let dup_fp = format!(
+            "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.10&port=47165&fp={fp}&fp={fp}&name=Studio"
+        );
+        assert!(parse(&dup_fp).is_err());
+        let dup_token = format!(
+            "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.10&port=47165&fp={fp}&name=Studio&t={}&t={}",
+            "0".repeat(32),
+            "1".repeat(32)
+        );
+        assert!(parse(&dup_token).is_err());
+    }
+
+    #[test]
+    fn pairing_uri_preserves_plus_in_name() {
+        let fp = "a".repeat(64);
+        let raw = format!(
+            "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.10&port=47165&fp={fp}&name=C++PC"
+        );
+        assert_eq!(parse(&raw).unwrap().name, "C++PC");
+        let uri = PairingUri {
+            version: VERSION,
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            port: 47165,
+            fingerprint: fp,
+            name: "C++PC".into(),
+            token: None,
+        };
+        assert!(uri.format().unwrap().contains("name=C%2B%2BPC"));
+        assert_eq!(parse(&uri.format().unwrap()).unwrap().name, "C++PC");
     }
 }

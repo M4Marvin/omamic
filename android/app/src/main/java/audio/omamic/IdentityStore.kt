@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import android.util.Log
 import audio.omamic.native.Identity
 import audio.omamic.native.SavedComputer
 import audio.omamic.native.registryCreate
@@ -37,28 +38,53 @@ internal class IdentityStore(
     private val file = AtomicFile(File(context.noBackupFilesDir, "identity.gcm"))
 
     private fun read(): ByteArray? {
-        if (!file.baseFile.exists()) return null
-        val bytes =
-            file.openRead().use {
-                require(it.channel.size() <= MAX_STORED) { "Invalid protected identity size" }
-                it.readBytes()
+        // A crash mid-write leaves only the .bak; openRead restores it.
+        if (!file.baseFile.exists() && !java.io.File(file.baseFile.path + ".bak").exists()) return null
+        return try {
+            val bytes =
+                file.openRead().use {
+                    require(it.channel.size() <= MAX_STORED) { "Invalid protected identity size" }
+                    it.readBytes()
+                }
+            require(bytes.size in IV_BYTES + TAG_BITS / 8 + 1..MAX_STORED) {
+                "Invalid protected identity"
             }
-        require(bytes.size in IV_BYTES + TAG_BITS / 8 + 1..MAX_STORED) {
-            "Invalid protected identity"
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                keyProvider(),
+                GCMParameterSpec(TAG_BITS, bytes.copyOfRange(0, IV_BYTES)),
+            )
+            cipher.doFinal(bytes.copyOfRange(IV_BYTES, bytes.size))
+        } catch (_: java.io.FileNotFoundException) {
+            null
+        } catch (e: Exception) {
+            // Truncated bytes, a bad GCM tag, or a rotated Keystore key must
+            // never crash launch: drop the file and let the core mint a new
+            // identity, so the phone re-pairs instead of boot-looping.
+            Log.e("OmamicStore", "corrupt or undecryptable identity.gcm; regenerating", e)
+            runCatching { file.delete() }
+                .onFailure { Log.w("OmamicStore", "could not delete damaged identity.gcm", it) }
+            null
         }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            keyProvider(),
-            GCMParameterSpec(TAG_BITS, bytes.copyOfRange(0, IV_BYTES)),
-        )
-        return cipher.doFinal(bytes.copyOfRange(IV_BYTES, bytes.size))
     }
 
     private fun write(registry: ByteArray) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
-        file.baseFile.writeBytes(cipher.iv + cipher.doFinal(registry))
+        val payload = cipher.iv + cipher.doFinal(registry)
+        // AtomicFile renames on finish, and the fsync makes the bytes durable:
+        // a crash can no longer leave a truncated identity that never decrypts.
+        val stream = file.startWrite()
+        try {
+            stream.write(payload)
+            stream.flush()
+            stream.fd.sync()
+            file.finishWrite(stream)
+        } catch (e: Exception) {
+            file.failWrite(stream)
+            throw e
+        }
     }
 
     private fun registry(): ByteArray =
@@ -73,7 +99,6 @@ internal class IdentityStore(
     fun remember(name: String, certificate: ByteArray, endpoint: String) =
         synchronized(monitor) {
             val created = registryRemember(registry(), name, certificate, endpoint)
-            println("REMEMBER result saved=" + `registrySaved`(created).size + " len=" + created.size)
             write(created)
         }
 
@@ -82,7 +107,6 @@ internal class IdentityStore(
 
     fun saved(): List<SavedComputer> {
         val r = readRaw() ?: return emptyList()
-        println("SAVED raw len=" + r.size + " parsed=" + registrySaved(r).size)
         return registrySaved(r)
     }
 

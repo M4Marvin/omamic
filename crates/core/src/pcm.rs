@@ -53,7 +53,14 @@ impl PcmConsumer {
 
     /// Discard currently queued samples. Call from the audio callback after a reset.
     pub fn clear(&mut self) {
-        if let Ok(queued) = self.0.read_chunk(self.0.slots()) {
+        loop {
+            let slots = self.0.slots();
+            if slots == 0 {
+                break;
+            }
+            let Ok(queued) = self.0.read_chunk(slots) else {
+                break;
+            };
             queued.commit_all();
         }
     }

@@ -97,6 +97,8 @@ struct Bridge {
     concealed: AtomicU64,
     buffer_us: AtomicU64,
     dropped_packets: AtomicU64,
+    push_errors: AtomicU64,
+    render_errors: AtomicU64,
 }
 
 struct Ends {
@@ -154,6 +156,8 @@ impl Bridge {
             concealed: AtomicU64::new(0),
             buffer_us: AtomicU64::new(0),
             dropped_packets: AtomicU64::new(0),
+            push_errors: AtomicU64::new(0),
+            render_errors: AtomicU64::new(0),
         });
         let ends = Ends {
             samples,
@@ -279,6 +283,12 @@ impl Audio {
     pub fn dropped_packets(&self) -> u64 {
         self.bridge.dropped_packets.load(Ordering::Relaxed)
     }
+    pub fn push_errors(&self) -> u64 {
+        self.bridge.push_errors.load(Ordering::Relaxed)
+    }
+    pub fn render_errors(&self) -> u64 {
+        self.bridge.render_errors.load(Ordering::Relaxed)
+    }
     pub fn info(&self) -> AudioInfo {
         self.device.info()
     }
@@ -370,7 +380,16 @@ unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, fram
     // SAFETY: render callbacks are serialized and are the only users of this field.
     let r = unsafe { &mut *b.render.get() };
     let mut released = false;
-    while let Ok(next) = r.installs.pop() {
+    while !r.installs.is_empty() {
+        // Retiring the current receiver must never drop it on this thread:
+        // if the retired ring is full, leave the install queued and wake the
+        // engine thread to drain it. This thread is the ring's only producer,
+        // so the non-full check makes the push below infallible.
+        if r.retired.is_full() {
+            released = true;
+            break;
+        }
+        let Ok(next) = r.installs.pop() else { break };
         if let Some(old) = std::mem::replace(&mut r.receiver, next) {
             let _ = r.retired.push(old);
             released = true;
@@ -383,17 +402,29 @@ unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, fram
         Some(receiver) => {
             receiver.set_render_quantum(frames as usize);
             while let Ok(packet) = r.packets.pop() {
-                let _ = receiver.push(&packet.data[..packet.len], packet.arrival);
+                if receiver
+                    .push(&packet.data[..packet.len], packet.arrival)
+                    .is_err()
+                {
+                    // Counted only; logging here would break the realtime contract.
+                    b.push_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         None => while r.packets.pop().is_ok() {},
     }
     for frame in out.as_chunks_mut::<2>().0 {
         if r.offset == CHUNK {
-            let rendered = r
-                .receiver
-                .as_deref_mut()
-                .is_some_and(|receiver| receiver.render(now, &mut r.pcm).is_ok());
+            let rendered = match r.receiver.as_deref_mut() {
+                Some(receiver) => match receiver.render(now, &mut r.pcm) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        b.render_errors.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                },
+                None => false,
+            };
             if rendered {
                 r.level.process::<2>(&mut r.pcm, gain);
             } else {
@@ -530,6 +561,58 @@ mod tests {
         assert!(next.gap && next.len == burst.len());
         capture();
         assert!(!ends.capture().unwrap().gap);
+    }
+
+    #[test]
+    fn render_defers_install_when_retired_is_full() {
+        let (mut bridge, mut ends) = Bridge::try_new().unwrap();
+        bridge.active.store(true, Ordering::Release);
+        let config = Config {
+            stream: Stream::Playback,
+            epoch: NonZeroU32::MIN,
+        };
+        ends.installs
+            .push(Some(Box::new(Receiver::try_new(config).unwrap())))
+            .unwrap();
+        let installs_is_empty = |bridge: &Bridge| {
+            // SAFETY: no callback is running while the test inspects the bridge.
+            unsafe { (*bridge.render.get()).installs.is_empty() }
+        };
+        let mut out = [0.0f32; 288 * 2];
+        render(&mut bridge, &mut out);
+        // Fill the retired ring right up (its capacity is an implementation detail).
+        let mut filled = 0;
+        {
+            // SAFETY: the live bridge has exclusive callback access in this test.
+            let r = unsafe { &mut *bridge.render.get() };
+            while r
+                .retired
+                .push(Box::new(Receiver::try_new(config).unwrap()))
+                .is_ok()
+            {
+                filled += 1;
+            }
+            assert!(r.retired.is_full());
+            assert!(r.receiver.is_some());
+        }
+        assert!(filled > 0);
+        ends.installs
+            .push(Some(Box::new(Receiver::try_new(config).unwrap())))
+            .unwrap();
+        render(&mut bridge, &mut out);
+        // The pending install stays queued and the current receiver is not
+        // dropped on the render path: the ring still holds exactly the fillers.
+        assert!(!installs_is_empty(&bridge));
+        let mut drained = 0;
+        while ends.retired.pop().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, filled);
+        // Drained, the next callback installs the queued receiver and
+        // retires the previous one to the (engine-side) consumer.
+        render(&mut bridge, &mut out);
+        assert!(installs_is_empty(&bridge));
+        assert!(ends.retired.pop().is_ok());
     }
 
     #[test]

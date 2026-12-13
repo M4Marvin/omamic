@@ -210,19 +210,7 @@ async fn listen(
     let device_id =
         omamic_core::session::fingerprint(&identity.lock().unwrap().certificate).to_string();
     let local_port = endpoint.local_addr()?.port();
-    let lan_ip = detect_lan_ipv4();
-    let uri = omamic_core::pairing_uri::PairingUri {
-        version: 1,
-        ip: lan_ip,
-        port: local_port,
-        fingerprint: device_id.clone(),
-        name: service_name.clone(),
-    };
-    if let Ok(formatted) = uri.format() {
-        ports
-            .ui
-            .set_pairing_info(formatted, format!("{lan_ip}:{local_port}"));
-    }
+    refresh_pairing_uri(&ports.ui, &service_name, &device_id, local_port);
     let bind_addr = identity.lock().unwrap().bind;
     let mut power_rx = ports.ui.take_power_rx();
     let mut discovery =
@@ -256,7 +244,7 @@ async fn listen(
                         let mut backoff = Duration::from_millis(100);
                         let mut rebound = false;
                         for _ in 0..5 {
-                            match std::net::UdpSocket::bind(bind_addr) {
+                            match omamic_core::transport::bind_udp(bind_addr) {
                                 Ok(sock) => {
                                     if let Err(err) = endpoint.rebind(sock) {
                                         warning!("UDP socket rebind failed: {err}");
@@ -273,6 +261,9 @@ async fn listen(
                             backoff *= 2;
                         }
                         if rebound {
+                            // DHCP may have handed out a new lease while the
+                            // machine slept; the QR code must point at it.
+                            refresh_pairing_uri(&ports.lock().await.ui, &service_name, &device_id, local_port);
                             drop(discovery.take());
                             match crate::discovery::Publisher::start(
                                 &service_name,
@@ -518,6 +509,7 @@ async fn pair(
         id,
         name,
         commitment,
+        token,
     } = request.message
     else {
         return Err("not a pairing request".into());
@@ -525,19 +517,29 @@ async fn pair(
     if id == DeviceId::default() {
         return Err("invalid pairing request".into());
     }
+    // A valid QR token is checked first: it is only spent once the pairing
+    // commits, so a failed handshake leaves the person's code usable.
+    let has_valid_qr = token.as_deref().is_some_and(|t| ui.matches_qr_token(t));
     let _permit = hub.begin_pairing()?;
     let (nonce, phone_nonce) = exchange_nonces(control, request_id, commitment).await?;
     let who = format!("\"{name}\" ({})", phone_id(&cert));
     info!("{who} asks to pair from {}", c.remote_address().ip());
-    let code =
-        omamic_core::session::verification_code(&cert, &hub.certificate(), &phone_nonce, &nonce);
+    // 65,536 SHA-256 rounds must not stall the QUIC/audio event loop.
+    let code = {
+        let (cert, desktop, phone_nonce) = (cert.clone(), hub.certificate(), phone_nonce);
+        tokio::task::spawn_blocking(move || {
+            omamic_core::session::verification_code(&cert, &desktop, &phone_nonce, &nonce)
+        })
+        .await?
+    };
     let replaces = if hub.trusted(&cert) {
         None
     } else {
         hub.replacement()
     };
-    // Trusted mode and active QR pairing window auto-approve without a 60s popup.
-    let allowed = if hub.trusted_mode() || ui.qr_pairing_active() {
+    // A matching, unexpired, unspent QR token auto-approves; anything else —
+    // including a stranger while the QR window is open — needs the prompt.
+    let allowed = if hub.trusted_mode() || has_valid_qr {
         info!("{who} paired automatically");
         Some(Answer::Allowed)
     } else {
@@ -558,8 +560,64 @@ async fn pair(
         info!("{who} cancelled pairing");
         return Err("pairing cancelled".into());
     }
+    let evicted = replaces.as_ref().map(|(_, name, _)| name.clone());
     let replaced = replaces.map(|(cert, ..)| cert);
-    let outcome = settle(hub, &cert, &name, &who, replaced, allowed).await;
+    // Two-phase commit: the phone compares the code and confirms before any
+    // trust is persisted, so a cancel at Confirming never pins the phone.
+    let outcome = match allowed {
+        Some(Answer::Allowed) => {
+            control
+                .write(&Record::new(
+                    request_id,
+                    Message::PairResult {
+                        id,
+                        outcome: PairOutcome::Accepted,
+                    },
+                ))
+                .await?;
+            let confirmed =
+                tokio::time::timeout(omamic_core::protocol::APPROVAL_WINDOW, control.read()).await;
+            let confirmed = match confirmed {
+                Ok(reply) => phone_confirmed(&reply, id, request_id),
+                Err(_) => false,
+            };
+            if !confirmed {
+                info!("pairing not confirmed by the phone; not saving {who}");
+                let _ = control
+                    .write(&Record::new(
+                        request_id,
+                        Message::PairResult {
+                            id,
+                            outcome: PairOutcome::Declined,
+                        },
+                    ))
+                    .await;
+                control.send.finish().ok();
+                let _ = tokio::time::timeout(Duration::from_secs(2), control.send.stopped()).await;
+                return Err("pairing not confirmed".into());
+            }
+            match hub.approve(&cert, &name, replaced).await {
+                Ok(()) => {
+                    if has_valid_qr && let Some(evicted) = &evicted {
+                        warning!(
+                            "trust store full (16); QR pairing evicted oldest phone \"{evicted}\""
+                        );
+                    }
+                    // Trust is durable now, so the single-use code is spent.
+                    if has_valid_qr && let Some(presented) = token.as_deref() {
+                        ui.consume_qr_token(presented);
+                    }
+                    info!("paired {who}");
+                    PairOutcome::Accepted
+                }
+                Err(error) => {
+                    warning!("could not save approved phone \"{name}\": {error}");
+                    PairOutcome::Cancelled
+                }
+            }
+        }
+        other => declined(&who, replaced, other),
+    };
     control
         .write(&Record::new(
             request_id,
@@ -577,6 +635,27 @@ async fn pair(
     }
 }
 
+/// Points the pairing URI and the shown endpoint at the current LAN address.
+fn refresh_pairing_uri(
+    ui: &crate::ui_state::UiState,
+    service_name: &str,
+    device_id: &str,
+    port: u16,
+) {
+    let lan_ip = detect_lan_ipv4();
+    let uri = omamic_core::pairing_uri::PairingUri {
+        version: omamic_core::protocol::VERSION,
+        ip: lan_ip,
+        port,
+        fingerprint: device_id.to_string(),
+        name: service_name.to_string(),
+        token: None,
+    };
+    if let Ok(formatted) = uri.format() {
+        ui.set_pairing_info(formatted, format!("{lan_ip}:{port}"));
+    }
+}
+
 fn detect_lan_ipv4() -> std::net::Ipv4Addr {
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
         && sock.connect("1.1.1.1:80").is_ok()
@@ -588,16 +667,33 @@ fn detect_lan_ipv4() -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::LOCALHOST
 }
 
-/// Saves the phone if the person allowed it. `replaced` is the phone it
-/// takes the place of when every slot is in use.
-async fn settle(
-    hub: &Arc<Hub>,
-    cert: &[u8],
-    name: &str,
-    who: &str,
-    replaced: Option<Vec<u8>>,
-    answer: Option<Answer>,
-) -> PairOutcome {
+/// Whether the phone compared the code and accepted. A cancel, a timeout,
+/// a closed stream or a confirm for another device all mean "not confirmed",
+/// and trust is then never persisted.
+fn phone_confirmed(
+    reply: &std::result::Result<Record, transport::Error>,
+    id: omamic_core::protocol::DeviceId,
+    expected_request: u32,
+) -> bool {
+    // A confirm must answer this pairing stream's request, not a stale one.
+    matches!(
+        reply,
+        Ok(Record {
+            request_id,
+            message:
+                Message::PairConfirm {
+                    id: confirm_id,
+                    accepted: true,
+                },
+            ..
+        }) if *confirm_id == id && *request_id == expected_request && *request_id != 0
+    )
+}
+
+/// The outcome when a person did not allow the pairing. `replaced` is the
+/// phone it would take the place of when every slot is in use; trust is only
+/// persisted by the caller, after the phone confirms the code.
+fn declined(who: &str, replaced: Option<Vec<u8>>, answer: Option<Answer>) -> PairOutcome {
     let refused = if replaced.is_some() {
         PairOutcome::Full
     } else {
@@ -616,16 +712,8 @@ async fn settle(
             info!("declined {who}");
             refused
         }
-        Some(Answer::Allowed) => match hub.approve(cert, name, replaced).await {
-            Ok(()) => {
-                info!("paired {who}");
-                PairOutcome::Accepted
-            }
-            Err(error) => {
-                warning!("could not save approved phone \"{name}\": {error}");
-                PairOutcome::Cancelled
-            }
-        },
+        // Trust is committed by the caller after the phone confirms the code.
+        Some(Answer::Allowed) => PairOutcome::Accepted,
     }
 }
 
@@ -762,6 +850,38 @@ pub fn open_capture(ports: &Ports, route: Route) -> Pending<Option<CaptureRoute>
 pub fn install_capture(ports: &mut Ports, route: Route, next: CaptureRoute) {
     ports.capture = Some(next);
     ports.route = route;
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::phone_confirmed;
+    use omamic_core::protocol::{DeviceId, Message, Record};
+
+    fn reply(id: DeviceId, accepted: bool) -> std::result::Result<Record, super::transport::Error> {
+        Ok(Record::new(1, Message::PairConfirm { id, accepted }))
+    }
+
+    fn wrong_request(accepted: bool) -> std::result::Result<Record, super::transport::Error> {
+        Ok(Record::new(
+            2,
+            Message::PairConfirm {
+                id: DeviceId([7; 16]),
+                accepted,
+            },
+        ))
+    }
+
+    #[test]
+    fn only_a_matching_accept_confirms_the_pairing() {
+        let id = DeviceId([7; 16]);
+        assert!(phone_confirmed(&reply(id, true), id, 1));
+        // A phone that cancelled at Confirming must not get trust persisted.
+        assert!(!phone_confirmed(&reply(id, false), id, 1));
+        assert!(!phone_confirmed(&reply(DeviceId([8; 16]), true), id, 1));
+        assert!(!phone_confirmed(&Err("connection closed".into()), id, 1));
+        // A confirm for another request (or a stale one) is ignored.
+        assert!(!phone_confirmed(&wrong_request(true), id, 1));
+    }
 }
 
 #[cfg(test)]

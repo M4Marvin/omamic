@@ -26,8 +26,7 @@ fn endpoint(
 ) -> Result<quinn::Endpoint> {
     let mut config = quinn::EndpointConfig::default();
     config.supported_versions(vec![1]);
-    let socket = std::net::UdpSocket::bind(address)?;
-    mark_media_socket(&socket);
+    let socket = bind_udp(address)?;
     Ok(quinn::Endpoint::new(
         config,
         server,
@@ -36,22 +35,67 @@ fn endpoint(
     )?)
 }
 
+/// Binds a media UDP socket: dual-stack for IPv6 wildcards, DSCP EF for the
+/// Wi-Fi voice queue, and non-blocking for the async runtime.
+pub fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let is_ipv6 = address.is_ipv6();
+    let socket = bind(address)?;
+    mark_media_socket(&socket, is_ipv6);
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Binds the listening socket. An IPv6 wildcard is explicitly dual-stack so
+/// IPv4 phones reach the same listener, and a host that refuses dual-stack
+/// still gets an IPv4 listener rather than no listener at all.
+fn bind(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let bind_with = |address: std::net::SocketAddr| -> std::io::Result<std::net::UdpSocket> {
+        let domain = if address.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        if address.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+        socket.bind(&address.into())?;
+        Ok(socket.into())
+    };
+    match bind_with(address) {
+        Ok(socket) => Ok(socket),
+        Err(error) if address.is_ipv6() && address.ip().is_unspecified() => {
+            let v4 = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, address.port()));
+            bind_with(v4).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Asks the network for the Wi-Fi voice queue. Consumer APs may ignore or
 /// remark it; where it is honored, audio contends less with bulk traffic.
 /// Windows ignores IP_TOS from user space, so it is skipped there. Best
 /// effort: a failure only means ordinary best-effort treatment.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn mark_media_socket(socket: &std::net::UdpSocket) {
+fn mark_media_socket(socket: &std::net::UdpSocket, is_ipv6: bool) {
     use std::os::fd::AsRawFd;
-    // DSCP EF (46) in the six leftmost bits of the TOS field.
+    // DSCP EF (46) in the six leftmost bits of the traffic-class field.
     const DSCP_EF: libc::c_int = 46 << 2;
     let value = DSCP_EF;
+    // IP_TOS returns ENOPROTOOPT on an AF_INET6 socket; the dual-stack
+    // listener carries its QoS in IPV6_TCLASS instead.
+    let (level, option) = if is_ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_TOS)
+    };
     // SAFETY: a constant option on a socket this call does not otherwise use.
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_TOS,
+            level,
+            option,
             std::ptr::from_ref(&value).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
@@ -59,7 +103,7 @@ fn mark_media_socket(socket: &std::net::UdpSocket) {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn mark_media_socket(_: &std::net::UdpSocket) {}
+fn mark_media_socket(_: &std::net::UdpSocket, _: bool) {}
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -94,16 +138,17 @@ fn limits() -> Arc<quinn::TransportConfig> {
 /// and the expiry of a self-signed certificate says nothing about whether it
 /// is the pinned one. Signature possession is still verified by the
 /// handshake itself.
-fn clock_drift(error: &rustls::Error) -> bool {
-    matches!(
-        error,
-        rustls::Error::InvalidCertificate(
-            CertificateError::Expired
-                | CertificateError::ExpiredContext { .. }
-                | CertificateError::NotValidYet
-                | CertificateError::NotValidYetContext { .. }
-        )
-    )
+fn clamped_clock_time(error: &rustls::Error) -> Option<UnixTime> {
+    match error {
+        rustls::Error::InvalidCertificate(CertificateError::ExpiredContext {
+            not_after, ..
+        }) => Some(*not_after),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidYetContext {
+            not_before,
+            ..
+        }) => Some(*not_before),
+        _ => None,
+    }
 }
 
 /// Accepts any single self-signed phone certificate and requires TLS proof of
@@ -122,7 +167,7 @@ impl ClientCertVerifier for PhoneVerifier {
         chain: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
-        if !chain.is_empty() {
+        if !chain.is_empty() || cert.len() > 4096 {
             return Err(rustls::Error::General("unauthorized phone".into()));
         }
         let mut roots = RootCertStore::empty();
@@ -134,7 +179,12 @@ impl ClientCertVerifier for PhoneVerifier {
         .build()
         .map_err(|e| rustls::Error::General(e.to_string()))?;
         match verifier.verify_client_cert(cert, chain, now) {
-            Err(error) if clock_drift(&error) => Ok(ClientCertVerified::assertion()),
+            Err(error) => match clamped_clock_time(&error) {
+                Some(clamped) if clamped != now => {
+                    verifier.verify_client_cert(cert, chain, clamped)
+                }
+                _ => Err(error),
+            },
             result => result,
         }
     }
@@ -204,7 +254,12 @@ impl ServerCertVerifier for ProvisionalDesktopVerifier {
         .build()
         .map_err(|e| rustls::Error::General(e.to_string()))?;
         match verifier.verify_server_cert(cert, chain, name, ocsp, now) {
-            Err(error) if clock_drift(&error) => Ok(ServerCertVerified::assertion()),
+            Err(error) => match clamped_clock_time(&error) {
+                Some(clamped) if clamped != now => {
+                    verifier.verify_server_cert(cert, chain, name, ocsp, clamped)
+                }
+                _ => Err(error),
+            },
             result => result,
         }
     }
@@ -330,6 +385,7 @@ pub struct Control {
     input: Box<[u8]>,
     filled: usize,
     started: Option<tokio::time::Instant>,
+    poisoned: bool,
 }
 impl Control {
     pub fn new((send, recv): (quinn::SendStream, quinn::RecvStream)) -> Self {
@@ -341,12 +397,30 @@ impl Control {
             input: vec![0; MAX_CONTROL + 4].into_boxed_slice(),
             filled: 0,
             started: None,
+            poisoned: false,
         }
     }
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.filled = 0;
+        self.started = None;
+    }
     pub async fn write(&mut self, record: &Record) -> Result<()> {
+        if self.poisoned {
+            return Err("control stream poisoned".into());
+        }
         let bytes = record.encode()?;
-        tokio::time::timeout(Duration::from_secs(5), self.send.write_all(&bytes)).await??;
-        Ok(())
+        match tokio::time::timeout(Duration::from_secs(5), self.send.write_all(&bytes)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.poison();
+                Err(error.into())
+            }
+            Err(elapsed) => {
+                self.poison();
+                Err(elapsed.into())
+            }
+        }
     }
     pub async fn read(&mut self) -> Result<Record> {
         // The first record is the handshake/RPC that establishes the session.
@@ -364,12 +438,16 @@ impl Control {
             .await
     }
     async fn read_before(&mut self, first_byte: Option<tokio::time::Instant>) -> Result<Record> {
+        if self.poisoned {
+            return Err("control stream poisoned".into());
+        }
         // Preserve partial input across select! cancellation (read_exact would
         // otherwise lose partial framing when media/destination demand wins).
         self.fill_to(4, first_byte).await?;
         let size =
             u32::from_be_bytes(self.input[..4].try_into().expect("four-byte prefix")) as usize;
         if size == 0 || size > MAX_CONTROL {
+            self.poison();
             return Err("control length".into());
         }
         self.fill_to(size + 4, first_byte).await?;
@@ -379,9 +457,16 @@ impl Control {
         }
         self.count += 1;
         if self.count > 32 {
+            self.poison();
             return Err("control rate".into());
         }
-        let record = Record::decode(&self.input[4..size + 4])?;
+        let record = match Record::decode(&self.input[4..size + 4]) {
+            Ok(record) => record,
+            Err(error) => {
+                self.poison();
+                return Err(error.into());
+            }
+        };
         self.filled = 0;
         self.started = None;
         Ok(record)
@@ -392,15 +477,38 @@ impl Control {
         first_byte: Option<tokio::time::Instant>,
     ) -> Result<()> {
         while self.filled < end {
+            let record_deadline = self.started.map(|started| started + CONTROL_READ_TIMEOUT);
+            let effective = match (record_deadline, first_byte) {
+                (Some(record_deadline), Some(explicit)) => Some(record_deadline.min(explicit)),
+                (Some(record_deadline), None) => Some(record_deadline),
+                (None, Some(explicit)) => Some(explicit),
+                (None, None) => None,
+            };
             let read = self.recv.read(&mut self.input[self.filled..end]);
-            let n = if let Some(started) = self.started {
-                tokio::time::timeout_at(started + CONTROL_READ_TIMEOUT, read).await??
-            } else if let Some(deadline) = first_byte {
-                tokio::time::timeout_at(deadline, read).await??
+            let outcome = if let Some(deadline) = effective {
+                tokio::time::timeout_at(deadline, read).await
             } else {
-                read.await?
-            }
-            .ok_or("control closed")?;
+                Ok(read.await)
+            };
+            let n = match outcome {
+                Err(elapsed) => {
+                    // A record that stalled mid-frame can never be reframed
+                    // and would keep expiring against its old timestamp.
+                    if self.started.is_some() {
+                        self.poison();
+                    }
+                    return Err(elapsed.into());
+                }
+                Ok(Err(error)) => {
+                    self.poison();
+                    return Err(error.into());
+                }
+                Ok(Ok(None)) => {
+                    self.poison();
+                    return Err("control closed".into());
+                }
+                Ok(Ok(Some(n))) => n,
+            };
             self.started.get_or_insert_with(tokio::time::Instant::now);
             self.filled += n;
         }
@@ -426,6 +534,7 @@ struct MediaSlot {
 pub struct MediaSender {
     slots: [MediaSlot; MEDIA_SLOTS],
     dropped: u64,
+    oversized: u64,
 }
 impl Default for MediaSender {
     fn default() -> Self {
@@ -438,6 +547,7 @@ impl Default for MediaSender {
                 }
             }),
             dropped: 0,
+            oversized: 0,
         }
     }
 }
@@ -447,6 +557,11 @@ impl MediaSender {
         self.dropped
     }
 
+    /// Packets dropped for exceeding the path datagram limit.
+    pub fn oversized(&self) -> u64 {
+        self.oversized
+    }
+
     pub async fn send(&mut self, connection: &quinn::Connection, packet: &[u8]) -> Result<bool> {
         if packet.len()
             > connection
@@ -454,7 +569,11 @@ impl MediaSender {
                 .unwrap_or(0)
                 .min(MAX_DATAGRAM)
         {
-            return Err("path datagram limit".into());
+            // Oversize for the current path is congestion, not a fatal
+            // transport error: drop the frame and let encoder.adapt react.
+            self.dropped = self.dropped.saturating_add(1);
+            self.oversized = self.oversized.saturating_add(1);
+            return Ok(false);
         }
         // Capture callbacks can contain several codec frames. On a single-thread
         // runtime the connection driver cannot drain the first slots until we
@@ -479,5 +598,57 @@ impl MediaSender {
         let bytes = bytes::Bytes::from_owner(SlotBuffer(slot.buffer.clone())).slice(..packet.len());
         connection.send_datagram(bytes)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wildcard_listener_also_answers_ipv4() {
+        let socket = bind_udp("[::]:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let phone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A dual-stack listener accepts an IPv4 datagram; the reply proves the
+        // peer address maps back to the sending socket.
+        phone
+            .send_to(b"omamic", ("127.0.0.1", port))
+            .expect("ipv4 reachable through the ipv6 wildcard");
+        let mut buffer = [0u8; 16];
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (read, peer) = socket.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..read], b"omamic");
+        socket.send_to(b"pong", peer).unwrap();
+        phone
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let read = phone.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..read], b"pong");
+    }
+
+    #[test]
+    fn phone_verifier_rejects_oversized_cert_over_4096_bytes() {
+        let cert = CertificateDer::from(vec![0u8; 4097]);
+        let result = PhoneVerifier.verify_client_cert(&cert, &[], UnixTime::now());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn provisional_verifier_rejects_expired_cert_with_wrong_san() {
+        let mut params = rcgen::CertificateParams::new(vec!["omamic.local".into()]).unwrap();
+        params.not_after = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().clone();
+        let name = ServerName::try_from("other.local").unwrap();
+        let result =
+            ProvisionalDesktopVerifier.verify_server_cert(&der, &[], &name, &[], UnixTime::now());
+        assert!(
+            result.is_err(),
+            "wrong SAN must fail even after clock clamp"
+        );
     }
 }

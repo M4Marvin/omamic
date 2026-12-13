@@ -147,6 +147,73 @@ async fn open_session(control: &mut Control) -> Result<Message> {
     rpc(control, 1, Message::GetState {}).await
 }
 
+async fn control_pair() -> Result<(
+    (quinn::Connection, Control),
+    (
+        quinn::Connection,
+        tokio::task::JoinHandle<
+            std::result::Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>,
+        >,
+    ),
+)> {
+    let (cert, key) = identity();
+    let (phone, phone_key) = identity();
+    let server = transport::server_endpoint(
+        transport::server(cert.clone(), key)?,
+        "127.0.0.1:0".parse()?,
+    )?;
+    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client(cert, phone, phone_key)?);
+    let addr = server.local_addr()?;
+    let (incoming, outgoing) = tokio::join!(
+        async { server.accept().await.unwrap().await },
+        client.connect(addr, "omamic.local")?
+    );
+    let incoming = incoming?;
+    let outgoing = outgoing?;
+    let client_control = Control::new(outgoing.open_bi().await?);
+    // An opened-but-idle stream is invisible to accept_bi until the first
+    // data arrives, so accepting eagerly here deadlocks against the test's
+    // first write. Spawn the accept; tests await it after writing.
+    let incoming_for_accept = incoming.clone();
+    let server_accept = tokio::spawn(async move { incoming_for_accept.accept_bi().await });
+    Ok(((outgoing, client_control), (incoming, server_accept)))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_read_with_timeout_caps_after_first_byte() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.send.write_all(&[0]).await?;
+    let mut server_control = Control::new(server_accept.await??);
+    let start = std::time::Instant::now();
+    let result = server_control
+        .read_with_timeout(Duration::from_millis(80))
+        .await;
+    assert!(result.is_err(), "stalled record must time out");
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "took {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_poisoned_after_bad_length_does_not_replay() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.send.write_all(&u32::MAX.to_be_bytes()).await?;
+    let mut server_control = Control::new(server_accept.await??);
+    assert!(server_control.read().await.is_err());
+    let error = server_control.read().await.unwrap_err();
+    assert!(
+        error.to_string().contains("poisoned"),
+        "second read must fail as poisoned, got: {error}"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn secure_duplex_pairing_pinning_and_busy() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), exercise()).await?
@@ -181,6 +248,9 @@ fn listen(
     tokio::spawn(async move {
         let mut workers = tokio::task::JoinSet::new();
         while let Some(incoming) = server.accept().await {
+            while let Some(res) = workers.try_join_next() {
+                res.expect("worker panicked");
+            }
             if workers.len() >= 4 {
                 incoming.refuse();
                 continue;
@@ -211,7 +281,9 @@ fn listen(
                     c.close(1u8.into(), b"fixture error");
                 }
             });
-            while workers.try_join_next().is_some() {}
+            while let Some(res) = workers.try_join_next() {
+                res.expect("worker panicked");
+            }
         }
         workers.shutdown().await;
     })

@@ -27,18 +27,24 @@ import audio.omamic.native.Settings
  * decision comes from the core; the engine lives there too.
  */
 class SessionService : Service() {
+    private val controller get() = application.sessionController()
     private lateinit var audio: AudioManager
     private lateinit var wake: PowerManager.WakeLock
     // Wi-Fi power save delivers incoming audio in ~100 ms beacon bursts.
     private lateinit var wifiLocks: List<WifiManager.WifiLock>
     private var foreground = false
+    private var stopFallback: Runnable? = null
     private var foregroundTypes = 0
     private var desktop = ""
 
     private val devices =
         object : AudioDeviceCallback() {
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-                SessionViewModel.instance?.onDevicesRemoved(removed.map { it.id })
+                controller.onAudioDevicesChanged()
+            }
+
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
+                controller.onAudioDevicesChanged()
             }
         }
 
@@ -81,7 +87,7 @@ class SessionService : Service() {
                     )
                 )
         audio.registerAudioDeviceCallback(devices, Handler(mainLooper))
-        SessionViewModel.service = this
+        controller.attachService(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -98,21 +104,47 @@ class SessionService : Service() {
                             checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                 PackageManager.PERMISSION_GRANTED
                         )
+                    cancelStopFallback()
                     promote(settings)
-                    SessionViewModel.instance?.onServiceStarted(settings)
+                    controller.onServiceStarted(settings)
                 } catch (e: Exception) {
                     val settings =
                         intent.getBundleExtra("settings")?.let {
                             runCatching { settingsFrom(it) }.getOrNull()
                         }
-                    SessionViewModel.instance?.onServiceStartedFailed(settings ?: Settings())
+                    controller.onServiceStartedFailed(settings ?: Settings())
+                    // startForegroundService set fgRequired: stopSelf() alone
+                    // crashes in bringDownServiceLocked. Satisfy the contract
+                    // with a minimal fallback promotion first, then tear down.
+                    if (!foreground) {
+                        runCatching {
+                            startForeground(
+                                NOTIFICATION,
+                                notification(
+                                    getString(R.string.notification_idle),
+                                    R.string.diagnostics_off,
+                                    R.string.diagnostics_off,
+                                ),
+                            )
+                        }
+                        removeForeground()
+                        stopSelf()
+                    }
                 }
             }
-            MUTE -> SessionViewModel.instance?.onServiceMute()
+            MUTE -> controller.onServiceMute()
             STOP -> {
-                SessionViewModel.instance?.stop()
-                removeForeground()
-                stopSelf()
+                // The controller runs on a process scope, so this works even
+                // after the Activity was swiped away.
+                controller.stop()
+                notify(ServiceState.IDLE, false, false, false, desktop)
+                stopFallback = Runnable {
+                        // A hung RPC must never leave a ghost microphone.
+                        controller.forceStopEngine()
+                        releaseLocks()
+                        removeForeground()
+                        stopSelf()
+                    }.also { Handler(mainLooper).postDelayed(it, 2000) }
             }
         }
         return START_NOT_STICKY
@@ -121,9 +153,16 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        cancelStopFallback()
         audio.unregisterAudioDeviceCallback(devices)
         releaseLocks()
+        controller.detachServiceIf(this)
         super.onDestroy()
+    }
+
+    private fun cancelStopFallback() {
+        stopFallback?.let { Handler(mainLooper).removeCallbacks(it) }
+        stopFallback = null
     }
 
     @RequiresApi(29)
@@ -167,7 +206,15 @@ class SessionService : Service() {
 
     fun releaseLocks() {
         if (wake.isHeld) wake.release()
-        wifiLocks.forEach { if (!it.isHeld) it.release() }
+        wifiLocks.forEach { if (it.isHeld) it.release() }
+    }
+
+    /** Engine-confirmed teardown: never stopSelf() a service that never promoted. */
+    internal fun stopIfForeground() {
+        if (foreground) {
+            removeForeground()
+            stopSelf()
+        }
     }
 
     @SuppressLint("ObsoleteSdkInt") // The foss flavor still runs on Android 6.

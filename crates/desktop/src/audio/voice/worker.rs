@@ -491,16 +491,19 @@ impl Voice {
             .warmed_at
             .take()
             .is_some_and(|at| job.at.saturating_duration_since(at) > Duration::from_millis(20));
+        let mut started = job.at;
         if job.generation != self.generation {
             self.pipeline.reset(job.settings)?;
             self.generation = job.generation;
+            started = Instant::now();
         } else if obsolete_history {
             let (gain_db, limiter) = (self.pipeline.level.gain_db, self.pipeline.level.limiter);
             self.pipeline.reset(job.settings)?;
             self.pipeline.level.gain_db = gain_db;
             self.pipeline.level.limiter = limiter;
+            started = Instant::now();
         }
-        if job.at.elapsed() > Duration::from_millis(20) {
+        if started.elapsed() > Duration::from_millis(20) {
             return Err("Voice processing deadline missed".into());
         }
         self.pipeline.configure(job.settings);
@@ -539,6 +542,8 @@ pub struct Worker {
     generation: u64,
     /// Generation last applied to the inline pipeline.
     applied_generation: u64,
+    /// Generation of the last background reply; drives the reset grace.
+    last_reply_generation: u64,
     disabled: bool,
     retry_at: Instant,
     retry_attempt: u32,
@@ -623,6 +628,7 @@ impl Worker {
             engine: Engine::Inline(Box::new(pipeline)),
             generation: 0,
             applied_generation: 0,
+            last_reply_generation: 0,
             disabled: false,
             retry_at: Instant::now(),
             retry_attempt: 0,
@@ -731,6 +737,7 @@ impl Worker {
             }),
             generation: 0,
             applied_generation: 0,
+            last_reply_generation: 0,
             disabled: false,
             retry_at: Instant::now(),
             retry_attempt: 0,
@@ -844,16 +851,19 @@ impl Worker {
         let Engine::Inline(pipeline) = &mut self.engine else {
             return Err("inline voice state".into());
         };
+        let mut started = at;
         if self.applied_generation != generation {
             pipeline.reset(settings)?;
             self.applied_generation = generation;
+            started = Instant::now();
         } else if obsolete_history {
             let (gain_db, limiter) = (pipeline.level.gain_db, pipeline.level.limiter);
             pipeline.reset(settings)?;
             pipeline.level.gain_db = gain_db;
             pipeline.level.limiter = limiter;
+            started = Instant::now();
         }
-        if at.elapsed() > Duration::from_millis(20) {
+        if started.elapsed() > Duration::from_millis(20) {
             return Err("Voice processing deadline missed".into());
         }
         pipeline.configure(settings);
@@ -891,12 +901,21 @@ impl Worker {
                 return Err("Voice worker overloaded or stopped".into());
             }
             background.wake.signal();
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            // Generation-change frames pay a one-shot model reset on the
+            // worker thread; the first reply of a new generation gets a
+            // grace allowance instead of counting reset time as inference.
+            let allowance = if generation != self.last_reply_generation {
+                Duration::from_millis(60)
+            } else {
+                Duration::from_millis(20)
+            };
+            let deadline = tokio::time::Instant::now() + allowance;
             loop {
                 if let Ok(reply) = background.output.pop()
                     && reply.generation == generation
                 {
                     let (processed, level) = reply.result?;
+                    self.last_reply_generation = generation;
                     break (processed, level);
                 }
                 if !background.alive() {
@@ -1463,6 +1482,7 @@ mod tests {
             engine: Engine::Inline(Box::new(InlinePipeline::try_new(settings).unwrap())),
             generation: 0,
             applied_generation: 0,
+            last_reply_generation: 0,
             disabled: true,
             retry_at: Instant::now() + Duration::from_secs(10),
             retry_attempt: 0,

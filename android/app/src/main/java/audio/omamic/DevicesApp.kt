@@ -64,6 +64,7 @@ internal fun DevicesApp(
     stop: () -> Unit,
     connect: () -> Unit,
     pair: (Computer) -> Unit,
+    scan: (String, Boolean) -> Unit,
     confirmPair: () -> Unit,
     cancelPair: () -> Unit,
     select: (SavedComputer) -> Unit,
@@ -258,6 +259,7 @@ internal fun DevicesApp(
                                     busy,
                                     select,
                                     pair,
+                                    scan,
                                     confirmPair,
                                     cancelPair,
                                     refresh,
@@ -274,7 +276,7 @@ internal fun DevicesApp(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                AddComputer(ui, busy, pair, confirmPair, cancelPair, refresh)
+                                AddComputer(ui, busy, pair, scan, confirmPair, cancelPair, refresh)
                             }
                             ui.pairingName != null -> {
                                 PairingCard(ui, confirmPair, cancelPair)
@@ -331,6 +333,7 @@ internal fun DevicesApp(
                             busy,
                             select,
                             pair,
+                            scan,
                             confirmPair,
                             cancelPair,
                             refresh,

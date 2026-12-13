@@ -1,3 +1,7 @@
+// Only the Windows tray asks for updates; the parser stays cross-platform
+// so its tests run everywhere.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use serde::Deserialize;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -102,8 +106,10 @@ pub fn check_once_if_due(enabled: bool) -> Option<UpdateInfo> {
     if !should_check_now(&stamp, now) {
         return None;
     }
-    record_check(&stamp, now);
+    // Stamp only a completed check: an offline start must not suppress the
+    // next look for a whole day.
     let body = fetch_latest_release_winhttp()?;
+    record_check(&stamp, now);
     parse_release_json(&body, env!("CARGO_PKG_VERSION"))
 }
 
@@ -111,9 +117,10 @@ pub fn check_once_if_due(enabled: bool) -> Option<UpdateInfo> {
 fn fetch_latest_release_winhttp() -> Option<Vec<u8>> {
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
 
     struct HandleGuard(*mut c_void);
@@ -143,6 +150,11 @@ fn fetch_latest_release_winhttp() -> Option<Vec<u8>> {
         )
     });
     if session.0.is_null() {
+        return None;
+    }
+    // A release check must never hang the tray thread that called it.
+    // SAFETY: `session.0` is a live handle; five seconds for every phase.
+    if unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) } == 0 {
         return None;
     }
 
@@ -176,6 +188,24 @@ fn fetch_latest_release_winhttp() -> Option<Vec<u8>> {
 
     // SAFETY: waits for the response headers.
     if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
+        return None;
+    }
+    // Only a real 200 may stamp the rate limiter: a rate-limited or
+    // server-error response says nothing about a newer release.
+    let mut status: u32 = 0;
+    let mut status_size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: a plain u32 out value with the size passed in.
+    let got_status = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            std::ptr::from_mut(&mut status).cast(),
+            &mut status_size,
+            std::ptr::null_mut(),
+        )
+    };
+    if got_status == 0 || status != 200 {
         return None;
     }
 

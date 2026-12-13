@@ -6,9 +6,6 @@
 #ifndef BinDir
   #define BinDir "..\..\target\dist"
 #endif
-#ifndef DriverDir
-  #define DriverDir "..\..\drivers\windows\omamic-vad\dist"
-#endif
 [Setup]
 AppId=omamic
 AppName=omamic
@@ -31,10 +28,6 @@ UninstallDisplayIcon={app}\omamic.exe
 [Files]
 Source: "{#BinDir}\omamic.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\omamicw.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BinDir}\omamic-drvinst.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#DriverDir}\omamic-vad.sys"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "{#DriverDir}\omamic-vad.inf"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "{#DriverDir}\omamic-vad.cat"; DestDir: "{app}\driver"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\target\model\DeepFilterNet3_onnx.tar.gz"; DestDir: "{app}"
 Source: "..\..\fastlane\metadata\android\en-US\images\icon.png"; DestDir: "{app}"; DestName: "omamic.png"
 Source: "..\..\LICENSE"; DestDir: "{app}"
@@ -46,12 +39,10 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\omamic"; Flags: uninsdelete
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{BFD99F34-90AE-4D6D-A33A-6EB4D6FCC2A4}"; Flags: uninsdeletekey dontcreatekey
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NotOnPath
 [Run]
-Filename: "{app}\omamic-drvinst.exe"; Parameters: "install ""{app}\driver\omamic-vad.inf"""; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""omamic (UDP 47165)"" dir=in action=allow program=""{app}\omamic.exe"" protocol=UDP localport=47165 profile=private,domain"; Flags: runhidden waituntilterminated
 Filename: "{app}\omamicw.exe"; Parameters: "--first-run"; Flags: nowait postinstall runasoriginaluser
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM omamic.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "Stopomamicd"
-Filename: "{app}\omamic-drvinst.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "UninstallomamicVad"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""omamic (UDP 47165)"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveomamicFirewall"
 [Code]
 function PathPosition(Paths: String): Integer;
@@ -95,7 +86,7 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then
     WizardForm.FinishedLabel.Caption :=
-      'omamic is installed with the omamic Microphone virtual audio driver and starts in the background at sign-in.' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
+      'omamic is installed and starts in the background at sign-in.' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
       'To pair a phone, open omamic on the phone and scan the QR code shown on screen (or tap Pair new phone (QR)... from the system tray).' + Chr(13) + Chr(10) + Chr(13) + Chr(10) +
-      'Select omamic Microphone in Discord, Google Meet, OBS, or any calling app.';
+      'Select CABLE Output in Discord, Google Meet, OBS, or any calling app.';
 end;

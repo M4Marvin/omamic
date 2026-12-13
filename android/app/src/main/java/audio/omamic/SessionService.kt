@@ -101,7 +101,7 @@ class SessionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.i(TAG, "onStartCommand action=${intent?.action} gen=$stopGeneration startId=$startId")
+        Log.d(TAG, "onStartCommand action=${intent?.action} gen=$stopGeneration startId=$startId")
         when (intent?.action) {
             START -> {
                 // A new start supersedes any pending stop fallback.
@@ -158,7 +158,7 @@ class SessionService : Service() {
                 stopGeneration++
                 val gen = stopGeneration
                 stopFallback = Runnable {
-                        Log.i(TAG, "stop fallback firing gen=$gen current=$stopGeneration")
+                        Log.d(TAG, "stop fallback firing gen=$gen current=$stopGeneration")
                         if (stopGeneration != gen) return@Runnable
                         // A hung RPC must never leave a ghost microphone.
                         // Await the forced stop, and only tear down after it
@@ -167,7 +167,7 @@ class SessionService : Service() {
                         serviceScope.launch {
                             controller.forceStopEngineSuspend()
                             if (stopGeneration != gen) return@launch
-                            Log.i(TAG, "stop fallback tearing down gen=$gen")
+                            Log.d(TAG, "stop fallback tearing down gen=$gen")
                             releaseLocks()
                             removeForeground()
                             stopSelf()
@@ -181,7 +181,7 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        Log.i(TAG, "onDestroy gen=$stopGeneration")
+        Log.d(TAG, "onDestroy gen=$stopGeneration")
         cancelStopFallback()
         serviceScope.cancel()
         audio.unregisterAudioDeviceCallback(devices)

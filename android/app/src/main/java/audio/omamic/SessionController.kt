@@ -88,6 +88,22 @@ internal fun effectiveSource(
 ): Int =
     if (requested == 0 && mic && playback && !headphones) VOICE_RECOGNITION_SOURCE else requested
 
+/**
+ * Reconnect discovery (holds the `omamic-nsd` multicast lock) runs only for
+ * a chosen computer, and only while the UI is visible or the engine is
+ * actively reconnecting. Backgrounded in any other state it must stop so
+ * Wi-Fi multicast filtering is not held idle forever.
+ */
+internal fun reconnectDiscoveryWanted(
+    visible: Boolean,
+    selected: Boolean,
+    state: SessionState?,
+): Boolean = selected && (visible || state == SessionState.RECONNECTING)
+
+/** The Nearby (screens) list scan: foreground only, before a computer is chosen. */
+internal fun screensDiscoveryWanted(visible: Boolean, selected: Boolean): Boolean =
+    visible && !selected
+
 /** AudioManager source VOICE_RECOGNITION: AEC without call routing. */
 internal const val VOICE_RECOGNITION_SOURCE = 6
 
@@ -240,11 +256,7 @@ class SessionController(private val app: Application) {
      */
     fun onUiDetached() {
         visible = false
-        // The nearby list is a screen concern; reconnect discovery lives on.
-        if (_view.value.selected == null) {
-            screensDiscovery.stop()
-            refreshReconnectDiscovery()
-        }
+        syncDiscovery()
     }
 
     fun attachService(s: SessionService) {
@@ -312,17 +324,13 @@ class SessionController(private val app: Application) {
 
     private fun startDiscoveryNow() {
         _view.value = _view.value.copy(discovering = true, message = null)
-        screensDiscovery.start()
+        if (visible) screensDiscovery.start() else syncDiscovery()
     }
 
     fun visible(value: Boolean) {
         visible = value
-        if (value) {
-            reconnect_if_idle()
-            // No computer chosen: the person is looking at the Nearby list.
-            if (_view.value.selected == null) screensDiscovery.start()
-        }
-        refreshReconnectDiscovery()
+        if (value) reconnect_if_idle()
+        syncDiscovery()
     }
 
     fun startDiscovery() {
@@ -479,6 +487,7 @@ class SessionController(private val app: Application) {
                 }
             storedIdentity = updated
             _view.value = _view.value.copy(selected = computer.fingerprint, paired = true, desktop = computer.endpoint.toString())
+            syncDiscovery()
             connect()
         }
     }
@@ -609,7 +618,7 @@ class SessionController(private val app: Application) {
                 service?.releaseLocks()
                 service?.stopIfForeground()
             }
-            if (!visible) reconnectDiscovery.stop()
+            syncDiscovery()
         }
     }
 
@@ -671,6 +680,7 @@ class SessionController(private val app: Application) {
         val stored = storedIdentity ?: return
         val wasActive = confirmedAudioActive
         _view.value = _view.value.copy(selected = null, paired = false, desktop = null, settings = _view.value.settings.copy(mic = false, playback = false))
+        syncDiscovery()
         scope.launch {
             try {
                 withContext(engineDispatcher) {
@@ -875,7 +885,7 @@ class SessionController(private val app: Application) {
             service?.stopIfForeground()
         }
         confirmedAudioActive = nowActive
-        refreshReconnectDiscovery()
+        syncDiscovery()
     }
 
     private fun statusLoop(engine: Engine): Job {
@@ -936,17 +946,31 @@ class SessionController(private val app: Application) {
                 incompatible = computers.filter { !it.compatible() },
                 discovering = false,
             )
-        refreshReconnectDiscovery()
+        syncDiscovery()
     }
 
-    /** Reconnect discovery runs only while a chosen computer may move. */
-    private fun refreshReconnectDiscovery() {
+    /**
+     * Single writer for both discoveries (and their multicast locks).
+     * Backgrounded and not reconnecting: both stop, releasing
+     * `omamic-nsd` immediately. While visible, screens discovery is left
+     * alone once a computer is chosen so explicit user scans survive;
+     * [syncDiscovery] only starts it before a choice and stops it in
+     * the background.
+     */
+    private fun syncDiscovery() {
         val selected = _view.value.selected != null
         val state = _view.value.status?.state
-        val wanted =
-            selected &&
-                (visible || state == SessionState.RECONNECTING || state == SessionState.IDLE)
-        if (wanted) reconnectDiscovery.start() else reconnectDiscovery.stop()
+        if (screensDiscoveryWanted(visible, selected)) {
+            screensDiscovery.start()
+        } else if (!visible) {
+            screensDiscovery.stop()
+            if (_view.value.discovering) _view.value = _view.value.copy(discovering = false)
+        }
+        if (reconnectDiscoveryWanted(visible, selected, state)) {
+            reconnectDiscovery.start()
+        } else {
+            reconnectDiscovery.stop()
+        }
     }
 
     private fun onDiscovered(fingerprint: String, endpoint: String) {

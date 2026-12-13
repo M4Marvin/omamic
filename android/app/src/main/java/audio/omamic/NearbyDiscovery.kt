@@ -105,6 +105,7 @@ internal class NearbyDiscovery(
                         if (listener === this) {
                             listener = null
                             clear()
+                            releaseMulticastLock()
                         }
                     }
                 }
@@ -334,13 +335,17 @@ internal class NearbyDiscovery(
         start()
     }
 
+    private fun releaseMulticastLock() {
+        multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+    }
+
     fun stop() {
         if (Looper.myLooper() != worker.looper) {
             worker.post { stop() }
             return
         }
         wanted = false
-        multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+        releaseMulticastLock()
         clear()
         val previous = listener
         listener = null

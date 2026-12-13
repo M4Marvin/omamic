@@ -1,5 +1,7 @@
 # 03 — Wire Protocol and State
 
+> **Updated in Wave 4.5:** the protocol is now v2 (`VERSION = 2`, ALPN `omamic/2`); sections below may still describe v1 — code wins.
+
 Scope: `crates/core/src/protocol.rs` (828 lines), `crates/core/src/protocol/types.rs` (26),
 `crates/core/src/session.rs` (241), `crates/core/src/wake.rs` (120),
 `crates/desktop/src/stream.rs` (1583), the stream/datagram primitives in

@@ -279,6 +279,8 @@ pub struct Engine {
     worker_thread: std::thread::ThreadId,
     cancel_notify: Arc<tokio::sync::Notify>,
     cancelled: Arc<AtomicBool>,
+    /// A request is between send and reply: `stop()` preempts only then.
+    in_flight: Arc<AtomicBool>,
     published: Arc<Published>,
 }
 #[uniffi::export]
@@ -417,7 +419,12 @@ impl Engine {
     }
 
     pub fn stop(&self) -> std::result::Result<StatusUpdate, Failure> {
-        self.cancel();
+        // Preempt only a slow in-flight connect/Set. When idle-connected,
+        // let Command::Stop run its clean release instead of the cancel
+        // path dropping the QUIC connection out from under it.
+        if self.in_flight.load(Ordering::Acquire) {
+            self.cancel();
+        }
         self.request(Command::Stop)
     }
 }
@@ -435,6 +442,7 @@ impl Engine {
         let worker_cancelled = cancelled.clone();
         let published = Arc::new(Published::default());
         let worker_published = published.clone();
+        let in_flight = Arc::new(AtomicBool::new(false));
         let worker = std::thread::Builder::new()
             .name("omamic-engine".into())
             .stack_size(4 * 1024 * 1024)
@@ -462,10 +470,18 @@ impl Engine {
             worker_thread,
             cancel_notify,
             cancelled,
+            in_flight,
             published,
         })
     }
     fn request(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
+        self.in_flight.store(true, Ordering::Release);
+        let result = self.request_inner(command);
+        self.in_flight.store(false, Ordering::Release);
+        result
+    }
+
+    fn request_inner(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
         let (reply, result) = mpsc::sync_channel(1);
         let sender = self
             .tx
@@ -707,7 +723,24 @@ impl Media {
                 self.rms.store(rms.to_bits(), Ordering::Relaxed);
                 self.last_capture_at = Instant::now();
                 let limit = self.connection.max_datagram_size().unwrap_or(0);
-                let len = e.encode(&self.captured, &mut self.outbox.packet, limit)?;
+                // Tight/zero path limit: drop this frame (step the bitrate
+                // down) instead of failing the whole session.
+                if !e.fits(limit) {
+                    self.outbox.sender.note_oversized();
+                    e.adapt(false)?;
+                    self.outbox.log_oversized();
+                    continue;
+                }
+                let len = match e.encode(&self.captured, &mut self.outbox.packet, limit) {
+                    Ok(len) => len,
+                    Err("codec frame/limit") => {
+                        self.outbox.sender.note_oversized();
+                        e.adapt(false)?;
+                        self.outbox.log_oversized();
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if audio.fault() {
                     audio.silence();
                     return Err(Failure::AudioDiscontinuity.into());
@@ -758,12 +791,8 @@ impl Outbox {
         }
     }
 
-    /// Sends the pending packet, if any; false when the transport dropped it.
-    async fn flush(&mut self, connection: &quinn::Connection) -> Result<bool> {
-        let Some(len) = self.pending else {
-            return Ok(true);
-        };
-        let sent = self.sender.send(connection, &self.packet[..len]).await?;
+    /// Rate-limited warning when the oversized-drop counter moves.
+    fn log_oversized(&mut self) {
         let oversized = self.sender.oversized();
         if oversized != self.last_oversized_logged {
             let now = Instant::now();
@@ -778,6 +807,15 @@ impl Outbox {
                 ));
             }
         }
+    }
+
+    /// Sends the pending packet, if any; false when the transport dropped it.
+    async fn flush(&mut self, connection: &quinn::Connection) -> Result<bool> {
+        let Some(len) = self.pending else {
+            return Ok(true);
+        };
+        let sent = self.sender.send(connection, &self.packet[..len]).await?;
+        self.log_oversized();
         if !sent {
             self.dropped += 1;
         }
@@ -1304,7 +1342,11 @@ async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connec
     if transport::peer_certificate(&connection)? != identity.desktop {
         return Err(Failure::IdentityChanged.into());
     }
-    let control = Control::new(connection.open_bi().await?);
+    // A half-open peer must not hang connect() for the full request window.
+    let stream = tokio::time::timeout(Duration::from_secs(5), connection.open_bi())
+        .await
+        .map_err(|_| Failure::ConnectTimeout)??;
+    let control = Control::new(stream);
     let mut c = Box::new(Connected {
         _endpoint: endpoint,
         control,
@@ -1411,6 +1453,9 @@ enum Event {
 struct Supervisor {
     identity: Identity,
     rms: Arc<AtomicU32>,
+    /// One-shot stop/disconnect signal (see `Engine::cancel`): handed_off /
+    /// in-place recovery must not start audio once it is set.
+    cancelled: Arc<AtomicBool>,
     desired: Settings,
     connected: Option<Box<Connected>>,
     handoff: Option<(std::net::SocketAddr, Handoff)>,
@@ -1432,10 +1477,11 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(identity: Identity, rms: Arc<AtomicU32>) -> Self {
+    fn new(identity: Identity, rms: Arc<AtomicU32>, cancelled: Arc<AtomicBool>) -> Self {
         Self {
             identity,
             rms,
+            cancelled,
             desired: Settings::default(),
             connected: None,
             handoff: None,
@@ -1702,8 +1748,14 @@ impl Supervisor {
             }
             Command::Forget => {
                 self.stop_wanting_audio();
-                if let Some(c) = self.connected.as_mut() {
-                    let _ = c.rpc(Message::Unpair {}).await;
+                if let Some(c) = self.connected.as_mut()
+                    && let Err(error) = c.rpc(Message::Unpair {}).await
+                {
+                    // The phone forgets locally either way; say so when
+                    // the desktop may still list this phone as paired.
+                    crate::platform::log_warning(&format!(
+                        "unpair RPC failed (desktop may still list this phone): {error}"
+                    ));
                 }
                 self.connected = None;
                 self.error = None;
@@ -1875,6 +1927,12 @@ impl Supervisor {
         let Ok(mut replacement) = result else {
             return;
         };
+        if self.cancelled.load(Ordering::Acquire) {
+            // A stop/disconnect landed while this connect was in flight:
+            // shut down instead of ever applying audio from it.
+            self.shut_down();
+            return;
+        }
         self.connected = None;
         if !self.active() {
             replacement.media.settings = self.desired.clone();
@@ -1895,7 +1953,15 @@ impl Supervisor {
         if discontinuity && self.audio_recoveries < 3 {
             self.audio_recoveries += 1;
             self.last_recovery = Instant::now();
-            if let Some(c) = self.connected.as_mut() {
+            if self.cancelled.load(Ordering::Acquire) {
+                // Stopped while the fault landed: shut down instead of
+                // recovering audio nobody wants anymore.
+                self.shut_down();
+                return;
+            }
+            if self.active()
+                && let Some(c) = self.connected.as_mut()
+            {
                 c.media.clear();
                 if c.apply(&self.desired).await.is_ok() {
                     self.error = None;
@@ -2019,7 +2085,7 @@ async fn run(
     cancelled: Arc<AtomicBool>,
     published: &Published,
 ) {
-    let mut supervisor = Supervisor::new(identity, published.level.clone());
+    let mut supervisor = Supervisor::new(identity, published.level.clone(), cancelled.clone());
     let mut observe = tokio::time::interval(OBSERVE_PERIOD);
     observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut telemetry = tokio::time::interval(Duration::from_secs(10));
@@ -2101,6 +2167,7 @@ mod tests {
             worker_thread: std::thread::current().id(),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicBool::new(false)),
             published,
         };
         assert!(matches!(engine.changes(0), Err(Failure::EngineClosed)));
@@ -2229,7 +2296,7 @@ mod tests {
     #[tokio::test]
     async fn an_idle_connection_keeps_its_route_until_the_new_one_answers() -> Result<()> {
         let (identity, [wifi, usb]) = computer()?;
-        let mut supervisor = Supervisor::new(identity, Arc::default());
+        let mut supervisor = Supervisor::new(identity, Arc::default(), Arc::default());
         let first = connect(&supervisor.identity, &supervisor.rms).await?;
         supervisor.connected(first);
         supervisor.address(usb);

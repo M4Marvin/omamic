@@ -68,6 +68,15 @@ impl Settings {
         }
     }
 }
+/// Returns `new` with its `trusted` flag replaced by the one saved on disk.
+/// Persisting a voice/route change must preserve the saved flag: the CLI
+/// `--trusted`/`--untrusted` override is for one run and must never be
+/// written back into `settings.json` (see `cli::HELP`).
+pub fn preserve_saved_trusted(mut new: Settings, saved_trusted: bool) -> Settings {
+    new.trusted = saved_trusted;
+    new
+}
+
 pub fn load() -> Result<Settings, Box<dyn std::error::Error>> {
     read(&crate::identity::directory()?.join("settings.json"))
 }
@@ -221,6 +230,36 @@ mod tests {
                 .filter_map(|entry| entry.ok())
                 .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt."))
         );
+    }
+
+    #[test]
+    fn persisting_a_change_keeps_the_saved_trusted_flag_not_the_cli_override() {
+        let dir = scratch("trusted-leak");
+        let path = dir.join("settings.json");
+        // settings.json on disk says trusted:false (prompt before pairing).
+        write(
+            &path,
+            &Settings {
+                trusted: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let on_disk = read(&path).unwrap();
+        assert!(!on_disk.trusted);
+        // A voice/route change built while running with the one-run CLI
+        // override trusted=true must not persist that override.
+        let changed = Settings {
+            revision: 9,
+            trusted: true,
+            ..Default::default()
+        };
+        let changed = preserve_saved_trusted(changed, on_disk.trusted);
+        write(&path, &changed).unwrap();
+        let restored = read(&path).unwrap();
+        assert!(!restored.trusted, "one-run --trusted must not persist");
+        assert_eq!(restored.revision, 9);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

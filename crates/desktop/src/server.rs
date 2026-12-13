@@ -596,23 +596,27 @@ async fn pair(
                 let _ = tokio::time::timeout(Duration::from_secs(2), control.send.stopped()).await;
                 return Err("pairing not confirmed".into());
             }
-            match hub.approve(&cert, &name, replaced).await {
-                Ok(()) => {
-                    if has_valid_qr && let Some(evicted) = &evicted {
-                        warning!(
-                            "trust store full (16); QR pairing evicted oldest phone \"{evicted}\""
-                        );
+            // The QR claim is spent and re-checked at commit time, right
+            // before trust is saved: a token closed/expired mid-handshake
+            // (or already spent by another peer) aborts without approving.
+            if !qr_commit_ok(hub.trusted_mode(), has_valid_qr, token.as_deref(), ui) {
+                info!("QR token no longer valid at commit; not saving {who}");
+                PairOutcome::Cancelled
+            } else {
+                match hub.approve(&cert, &name, replaced).await {
+                    Ok(()) => {
+                        if has_valid_qr && let Some(evicted) = &evicted {
+                            warning!(
+                                "trust store full (16); QR pairing evicted oldest phone \"{evicted}\""
+                            );
+                        }
+                        info!("paired {who}");
+                        PairOutcome::Accepted
                     }
-                    // Trust is durable now, so the single-use code is spent.
-                    if has_valid_qr && let Some(presented) = token.as_deref() {
-                        ui.consume_qr_token(presented);
+                    Err(error) => {
+                        warning!("could not save approved phone \"{name}\": {error}");
+                        PairOutcome::Cancelled
                     }
-                    info!("paired {who}");
-                    PairOutcome::Accepted
-                }
-                Err(error) => {
-                    warning!("could not save approved phone \"{name}\": {error}");
-                    PairOutcome::Cancelled
                 }
             }
         }
@@ -688,6 +692,23 @@ fn phone_confirmed(
             ..
         }) if *confirm_id == id && *request_id == expected_request && *request_id != 0
     )
+}
+
+/// Whether a QR-bypass pairing may commit. The token latched at handshake
+/// start is only a claim: at commit time it is spent and its result checked,
+/// so a QR window closed (or a token expired/spent) mid-handshake aborts
+/// before `hub.approve()` saves trust. Trusted-mode pairings and
+/// human-prompt approvals carry no QR claim and always pass.
+fn qr_commit_ok(
+    trusted_mode: bool,
+    has_valid_qr: bool,
+    token: Option<&str>,
+    ui: &crate::ui_state::UiState,
+) -> bool {
+    if trusted_mode || !has_valid_qr {
+        return true;
+    }
+    token.is_some_and(|presented| ui.consume_qr_token(presented))
 }
 
 /// The outcome when a person did not allow the pairing. `replaced` is the
@@ -919,6 +940,26 @@ mod tests {
             identity.cert.der().to_vec(),
             identity.signing_key.serialize_der(),
         )
+    }
+
+    #[test]
+    fn qr_token_closed_mid_handshake_blocks_the_commit() {
+        let ui = crate::ui_state::UiState::new(true);
+        let token = ui.activate_qr_pairing().expect("rng works");
+        // Latched valid at handshake start, but the QR window closes while
+        // the handshake is still in flight: the commit-time spend fails, so
+        // `pair` must abort (PairOutcome::Cancelled) before hub.approve().
+        assert!(ui.matches_qr_token(&token));
+        ui.deactivate_qr_pairing();
+        assert!(!qr_commit_ok(false, true, Some(&token), &ui));
+        // Trusted mode carries no QR claim: the token is irrelevant there.
+        assert!(qr_commit_ok(true, true, Some(&token), &ui));
+        // The human-prompt path has no QR claim to spend either.
+        assert!(qr_commit_ok(false, false, Some(&token), &ui));
+        // A live token commits exactly once.
+        let live = ui.activate_qr_pairing().expect("rng works");
+        assert!(qr_commit_ok(false, true, Some(&live), &ui));
+        assert!(!qr_commit_ok(false, true, Some(&live), &ui), "single use");
     }
 
     #[tokio::test]

@@ -334,118 +334,128 @@ pub(crate) fn callbacks() -> Callbacks {
 /// A device reports a fault from its own error thread; the engine handles it.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_fault(pointer: *mut c_void) {
-    // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
-    let b = unsafe { &*pointer.cast::<Bridge>() };
-    b.wake.signal();
+    // Never unwind across the C++ Oboe boundary. The non-panicking path
+    // allocates nothing; the guard only fires if an invariant ever breaks.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
+        let b = unsafe { &*pointer.cast::<Bridge>() };
+        b.wake.signal();
+    }));
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, frames: i32) {
-    // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
-    let b = unsafe { &*pointer.cast::<Bridge>() };
-    if !b.active.load(Ordering::Acquire) || frames <= 0 {
-        return;
-    }
-    // SAFETY: the device supplies frames readable mono samples for the duration of this callback.
-    let input = unsafe { std::slice::from_raw_parts(samples, frames as usize) };
-    // SAFETY: capture callbacks are serialized and are the only users of this field.
-    let capture = unsafe { &mut *b.capture.get() };
-    for chunk in input.chunks(BLOCK) {
-        if capture.blocks.is_full() || capture.samples.push_entire_slice(chunk).is_err() {
-            capture.gap = true;
-            continue;
+    // See omamic_fault: catch_unwind, zero allocation on the normal path.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
+        let b = unsafe { &*pointer.cast::<Bridge>() };
+        if !b.active.load(Ordering::Acquire) || frames <= 0 {
+            return;
         }
-        let _ = capture.blocks.push(Block {
-            len: chunk.len(),
-            at: Instant::now(),
-            gap: std::mem::take(&mut capture.gap),
-        });
-    }
-    b.wake.signal();
+        // SAFETY: the device supplies frames readable mono samples for the duration of this callback.
+        let input = unsafe { std::slice::from_raw_parts(samples, frames as usize) };
+        // SAFETY: capture callbacks are serialized and are the only users of this field.
+        let capture = unsafe { &mut *b.capture.get() };
+        for chunk in input.chunks(BLOCK) {
+            if capture.blocks.is_full() || capture.samples.push_entire_slice(chunk).is_err() {
+                capture.gap = true;
+                continue;
+            }
+            let _ = capture.blocks.push(Block {
+                len: chunk.len(),
+                at: Instant::now(),
+                gap: std::mem::take(&mut capture.gap),
+            });
+        }
+        b.wake.signal();
+    }));
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, frames: i32) {
-    // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
-    let b = unsafe { &*pointer.cast::<Bridge>() };
-    if frames <= 0 {
-        return;
-    }
-    // SAFETY: the device supplies space for frames writable stereo samples.
-    let out = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize * 2) };
-    if !b.active.load(Ordering::Acquire) {
-        out.fill(0.0);
-        return;
-    }
-    // SAFETY: render callbacks are serialized and are the only users of this field.
-    let r = unsafe { &mut *b.render.get() };
-    let mut released = false;
-    while !r.installs.is_empty() {
-        // Retiring the current receiver must never drop it on this thread:
-        // if the retired ring is full, leave the install queued and wake the
-        // engine thread to drain it. This thread is the ring's only producer,
-        // so the non-full check makes the push below infallible.
-        if r.retired.is_full() {
-            released = true;
-            break;
+    // See omamic_fault: catch_unwind, zero allocation on the normal path.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
+        let b = unsafe { &*pointer.cast::<Bridge>() };
+        if frames <= 0 {
+            return;
         }
-        let Ok(next) = r.installs.pop() else { break };
-        if let Some(old) = std::mem::replace(&mut r.receiver, next) {
-            let _ = r.retired.push(old);
-            released = true;
+        // SAFETY: the device supplies space for frames writable stereo samples.
+        let out = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize * 2) };
+        if !b.active.load(Ordering::Acquire) {
+            out.fill(0.0);
+            return;
         }
-        r.offset = CHUNK;
-    }
-    let now = b.origin.elapsed().as_secs_f64();
-    let gain = f32::from_bits(b.gain.load(Ordering::Relaxed));
-    match &mut r.receiver {
-        Some(receiver) => {
-            receiver.set_render_quantum(frames as usize);
-            while let Ok(packet) = r.packets.pop() {
-                if receiver
-                    .push(&packet.data[..packet.len], packet.arrival)
-                    .is_err()
-                {
-                    // Counted only; logging here would break the realtime contract.
-                    b.push_errors.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: render callbacks are serialized and are the only users of this field.
+        let r = unsafe { &mut *b.render.get() };
+        let mut released = false;
+        while !r.installs.is_empty() {
+            // Retiring the current receiver must never drop it on this thread:
+            // if the retired ring is full, leave the install queued and wake the
+            // engine thread to drain it. This thread is the ring's only producer,
+            // so the non-full check makes the push below infallible.
+            if r.retired.is_full() {
+                released = true;
+                break;
+            }
+            let Ok(next) = r.installs.pop() else { break };
+            if let Some(old) = std::mem::replace(&mut r.receiver, next) {
+                let _ = r.retired.push(old);
+                released = true;
+            }
+            r.offset = CHUNK;
+        }
+        let now = b.origin.elapsed().as_secs_f64();
+        let gain = f32::from_bits(b.gain.load(Ordering::Relaxed));
+        match &mut r.receiver {
+            Some(receiver) => {
+                receiver.set_render_quantum(frames as usize);
+                while let Ok(packet) = r.packets.pop() {
+                    if receiver
+                        .push(&packet.data[..packet.len], packet.arrival)
+                        .is_err()
+                    {
+                        // Counted only; logging here would break the realtime contract.
+                        b.push_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
+            None => while r.packets.pop().is_ok() {},
         }
-        None => while r.packets.pop().is_ok() {},
-    }
-    for frame in out.as_chunks_mut::<2>().0 {
-        if r.offset == CHUNK {
-            let rendered = match r.receiver.as_deref_mut() {
-                Some(receiver) => match receiver.render(now, &mut r.pcm) {
-                    Ok(()) => true,
-                    Err(_) => {
-                        b.render_errors.fetch_add(1, Ordering::Relaxed);
-                        false
-                    }
-                },
-                None => false,
-            };
-            if rendered {
-                r.level.process::<2>(&mut r.pcm, gain);
-            } else {
-                r.pcm.fill(0.0);
+        for frame in out.as_chunks_mut::<2>().0 {
+            if r.offset == CHUNK {
+                let rendered = match r.receiver.as_deref_mut() {
+                    Some(receiver) => match receiver.render(now, &mut r.pcm) {
+                        Ok(()) => true,
+                        Err(_) => {
+                            b.render_errors.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if rendered {
+                    r.level.process::<2>(&mut r.pcm, gain);
+                } else {
+                    r.pcm.fill(0.0);
+                }
+                r.offset = 0;
             }
-            r.offset = 0;
+            frame.copy_from_slice(&r.pcm[r.offset * 2..r.offset * 2 + 2]);
+            r.offset += 1;
         }
-        frame.copy_from_slice(&r.pcm[r.offset * 2..r.offset * 2 + 2]);
-        r.offset += 1;
-    }
-    if let Some(receiver) = &r.receiver {
-        b.late.store(receiver.late_packets(), Ordering::Relaxed);
-        b.concealed
-            .store(receiver.concealed_frames(), Ordering::Relaxed);
-        b.buffer_us
-            .store((receiver.buffer_ms() * 1000.0) as u64, Ordering::Relaxed);
-    }
-    b.callback_frames.store(frames as u64, Ordering::Relaxed);
-    if released {
-        b.wake.signal();
-    }
+        if let Some(receiver) = &r.receiver {
+            b.late.store(receiver.late_packets(), Ordering::Relaxed);
+            b.concealed
+                .store(receiver.concealed_frames(), Ordering::Relaxed);
+            b.buffer_us
+                .store((receiver.buffer_ms() * 1000.0) as u64, Ordering::Relaxed);
+        }
+        b.callback_frames.store(frames as u64, Ordering::Relaxed);
+        if released {
+            b.wake.signal();
+        }
+    }));
 }
 
 #[cfg(test)]

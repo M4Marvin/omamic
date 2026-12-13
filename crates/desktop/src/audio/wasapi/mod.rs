@@ -223,9 +223,10 @@ impl MicSink {
         }
         let render = &self.0;
         let frames = render.client.get_available_space_in_frames()? as usize;
-        if frames > pcm::CAPACITY {
-            return Err("WASAPI render backlog".into());
-        }
+        // A stalled device (VB-CABLE backlog) can report more space than
+        // our period buffers hold: render one bufferful now, the rest on
+        // the next period, instead of killing the virtual mic.
+        let frames = frames.min(pcm::CAPACITY);
         consumer.render(&mut mono[..frames * 4]);
         for (source, dest) in mono[..frames * 4]
             .as_chunks::<4>()

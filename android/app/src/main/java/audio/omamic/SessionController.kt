@@ -17,6 +17,7 @@ import androidx.lifecycle.viewModelScope
 import audio.omamic.native.Computer
 import audio.omamic.native.Engine
 import audio.omamic.native.Failure
+import audio.omamic.native.Identity
 import audio.omamic.native.Link
 import audio.omamic.native.Pairing
 import audio.omamic.native.PairingState
@@ -61,6 +62,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetSocketAddress
 import java.net.SocketAddress
 
@@ -111,14 +113,20 @@ class SessionController(private val app: Application) {
     private val _view = MutableStateFlow(UiState.empty())
     internal val view: StateFlow<UiState> = _view.asStateFlow()
 
-    private var engine: Engine? = null
+    // Test-visible seams (same pattern as `view` above).
+    internal var engine: Engine? = null
+    internal var engineFingerprint: String? = null
+    private var statusLoopJob: Job? = null
+    // Confined to Dispatchers.Main.immediate (`scope`): every applyStatus
+    // caller runs there, so the monotonic guard needs no lock.
+    internal var lastAppliedVersion: ULong = 0uL
     private val engineLock = Mutex()
     private val engineDispatcher = Dispatchers.IO
     private val commandMutex = Mutex()
     private var confirmedAudioActive: Boolean = false
     private var pendingGainsJob: Job? = null
     private var pairing: Pairing? = null
-    private var storedIdentity: ByteArray? = null
+    internal var storedIdentity: ByteArray? = null
     private var trustedMode: Boolean = false
     private var service: SessionService? = null
     private var visible = false
@@ -446,7 +454,10 @@ class SessionController(private val app: Application) {
         }
     }
 
-    fun confirmPair() { pairing?.confirm() }
+    fun confirmPair() {
+        // confirm() is a blocking native call; never run it on Main.
+        scope.launch(engineDispatcher) { pairing?.confirm() }
+    }
     fun cancelPair() { pairing?.cancel(); _view.value = _view.value.copy(pairing = null) }
 
     fun select(computer: SavedComputer) {
@@ -574,7 +585,9 @@ class SessionController(private val app: Application) {
         // Coalesce slider storms: cancel the queued gains RPC so only the
         // latest settings are sent instead of N serialized applySettings.
         pendingGainsJob?.cancel()
-        pendingGainsJob = scope.launch { engineCommand("applySettings") { it.applySettings(settings) } }
+        // Routed exactly like authorize(): a speaker-duplex gain drag must
+        // keep VOICE_RECOGNITION (6) instead of reverting to Auto/unprocessed.
+        pendingGainsJob = scope.launch { engineCommand("applySettings") { it.applySettings(routed(settings)) } }
     }
 
     fun stop() {
@@ -605,17 +618,27 @@ class SessionController(private val app: Application) {
      * ghost microphone after the notification was dismissed.
      */
     fun forceStopEngine() {
-        scope.launch {
-            engine?.cancel()
-            val stopped = _view.value.settings.copy(mic = false, playback = false, muted = false)
+        scope.launch { forceStopEngineSuspend() }
+    }
+
+    /**
+     * Awaitable forced stop for the service fallback: cancel() preempts any
+     * in-flight RPC, then the stop RPC runs on IO under a timeout so a hung
+     * engine cannot block the caller forever. Returns only after the attempt
+     * finishes or times out.
+     */
+    suspend fun forceStopEngineSuspend() {
+        engine?.cancel()
+        val stopped = _view.value.settings.copy(mic = false, playback = false, muted = false)
+        withTimeoutOrNull(1_500) {
             withContext(Dispatchers.IO) {
                 commandMutex.withLock {
                     runCatching { engine?.applySettings(stopped) }
                         .onFailure { Log.w("OmamicVM", "forced stop failed", it) }
                 }
             }
-            confirmedAudioActive = false
         }
+        confirmedAudioActive = false
     }
 
     fun authorize(settings: Settings?) {
@@ -661,7 +684,10 @@ class SessionController(private val app: Application) {
             } catch (e: Exception) {
                 Log.w("OmamicVM", "forget registry failed", e)
             }
-            if (engine != null) engineCommand("forget") { it.forget() }
+            // Forgetting the selected computer destroys its engine: the pin
+            // is gone, so the cached engine must never be reused.
+            engineLock.withLock { shutdownEngineLocked() }
+            confirmedAudioActive = false
             if (wasActive) service?.stopIfForeground()
         }
     }
@@ -671,7 +697,7 @@ class SessionController(private val app: Application) {
             val e = engine ?: return@launch
             try {
                 val update = withContext(engineDispatcher) { e.status() }
-                applyStatus(update.status)
+                applyStatus(update)
             } catch (ex: CancellationException) {
                 throw ex
             } catch (ex: Exception) {
@@ -685,10 +711,34 @@ class SessionController(private val app: Application) {
 
     // Construction is serialized and runs on IO: concurrent callers (pairing
     // acceptance, UI taps) must not build two Engines and drop-join one on Main.
+    // The selected computer's fingerprint is re-read from the registry on
+    // every call: switching computers recreates the engine instead of reusing
+    // the first pin forever (which failed with IdentityChanged).
     private suspend fun ensureEngine(): Engine? = engineLock.withLock {
-        engine ?: withContext(engineDispatcher) {
-            val stored = storedIdentity ?: return@withContext null
-            val identity = runCatching { registryPhone(stored) }.getOrNull() ?: return@withContext null
+        val stored = storedIdentity ?: return@withLock engine
+        val fingerprint =
+            withContext(engineDispatcher) {
+                runCatching { registrySelected(stored) }.getOrNull()
+            }
+        if (engine != null && fingerprint == engineFingerprint) {
+            engine
+        } else {
+            val identity =
+                withContext(engineDispatcher) {
+                    runCatching { registryPhone(stored) }.getOrNull()
+                } ?: return@withLock engine
+            recreateEngineLocked(identity, fingerprint)
+        }
+    }
+
+    // Caller must hold engineLock. Replaces the cached engine when the
+    // selected computer changed, so a switch never reuses the old pin.
+    // `fingerprint` is null only before any computer is paired/selected.
+    private suspend fun recreateEngineLocked(identity: Identity, fingerprint: String?): Engine? {
+        if (engine != null && engineFingerprint != fingerprint) {
+            shutdownEngineLocked()
+        }
+        return engine ?: withContext(engineDispatcher) {
             val created =
                 try {
                     Engine(identity)
@@ -699,8 +749,28 @@ class SessionController(private val app: Application) {
                     return@withContext null
                 }
             engine = created
-            statusLoop(created)
+            engineFingerprint = fingerprint
+            statusLoopJob = statusLoop(created)
             created
+        }
+    }
+
+    // Caller must hold engineLock. Cancels the status loop, shuts the old
+    // engine down on IO (shutdown joins its worker thread), and resets the
+    // monotonic guard for the next engine's fresh version sequence.
+    private suspend fun shutdownEngineLocked() {
+        statusLoopJob?.cancel()
+        statusLoopJob = null
+        val old = engine
+        engine = null
+        engineFingerprint = null
+        lastAppliedVersion = 0uL
+        if (old != null) {
+            withContext(engineDispatcher) {
+                runCatching { old.shutdown() }
+                    .onFailure { Log.w("OmamicVM", "engine shutdown failed", it) }
+                runCatching { old.close() }
+            }
         }
     }
 
@@ -713,7 +783,7 @@ class SessionController(private val app: Application) {
             // applyStatus inside the lock so updates cannot land out of order.
             commandMutex.withLock {
                 val update = withContext(engineDispatcher) { call(active) }
-                applyStatus(update.status)
+                applyStatus(update)
             }
         } catch (e: CancellationException) {
             throw e
@@ -726,7 +796,7 @@ class SessionController(private val app: Application) {
     private suspend fun refreshStatusAfterFailure(active: Engine) {
         try {
             val update = withContext(engineDispatcher) { active.status() }
-            applyStatus(update.status)
+            applyStatus(update)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -739,7 +809,12 @@ class SessionController(private val app: Application) {
         if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent) else app.startService(intent)
     }
 
-    private fun applyStatus(status: Status) {
+    internal fun applyStatus(update: StatusUpdate) {
+        // Monotonic guard: a late statusLoop tick must never resurrect state
+        // that a newer reply already superseded (e.g. a stopped mic).
+        if (update.version <= lastAppliedVersion) return
+        lastAppliedVersion = update.version
+        val status = update.status
         // The engine reports raw_supported=false; the device knows better.
         // Auto (0) stays Auto in the UI even when the engine resolved it to
         // VOICE_RECOGNITION for speaker duplex.
@@ -803,8 +878,8 @@ class SessionController(private val app: Application) {
         refreshReconnectDiscovery()
     }
 
-    private fun statusLoop(engine: Engine) {
-        scope.launch {
+    private fun statusLoop(engine: Engine): Job {
+        val job = scope.launch {
             var seen = 0uL
             var backoffMs = 250L
             while (isActive) {
@@ -825,9 +900,10 @@ class SessionController(private val app: Application) {
                     }
                 backoffMs = 250L
                 seen = update.version
-                applyStatus(update.status)
+                applyStatus(update)
             }
         }
+        return job
     }
 
     private suspend fun onPermissionOutcome(granted: Boolean, localNetwork: Boolean) {

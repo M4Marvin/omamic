@@ -100,6 +100,13 @@ pub fn manual_endpoint(input: String) -> Option<SocketAddr> {
     reachable(&address).then_some(address)
 }
 
+/// A poisoned lock is stale state, never a reason to panic across FFI.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The pairing's state, which `next_state` waits on, and the confirmation
 /// the person gives once the computer accepted.
 struct Shared {
@@ -112,12 +119,15 @@ struct Shared {
 }
 impl Shared {
     fn set(&self, next: PairingState) {
-        *self.state.lock().unwrap() = next;
+        *lock_unpoisoned(&self.state) = next;
         self.changed.notify_all();
     }
     /// The person saw the same code on their computer.
     fn confirm(&self) {
-        if matches!(*self.state.lock().unwrap(), PairingState::Confirming { .. }) {
+        if matches!(
+            *lock_unpoisoned(&self.state),
+            PairingState::Confirming { .. }
+        ) {
             self.confirm.notify_one();
         }
     }
@@ -170,6 +180,28 @@ impl Pairing {
         let worker = std::thread::Builder::new()
             .name("omamic-pairing".into())
             .spawn(move || {
+                // If this thread ever panics/exits without a terminal state,
+                // waiters must see Failed, not spin in next_state forever
+                // (mirrors ClosePublished on the engine worker).
+                struct FailOnExit(Arc<Shared>);
+                impl Drop for FailOnExit {
+                    fn drop(&mut self) {
+                        let terminal = matches!(
+                            &*lock_unpoisoned(&self.0.state),
+                            PairingState::Accepted { .. }
+                                | PairingState::Failed { .. }
+                                | PairingState::Cancelled
+                        );
+                        if !terminal {
+                            self.0.set(PairingState::Failed {
+                                failure: Failure::Internal {
+                                    detail: "pairing worker exited".into(),
+                                },
+                            });
+                        }
+                    }
+                }
+                let _guard = FailOnExit(worker_state.clone());
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -201,16 +233,16 @@ impl Pairing {
     }
 
     pub fn state(&self) -> PairingState {
-        self.state.state.lock().unwrap().clone()
+        lock_unpoisoned(&self.state.state).clone()
     }
 
     /// Blocks until the state is no longer `seen`.
     pub fn next_state(&self, seen: PairingState) -> PairingState {
-        let state = self.state.state.lock().unwrap();
+        let state = lock_unpoisoned(&self.state.state);
         self.state
             .changed
             .wait_while(state, |state| *state == seen)
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -263,8 +295,13 @@ async fn pair(
         identity.private_key,
     )?);
     let result = tokio::select! {
-        _ = cancel.notified() => Ok(PairingState::Cancelled),
+        biased;
         result = exchange(&endpoint, &identity.certificate, &ask, &state, &cancel) => result,
+        // Once the phone's confirm is on the wire (`committed`), a late
+        // cancel must not abandon a pairing the computer is committing.
+        _ = cancel.notified(), if !state.committed.load(Ordering::Acquire) => {
+            Ok(PairingState::Cancelled)
+        }
     };
     // The runtime ends with this call; without waiting, CLOSE is never sent and
     // the computer keeps prompting for a phone that already gave up.
@@ -339,6 +376,7 @@ async fn exchange(
             if !ask.trusted {
                 state.set(PairingState::Confirming { code });
                 let confirmed = tokio::select! {
+                    biased;
                     _ = state.confirm.notified() => true,
                     _ = cancel.notified() => false,
                 };

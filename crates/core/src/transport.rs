@@ -562,6 +562,14 @@ impl MediaSender {
         self.oversized
     }
 
+    /// Records a frame dropped before `send` because the path limit cannot
+    /// carry even the smallest encode (see `Encoder::fits`). Counted exactly
+    /// like an oversize drop inside `send`, so telemetry/adaptation react.
+    pub fn note_oversized(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+        self.oversized = self.oversized.saturating_add(1);
+    }
+
     pub async fn send(&mut self, connection: &quinn::Connection, packet: &[u8]) -> Result<bool> {
         if packet.len()
             > connection

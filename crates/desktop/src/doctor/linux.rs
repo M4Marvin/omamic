@@ -128,14 +128,33 @@ fn firewall() -> Check {
         })
 }
 
+/// Whether UFW `user.rules` text allows UDP `port`: some non-comment line
+/// (trimmed, lowercased) naming the port as a token (or `--dport <port>` /
+/// `<port>/udp`), `udp`, and `accept` (iptables, what user.rules actually
+/// contains) or `allow`.
+fn ufw_rules_allow_port(rules: &str, port: u16) -> bool {
+    let port = port.to_string();
+    rules.lines().any(|line| {
+        let line = line.trim().to_lowercase();
+        !line.is_empty()
+            && !line.starts_with('#')
+            && line.contains("udp")
+            && (line.contains("accept") || line.contains("allow"))
+            && line.split_whitespace().any(|token| {
+                token == port
+                    || token == format!("{port}/udp")
+                    || token
+                        .strip_prefix("--dport=")
+                        .is_some_and(|rest| rest == port)
+            })
+    })
+}
+
 fn ufw() -> Check {
     let label = "firewall";
-    let port = PORT.to_string();
     match std::fs::read_to_string("/etc/ufw/user.rules") {
         Ok(rules) => {
-            let allows = rules.lines().any(|line| {
-                line.contains(port.as_str()) && line.contains("udp") && line.contains("allow")
-            });
+            let allows = ufw_rules_allow_port(&rules, PORT);
             if allows {
                 Check::pass(label, format!("ufw allows UDP {PORT}"))
             } else {
@@ -228,5 +247,41 @@ fn discovery() -> Check {
             format!("UDP 5353 is unavailable ({error}); phones may not discover this computer"),
             "pair by IP: enter this computer's address in the omamic app",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ufw_rules_allow_port_matches_real_user_rules() {
+        // Real /etc/ufw/user.rules lines are iptables rules ending in
+        // ACCEPT, never the word "allow".
+        let rules = "-A ufw-user-input -p udp --dport 47165 -j ACCEPT\n";
+        assert!(ufw_rules_allow_port(rules, 47165));
+        assert!(ufw_rules_allow_port(
+            "-A ufw-user-input -p udp --dport=47165 -j ACCEPT\n",
+            47165
+        ));
+        assert!(ufw_rules_allow_port("47165/udp ALLOW\n", 47165));
+        // A commented-out rule allows nothing.
+        assert!(!ufw_rules_allow_port(
+            "# -A ufw-user-input -p udp --dport 47165 -j ACCEPT\n",
+            47165
+        ));
+        // DROP, TCP, and a different port do not allow UDP 47165.
+        assert!(!ufw_rules_allow_port(
+            "-A ufw-user-input -p udp --dport 47165 -j DROP\n",
+            47165
+        ));
+        assert!(!ufw_rules_allow_port(
+            "-A ufw-user-input -p tcp --dport 47165 -j ACCEPT\n",
+            47165
+        ));
+        assert!(!ufw_rules_allow_port(
+            "-A ufw-user-input -p udp --dport 47166 -j ACCEPT\n",
+            47165
+        ));
     }
 }

@@ -114,6 +114,19 @@ impl Encoder {
         self.bitrate = next;
         Ok(())
     }
+    /// Smallest datagram `encode` can take at the current bitrate: header
+    /// plus one second of media at `bitrate` bits/s over 8000 (10 ms frames).
+    pub fn min_frame_bytes(&self) -> usize {
+        HEADER + self.bitrate as usize / 800
+    }
+
+    /// Whether `limit` can carry even the smallest frame right now. A
+    /// transiently tight path limit fails this check: callers drop the frame
+    /// and step the bitrate down instead of failing the session.
+    pub fn fits(&self, limit: usize) -> bool {
+        limit >= self.min_frame_bytes()
+    }
+
     /// Encodes one frame into `[header][primary][previous length][previous]`,
     /// repeating the last frame so a single lost datagram costs nothing. A
     /// tail too long or a path too small simply ships without it.
@@ -124,9 +137,7 @@ impl Encoder {
         path_limit: usize,
     ) -> Result<usize, &'static str> {
         let limit = packet.len().min(path_limit).min(MAX_DATAGRAM);
-        if limit < HEADER + self.bitrate as usize / 800
-            || pcm.len() != FRAME * self.config.channels()
-        {
+        if limit < self.min_frame_bytes() || pcm.len() != FRAME * self.config.channels() {
             return Err("codec frame/limit");
         }
         let size = self
@@ -273,6 +284,29 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_tight_path_limit_fails_fits_instead_of_encoding() {
+        for stream in Stream::ALL {
+            let config = Config {
+                stream,
+                epoch: NonZeroU32::MIN,
+            };
+            let mut encoder = Encoder::try_new(config).unwrap();
+            let pcm = [0.0; FRAME * 2];
+            let pcm = &pcm[..FRAME * config.channels()];
+            let mut packet = [0; MAX_DATAGRAM];
+            // A zero/tight path MTU cannot carry any frame, at any bitrate:
+            // callers use fits() to drop the frame gracefully (step the
+            // bitrate down) rather than letting encode's Err kill the session.
+            assert!(!encoder.fits(0));
+            assert!(!encoder.fits(50));
+            assert!(encoder.encode(pcm, &mut packet, 0).is_err());
+            assert!(encoder.encode(pcm, &mut packet, 50).is_err());
+            assert!(encoder.fits(MAX_DATAGRAM));
+            assert!(encoder.encode(pcm, &mut packet, MAX_DATAGRAM).is_ok());
+        }
+    }
+
     #[test]
     fn every_packet_after_the_first_carries_the_previous_frame() {
         let config = Config {

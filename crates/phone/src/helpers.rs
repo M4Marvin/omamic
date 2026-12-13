@@ -80,16 +80,23 @@ pub struct VoiceRebase {
 }
 
 impl Subnet {
+    /// Network mask, or `None` for a degenerate prefix: `/0` matches
+    /// nothing (fail closed) and `> 32` would underflow the shift.
+    fn mask(&self) -> Option<u32> {
+        match self.prefix {
+            1..=32 => Some(u32::MAX << (32 - self.prefix)),
+            _ => None,
+        }
+    }
+
     pub fn contains_socket(&self, endpoint: SocketAddr) -> bool {
         let IpAddr::V4(ip) = endpoint.ip() else {
             return false;
         };
-        let value = u32::from(ip);
-        let mask = if self.prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - self.prefix)
+        let Some(mask) = self.mask() else {
+            return false;
         };
+        let value = u32::from(ip);
         (value & mask) == (self.address & mask)
     }
 
@@ -106,10 +113,8 @@ impl Subnet {
             };
             value = (value << 8) | u32::from(octet);
         }
-        let mask = if self.prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - self.prefix)
+        let Some(mask) = self.mask() else {
+            return false;
         };
         (value & mask) == (self.address & mask)
     }
@@ -310,6 +315,39 @@ mod tests {
             assert_eq!(edited.eq.len(), 3);
             assert!(edited.eq.iter().all(|band| (-12..=12).contains(band)));
         }
+    }
+
+    #[test]
+    fn subnet_prefix_out_of_range_matches_nothing() {
+        let endpoint = "192.168.1.20:47165";
+        assert!(
+            !Subnet {
+                address: 0xc0a8_0100,
+                prefix: 33
+            }
+            .contains(endpoint)
+        );
+        assert!(
+            !Subnet {
+                address: 0,
+                prefix: 0
+            }
+            .contains(endpoint)
+        );
+        assert!(
+            !Subnet {
+                address: 0xc0a8_0100,
+                prefix: 33
+            }
+            .contains_socket(endpoint.parse().unwrap())
+        );
+        assert!(
+            Subnet {
+                address: 0xc0a8_0100,
+                prefix: 24
+            }
+            .contains(endpoint)
+        );
     }
 
     #[test]

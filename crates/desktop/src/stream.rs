@@ -167,6 +167,21 @@ struct Streaming<'a> {
     buffer_max_ms: f64,
 }
 
+/// Rate-limited warning when the oversized-drop counter moves. Takes the
+/// fields separately so it can run while `encoder`/`capture` are borrowed.
+fn log_oversized(sender: &MediaSender, last_logged: &mut u64, last_log: &mut Option<Instant>) {
+    let oversized = sender.oversized();
+    if oversized != *last_logged {
+        let now = Instant::now();
+        let due = last_log.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+        if due {
+            *last_logged = oversized;
+            *last_log = Some(now);
+            warning!("media packet exceeded path limit; dropped ({oversized} total)");
+        }
+    }
+}
+
 pub async fn run(
     c: &quinn::Connection,
     control: &mut Control,
@@ -417,14 +432,19 @@ impl<'a> Streaming<'a> {
             }
             Err(_) => return self.error(request_id, Code::Invalid).await,
         };
-        let saved = crate::settings::Settings {
-            revision: self.next_revision()?,
-            route: Some(self.ports.route.clone()),
-            label: self.ports.label.clone(),
-            voice: settings,
-            trusted: self.ports.trusted,
-            ..Default::default()
-        };
+        // `--trusted`/`--untrusted` is a one-run override: keep the flag
+        // saved on disk, never the runtime `ports.trusted`.
+        let saved = crate::settings::preserve_saved_trusted(
+            crate::settings::Settings {
+                revision: self.next_revision()?,
+                route: Some(self.ports.route.clone()),
+                label: self.ports.label.clone(),
+                voice: settings,
+                trusted: self.ports.trusted,
+                ..Default::default()
+            },
+            crate::settings::load().is_ok_and(|disk| disk.trusted),
+        );
         let task = tokio::task::spawn_blocking(move || {
             crate::settings::save(&saved).map_err(|e| e.to_string())
         });
@@ -838,18 +858,22 @@ impl<'a> Streaming<'a> {
         if self.session.running[1].is_some() {
             return error(Code::RouteConflict);
         }
-        let saved = crate::settings::Settings {
-            revision: self
-                .ports
-                .revision
-                .checked_add(1)
-                .ok_or("settings revision exhausted")?,
-            label: label(&route, &self.advertised.endpoints),
-            route: Some(route.clone()),
-            voice: self.ports.voice,
-            trusted: self.ports.trusted,
-            ..Default::default()
-        };
+        // Same one-run rule as voice commits: never persist `ports.trusted`.
+        let saved = crate::settings::preserve_saved_trusted(
+            crate::settings::Settings {
+                revision: self
+                    .ports
+                    .revision
+                    .checked_add(1)
+                    .ok_or("settings revision exhausted")?,
+                label: label(&route, &self.advertised.endpoints),
+                route: Some(route.clone()),
+                voice: self.ports.voice,
+                trusted: self.ports.trusted,
+                ..Default::default()
+            },
+            crate::settings::load().is_ok_and(|disk| disk.trusted),
+        );
         let open = open_capture(self.ports, route.clone());
         self.route_work = Some(RouteWork::Apply {
             request_id,
@@ -1099,21 +1123,40 @@ impl<'a> Streaming<'a> {
             }
             self.captured_frames = 0;
             let limit = self.c.max_datagram_size().unwrap_or(0);
-            let size = encoder.encode(&self.captured, &mut self.packet, limit)?;
+            // A transiently tight/zero path limit drops this frame like a
+            // MediaSender oversize — step the bitrate down and skip it,
+            // never tear down the session over one unsendable frame.
+            if !encoder.fits(limit) {
+                self.sender.note_oversized();
+                encoder.adapt(false)?;
+                log_oversized(
+                    &self.sender,
+                    &mut self.last_logged_oversized,
+                    &mut self.last_oversize_log,
+                );
+                continue;
+            }
+            let size = match encoder.encode(&self.captured, &mut self.packet, limit) {
+                Ok(size) => size,
+                Err("codec frame/limit") => {
+                    self.sender.note_oversized();
+                    encoder.adapt(false)?;
+                    log_oversized(
+                        &self.sender,
+                        &mut self.last_logged_oversized,
+                        &mut self.last_oversize_log,
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let sent = self.sender.send(self.c, &self.packet[..size]).await?;
             encoder.adapt(sent)?;
-            let oversized = self.sender.oversized();
-            if oversized != self.last_logged_oversized {
-                let now = Instant::now();
-                let due = self
-                    .last_oversize_log
-                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
-                if due {
-                    self.last_logged_oversized = oversized;
-                    self.last_oversize_log = Some(now);
-                    warning!("media packet exceeded path limit; dropped ({oversized} total)");
-                }
-            }
+            log_oversized(
+                &self.sender,
+                &mut self.last_logged_oversized,
+                &mut self.last_oversize_log,
+            );
         }
         Ok(())
     }

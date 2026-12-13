@@ -17,10 +17,17 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
 import android.os.PowerManager
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 import audio.omamic.native.Settings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * The foreground shell: the notification, the wake and wifi locks and the audio-device watch. Every
@@ -33,6 +40,9 @@ class SessionService : Service() {
     // Wi-Fi power save delivers incoming audio in ~100 ms beacon bursts.
     private lateinit var wifiLocks: List<WifiManager.WifiLock>
     private var foreground = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var stopGeneration: Long = 0
     private var stopFallback: Runnable? = null
     private var foregroundTypes = 0
     private var desktop = ""
@@ -86,13 +96,17 @@ class SessionService : Service() {
                         NotificationManager.IMPORTANCE_LOW,
                     )
                 )
-        audio.registerAudioDeviceCallback(devices, Handler(mainLooper))
+        audio.registerAudioDeviceCallback(devices, mainHandler)
         controller.attachService(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.i(TAG, "onStartCommand action=${intent?.action} gen=$stopGeneration startId=$startId")
         when (intent?.action) {
             START -> {
+                // A new start supersedes any pending stop fallback.
+                stopGeneration++
+                cancelStopFallback()
                 try {
                     val settings =
                         settingsFrom(intent.getBundleExtra("settings") ?: error("Missing settings"))
@@ -104,7 +118,6 @@ class SessionService : Service() {
                             checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                 PackageManager.PERMISSION_GRANTED
                         )
-                    cancelStopFallback()
                     promote(settings)
                     controller.onServiceStarted(settings)
                 } catch (e: Exception) {
@@ -138,13 +151,28 @@ class SessionService : Service() {
                 // after the Activity was swiped away.
                 controller.stop()
                 notify(ServiceState.IDLE, false, false, false, desktop)
+                // Remove any previously scheduled fallback first: a double
+                // STOP must never orphan a runnable that fires early.
+                stopFallback?.let { mainHandler.removeCallbacks(it) }
+                stopFallback = null
+                stopGeneration++
+                val gen = stopGeneration
                 stopFallback = Runnable {
+                        Log.i(TAG, "stop fallback firing gen=$gen current=$stopGeneration")
+                        if (stopGeneration != gen) return@Runnable
                         // A hung RPC must never leave a ghost microphone.
-                        controller.forceStopEngine()
-                        releaseLocks()
-                        removeForeground()
-                        stopSelf()
-                    }.also { Handler(mainLooper).postDelayed(it, 2000) }
+                        // Await the forced stop, and only tear down after it
+                        // returns (serviceScope is Main.immediate, so the
+                        // generation check below still runs on Main).
+                        serviceScope.launch {
+                            controller.forceStopEngineSuspend()
+                            if (stopGeneration != gen) return@launch
+                            Log.i(TAG, "stop fallback tearing down gen=$gen")
+                            releaseLocks()
+                            removeForeground()
+                            stopSelf()
+                        }
+                    }.also { mainHandler.postDelayed(it, 2000) }
             }
         }
         return START_NOT_STICKY
@@ -153,7 +181,9 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        Log.i(TAG, "onDestroy gen=$stopGeneration")
         cancelStopFallback()
+        serviceScope.cancel()
         audio.unregisterAudioDeviceCallback(devices)
         releaseLocks()
         controller.detachServiceIf(this)
@@ -161,7 +191,7 @@ class SessionService : Service() {
     }
 
     private fun cancelStopFallback() {
-        stopFallback?.let { Handler(mainLooper).removeCallbacks(it) }
+        stopFallback?.let { mainHandler.removeCallbacks(it) }
         stopFallback = null
     }
 
@@ -333,5 +363,6 @@ class SessionService : Service() {
         private const val MUTE = "audio.omamic.dx.MUTE"
         private const val CHANNEL = "session"
         private const val NOTIFICATION = 1
+        private const val TAG = "OmamicSvc"
     }
 }

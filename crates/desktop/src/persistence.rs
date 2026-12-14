@@ -19,7 +19,13 @@ const TRUST_LIMIT: usize = 64 * 1024;
 /// identity.rs stores at most 32 KiB encoded (64 KiB once protected).
 const IDENTITY_LIMIT: usize = 64 * 1024;
 
-pub type LoadedSettings = PersistedSettings;
+/// Startup settings plus the trust-derived paired-empty projection,
+/// computed by server::load_startup_settings (the store itself only
+/// returns the persisted settings value).
+pub struct LoadedSettings {
+    pub settings: PersistedSettings,
+    pub paired_empty: bool,
+}
 
 /// Why a persist failed. The split is the durability contract shared by
 /// trust and settings: WriteFailed means the on-disk state is
@@ -77,7 +83,7 @@ impl DesktopStore {
     /// Loads settings, migrating legacy v2 JSON when the v3 shape does not
     /// parse. Absent or unreadable settings fall back to defaults (a corrupt
     /// file is quarantined beside the original first).
-    pub fn load_settings(&self) -> LoadedSettings {
+    pub fn load_settings(&self) -> PersistedSettings {
         let path = self.settings_path();
         let bytes = match crate::platform::read_limited(&path, SETTINGS_LIMIT) {
             Ok(bytes) => bytes,
@@ -126,6 +132,15 @@ impl DesktopStore {
             }
             Err(error) => Err(format!("unable to read trust file: {error}")),
         }
+    }
+
+    /// Loads (or creates) the desktop identity through the private
+    /// identity path: the only sanctioned way to reach identity.json
+    /// outside the store itself.
+    pub fn load_or_create_identity(
+        &self,
+    ) -> std::result::Result<crate::identity::Identity, Box<dyn std::error::Error>> {
+        crate::identity::load_or_create(&self.identity_path())
     }
 
     fn migrate_legacy_identity(&self) -> Result<TrustStore, String> {

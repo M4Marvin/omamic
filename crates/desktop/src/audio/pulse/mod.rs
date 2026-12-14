@@ -413,7 +413,7 @@ fn serve(
     let saved = crate::server::load_startup_settings(claim);
     let route = route
         .cloned()
-        .unwrap_or_else(|| crate::server::core_route(&saved.route));
+        .unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
     let mut server = Server::connect()?;
     let drained = stop_wake.clone();
     let _stop_event = server.mainloop.new_io_event(
@@ -465,7 +465,7 @@ fn serve_connected(
         },
         mic_available: Arc::new(AtomicBool::new(true)),
         route: route_state.clone(),
-        label: crate::server::saved_label(saved, &route_state),
+        label: crate::server::saved_label(&saved.settings, &route_state),
         outputs,
         commands: super::CommandSender::Pulse(CommandSender {
             queue,
@@ -473,7 +473,11 @@ fn serve_connected(
         }),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         trusted_override: trusted,
-        ui: crate::ui_state::UiState::new(true),
+        ui: {
+            let ui = crate::ui_state::UiState::new(true);
+            ui.set_paired_empty(saved.paired_empty);
+            ui
+        },
     };
     let network = crate::server::start(claim, hardware, || stop(0))?;
     let result = pump(

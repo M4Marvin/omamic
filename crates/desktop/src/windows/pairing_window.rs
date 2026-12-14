@@ -66,6 +66,11 @@ pub fn notify_if_open() {
 pub fn show_or_focus(ui: &Arc<UiState>) {
     let raw = ACTIVE_HWND.load(Ordering::Acquire);
     if raw != 0 {
+        // Re-focus always requests a fresh bound token: never leave a
+        // stale/dead QR on screen.
+        ui.set_just_paired_phone(None);
+        ui.clear_pairing_uri();
+        ui.activate_qr_pairing();
         let hwnd = raw as HWND;
         // SAFETY: `hwnd` is an active window owned by the UI thread.
         unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
@@ -75,6 +80,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     }
 
     ui.set_just_paired_phone(None);
+    ui.clear_pairing_uri();
     ui.activate_qr_pairing();
 
     let class_name = wide("omamicPairingWindow");

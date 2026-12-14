@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 /// Detach-drops a voice worker off the async runtime: dropping it inline
 /// would join its thread on a tokio worker.
-fn retire(worker: Option<Worker>) {
+fn retire_worker_blocking(worker: Option<Worker>) {
     if let Some(worker) = worker {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -54,6 +54,16 @@ fn push_mic_samples(ui: &UiState, mic: &mut PcmProducer, slice: &mut [f32]) -> u
 /// ring producer, demand consumer, wake handle, reset flag, and capture
 /// route move by value into the pump and back out on shutdown, so two
 /// sessions can never hold the rig at once by construction.
+/// Pump-side failures reported to the coordinator instead of wedging
+/// silently: the loop stops (Drop returns the rig) or the affected
+/// stream is torn down by DesktopCore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumpFault {
+    WakeListener,
+    MicReceiver,
+    PlaybackEncoder,
+}
+
 pub struct SessionAudioRig {
     pub mic: PcmProducer,
     pub demand: rtrb::Consumer<Demand>,
@@ -75,7 +85,9 @@ pub enum MediaPumpCmd {
         op: OpId,
         worker: Option<Box<Worker>>,
     },
-    RetireVoiceWorker,
+    RetireVoiceWorker {
+        op: OpId,
+    },
     SetCaptureRoute(Option<CaptureRoute>),
     Shutdown {
         ack: oneshot::Sender<SessionAudioRig>,
@@ -140,11 +152,24 @@ impl MediaPumpHandle {
     }
 
     pub fn install_voice_worker(&self, op: OpId, worker: Option<Box<Worker>>) -> bool {
-        self.send(MediaPumpCmd::InstallVoiceWorker { op, worker })
+        match self
+            .tx
+            .send(MediaPumpCmd::InstallVoiceWorker { op, worker })
+        {
+            Ok(()) => true,
+            Err(error) => {
+                // The pump task is gone: drop the worker off-thread
+                // instead of joining its thread on this one.
+                if let MediaPumpCmd::InstallVoiceWorker { worker, .. } = error.0 {
+                    retire_worker_blocking(worker.map(|boxed| *boxed));
+                }
+                false
+            }
+        }
     }
 
-    pub fn retire_voice_worker(&self) -> bool {
-        self.send(MediaPumpCmd::RetireVoiceWorker)
+    pub fn retire_voice_worker(&self, op: OpId) -> bool {
+        self.send(MediaPumpCmd::RetireVoiceWorker { op })
     }
 
     pub fn set_capture_route(&self, route: Option<CaptureRoute>) -> bool {
@@ -238,7 +263,7 @@ impl Drop for Pump {
     fn drop(&mut self) {
         if self.armed {
             self.reset.store(true, Ordering::Release);
-            retire(self.voice.take());
+            retire_worker_blocking(self.voice.take());
             // Task aborted or panicked before Shutdown: hand the rig
             // back through the return channel so the caller reclaims
             // audio hardware ownership instead of leaking it.
@@ -303,6 +328,10 @@ impl Pump {
         }
     }
 
+    fn fault(&self, fault: PumpFault) {
+        let _ = self.events.send(CoordinatorInput::PumpFault(fault));
+    }
+
     async fn run(&mut self, rx: &mut mpsc::UnboundedReceiver<MediaPumpCmd>) {
         loop {
             tokio::select! {
@@ -314,7 +343,7 @@ impl Pump {
                             self.encoder = None;
                             self.mic_block.clear();
                             self.captured_frames = 0;
-                            retire(self.voice.take());
+                            retire_worker_blocking(self.voice.take());
                             self.voice_op = None;
                             self.reset.store(true, Ordering::Release);
                             // Move the rig out and disarm the Drop guard
@@ -322,8 +351,13 @@ impl Pump {
                             // audio write can happen after the ack.
                             let rig = self.take_rig();
                             self.armed = false;
-                            if let Some(rig) = rig {
-                                let _ = ack.send(rig);
+                            if let Some(rig) = rig
+                                && let Err(rig) = ack.send(rig)
+                                && let Some(tx) = self.rig_return.take()
+                            {
+                                // Ack receiver gone: forward the rig into
+                                // the return channel instead of losing it.
+                                let _ = tx.send(rig);
                             }
                             return;
                         }
@@ -348,8 +382,9 @@ impl Pump {
                     if ready.is_ok() {
                         self.audio_ready().await;
                     } else {
-                        warning!("media pump wake listener failed; disabling wakeups");
-                        self.wake_listener = None;
+                        warning!("media pump wake listener failed; stopping pump loop");
+                        self.fault(PumpFault::WakeListener);
+                        break;
                     }
                 }
                 changed = omamic_core::optional(
@@ -382,10 +417,12 @@ impl Pump {
                     Ok(Err(error)) => {
                         warning!("microphone receiver setup failed: {error}");
                         self.receiver = None;
+                        self.fault(PumpFault::MicReceiver);
                     }
                     Err(error) => {
                         warning!("microphone receiver task failed: {error}");
                         self.receiver = None;
+                        self.fault(PumpFault::MicReceiver);
                     }
                 }
                 self.reset.store(true, Ordering::Release);
@@ -404,14 +441,23 @@ impl Pump {
                 };
                 // Opus allocates native encoder state off the async runtime.
                 match tokio::task::spawn_blocking(move || Encoder::try_new(config)).await {
-                    Ok(Ok(encoder)) => self.encoder = Some(encoder),
+                    Ok(Ok(encoder)) => {
+                        self.encoder = Some(encoder);
+                        // Drain queued capture samples immediately
+                        // instead of waiting for the next callback.
+                        if let Some(wake) = &self.wake {
+                            wake.signal();
+                        }
+                    }
                     Ok(Err(error)) => {
                         warning!("playback encoder setup failed: {error}");
                         self.encoder = None;
+                        self.fault(PumpFault::PlaybackEncoder);
                     }
                     Err(error) => {
                         warning!("playback encoder task failed: {error}");
                         self.encoder = None;
+                        self.fault(PumpFault::PlaybackEncoder);
                     }
                 }
             }
@@ -420,13 +466,25 @@ impl Pump {
                 self.captured_frames = 0;
             }
             MediaPumpCmd::InstallVoiceWorker { op, worker } => {
-                retire(self.voice.take());
-                self.voice_op = worker.is_some().then_some(op);
-                self.voice = worker.map(|boxed| *boxed);
+                if let Some(current) = self.voice_op
+                    && op.0 < current.0
+                {
+                    // Stale install superseded by the active worker:
+                    // retire the incoming one off-thread, keep current.
+                    retire_worker_blocking(worker.map(|boxed| *boxed));
+                } else {
+                    retire_worker_blocking(self.voice.take());
+                    self.voice_op = worker.is_some().then_some(op);
+                    self.voice = worker.map(|boxed| *boxed);
+                }
             }
-            MediaPumpCmd::RetireVoiceWorker => {
-                self.voice_op = None;
-                retire(self.voice.take());
+            MediaPumpCmd::RetireVoiceWorker { op } => {
+                // Op-aware: a stale retire must never touch a newer
+                // session's worker.
+                if self.voice_op == Some(op) {
+                    self.voice_op = None;
+                    retire_worker_blocking(self.voice.take());
+                }
             }
             MediaPumpCmd::SetCaptureRoute(route) => {
                 self.capture = route;
@@ -561,6 +619,9 @@ impl Pump {
                     // Flush pre-change samples from the virtual mic ring:
                     // the reset flag makes the mic consumer clear its ring.
                     self.reset.store(true, Ordering::Release);
+                    // Never push the pre-reset block: loop back and
+                    // re-render fresh post-reset audio instead.
+                    continue;
                 }
                 if let Some(voice) = &mut self.voice
                     && let Err(error) = voice.process(&mut self.mic_block.samples).await

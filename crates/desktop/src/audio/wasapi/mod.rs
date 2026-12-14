@@ -516,7 +516,7 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     crate::platform::pro_audio_thread();
     let saved = crate::server::load_startup_settings(claim);
     let trusted_override = trusted;
-    let route = route.unwrap_or_else(|| crate::server::core_route(&saved.route));
+    let route = route.unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
     let route_state = crate::server::state_route(&route);
     let mut render = MicSink::open()
         .inspect_err(|error| warning!("virtual microphone unavailable: {error}"))
@@ -563,7 +563,7 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
             },
             mic_available: mic_available.clone(),
             route: route_state.clone(),
-            label: crate::server::saved_label(&saved, &route_state),
+            label: crate::server::saved_label(&saved.settings, &route_state),
             outputs,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -572,8 +572,12 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
         },
         stop,
     )?;
-    let _tray =
-        crate::windows::tray::start(ui.clone(), ui.paired_empty(), saved.check_updates, stop);
+    let _tray = crate::windows::tray::start(
+        ui.clone(),
+        saved.paired_empty,
+        saved.settings.check_updates,
+        stop,
+    );
     let signal = Arc::new(Signal::new()?);
     let (prepared, ready) = mpsc::sync_channel(4);
     let prepared = Handoff {

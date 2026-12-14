@@ -79,7 +79,7 @@ fn serve(
     let trusted_override = trusted;
     let route = route
         .cloned()
-        .unwrap_or_else(|| crate::server::core_route(&saved.route));
+        .unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
     let route_state = crate::server::state_route(&route);
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_rc(None)?;
@@ -108,12 +108,16 @@ fn serve(
         },
         mic_available: Arc::new(AtomicBool::new(true)),
         route: route_state.clone(),
-        label: crate::server::saved_label(&saved, &route_state),
+        label: crate::server::saved_label(&saved.settings, &route_state),
         outputs: graph.changes(),
         commands: crate::audio::CommandSender::PipeWire(commands),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         trusted_override,
-        ui: crate::ui_state::UiState::new(true),
+        ui: {
+            let ui = crate::ui_state::UiState::new(true);
+            ui.set_paired_empty(saved.paired_empty);
+            ui
+        },
     };
     let (failed, failure) = pw::channel::channel::<()>();
     let _failure = failure.attach(mainloop.loop_(), {

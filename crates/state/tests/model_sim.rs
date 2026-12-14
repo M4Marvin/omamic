@@ -14,7 +14,7 @@ use omamic_state::registry::{PhoneRegistry, SavedDesktop};
 use omamic_state::trust::TrustStore;
 use omamic_state::types::{
     CertDer, CloseCode, Code, ConnId, DeviceId, DisplayName, Endpoint, EndpointList, EndpointText,
-    Failure, Fingerprint, GainDb, Generation, MonoMs, OpId, PairToken, PersistedSettings,
+    Epoch, Failure, Fingerprint, GainDb, Generation, MonoMs, OpId, PairToken, PersistedSettings,
     PlatformText, ReqId, Revision, Route, Stream, Suppression, SuppressionList, UnixSecs,
     VoiceRuntime, VoiceSettings,
 };
@@ -203,6 +203,8 @@ struct Sim {
     saw_trust_persist_err: bool,
     saw_handover_timeout: bool,
     saw_pairing_abort: bool,
+    sim_mic_running: Option<Epoch>,
+    sim_playback_running: Option<Epoch>,
 }
 
 impl Sim {
@@ -343,6 +345,8 @@ impl Sim {
             saw_trust_persist_err: false,
             saw_handover_timeout: false,
             saw_pairing_abort: false,
+            sim_mic_running: None,
+            sim_playback_running: None,
         }
     }
 
@@ -453,13 +457,17 @@ impl Sim {
                             result,
                         }));
                 }
-                DesktopEffect::SpawnVoiceWorker { op, voice } => {
+                DesktopEffect::SpawnVoiceWorker { op, voice, .. } => {
                     self.worker_trace.push(format!(
                         "spawn {op:?} desk_mic={:?}",
                         self.desktop.snapshot().running.mic
                     ));
                     self.workers.insert(op, Some(voice));
                     self.mic_worker_ops.insert(op);
+                    // Live tracking is effect-driven only: the spawn
+                    // effect itself promotes this worker. Failure and
+                    // retire effects clear it again.
+                    self.live_worker = Some((op, voice));
                     if self.fault_next_worker_failed {
                         self.fault_next_worker_failed = false;
                         self.queue
@@ -522,16 +530,31 @@ impl Sim {
                 }
                 DesktopEffect::SwapVoiceWorker { op } => {
                     self.worker_trace.push(format!("swap {op:?}"));
-                    let voice = self.desktop.snapshot().voice;
-                    if let Some((old_op, _)) = self.live_worker
-                        && old_op != op
-                    {
-                        self.workers.remove(&old_op);
-                        self.mic_worker_ops.remove(&old_op);
+                    // The swapped worker's voice arrived with its earlier
+                    // PrepareVoiceWorker effect; never peek at the core
+                    // snapshot to reconstruct shadow state.
+                    if let Some(Some(voice)) = self.workers.get(&op).copied() {
+                        if let Some((old_op, _)) = self.live_worker
+                            && old_op != op
+                        {
+                            self.workers.remove(&old_op);
+                            self.mic_worker_ops.remove(&old_op);
+                        }
+                        self.mic_worker_ops.insert(op);
+                        self.live_worker = Some((op, voice));
                     }
-                    self.workers.insert(op, Some(voice));
-                    self.mic_worker_ops.insert(op);
-                    self.live_worker = Some((op, voice));
+                }
+                DesktopEffect::StartMicStream { epoch } => {
+                    self.sim_mic_running = Some(epoch);
+                }
+                DesktopEffect::StopMicStream => {
+                    self.sim_mic_running = None;
+                }
+                DesktopEffect::StartPlaybackStream { epoch } => {
+                    self.sim_playback_running = Some(epoch);
+                }
+                DesktopEffect::StopPlaybackStream => {
+                    self.sim_playback_running = None;
                 }
                 DesktopEffect::AcquireAudioHardware { session_op } => {
                     assert!(
@@ -1213,24 +1236,16 @@ impl Sim {
         self.oracle();
     }
 
-    fn sync_live_worker(&mut self) {
-        let snapshot = self.desktop.snapshot();
-        if snapshot.running.mic.is_none() {
-            self.live_worker = None;
-        } else if self.live_worker.is_none()
-            && let Some((op, Some(voice))) = self
-                .workers
-                .iter()
-                .find(|(op, voice)| voice.is_some() && self.mic_worker_ops.contains(op))
-                .map(|(op, voice)| (*op, *voice))
-        {
-            self.live_worker = Some((op, voice));
-        }
-    }
-
     fn oracle(&mut self) {
-        self.sync_live_worker();
         let snapshot = self.desktop.snapshot();
+        assert_eq!(
+            self.sim_mic_running, snapshot.running.mic,
+            "sim mic stream diverged from DesktopCore snapshot"
+        );
+        assert_eq!(
+            self.sim_playback_running, snapshot.running.playback,
+            "sim playback stream diverged from DesktopCore snapshot"
+        );
         assert!(
             snapshot.generation.0 >= self.last_generation,
             "generation went backwards: {} < {}",
@@ -1395,6 +1410,14 @@ impl Sim {
         assert!(self.queue.is_empty(), "queue not drained at quiescence");
         self.oracle();
         let snapshot = self.desktop.snapshot();
+        assert_eq!(
+            self.sim_mic_running, snapshot.running.mic,
+            "at quiescence sim mic diverged from DesktopCore snapshot"
+        );
+        assert_eq!(
+            self.sim_playback_running, snapshot.running.playback,
+            "at quiescence sim playback diverged from DesktopCore snapshot"
+        );
         assert_eq!(
             &snapshot.persisted,
             self.shadow_persisted
@@ -3451,4 +3474,339 @@ fn persisting_trust_watchdog_fails_closed_via_next_deadline() {
         "a late persist ack must not resurrect the core"
     );
     assert!(sim.phones[2].snapshot().saved.is_empty());
+}
+
+fn owner_core(mic_available: bool) -> (DesktopCore, ConnId) {
+    let mut trust = TrustStore::new();
+    trust = trust
+        .approve(&cert(&[100]), &display("Phone 0"), UnixSecs(0), None)
+        .expect("seed trust");
+    let mut core = DesktopCore::new(
+        DesktopConfig {
+            desktop_cert: cert(&[77]),
+            mic_available,
+            voice_runtime: VoiceRuntime::Off,
+            trusted_mode: false,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: endpoint_text("Studio PC"),
+            endpoints: EndpointList::new(vec![]).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression list"),
+            persisted: PersistedSettings::default(),
+        },
+        trust,
+    );
+    let conn = ConnId(1);
+    core.handle(
+        MonoMs(0),
+        UnixSecs(0),
+        DesktopEvent::ConnectionOpened {
+            conn,
+            cert: cert(&[100]),
+            source: PeerSourceId(1),
+        },
+    );
+    core.handle(
+        MonoMs(0),
+        UnixSecs(0),
+        DesktopEvent::ConnectionAuthenticated { conn },
+    );
+    let fx = wire_effects(
+        &mut core,
+        conn,
+        1,
+        ClientMessage::Acquire {
+            expected_generation: None,
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::AcquireAudioHardware { .. })),
+        "owner_core must hold the lease: {fx:?}"
+    );
+    (core, conn)
+}
+
+fn wire_effects(
+    core: &mut DesktopCore,
+    conn: ConnId,
+    req: u32,
+    message: ClientMessage,
+) -> Vec<DesktopEffect> {
+    core.handle(
+        MonoMs(0),
+        UnixSecs(0),
+        DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(ReqId::new(req).expect("req id"), message),
+        },
+    )
+}
+
+fn rejected_code(effects: &[DesktopEffect]) -> Option<Code> {
+    effects.iter().find_map(|effect| match effect {
+        DesktopEffect::Send {
+            record:
+                ServerRecord::Reply {
+                    message: ServerReply::Error { code },
+                    ..
+                },
+            ..
+        } => Some(*code),
+        _ => None,
+    })
+}
+
+#[test]
+fn rejected_start_never_emits_start_mic_stream() {
+    let epoch1 = Epoch::new(1).expect("epoch 1");
+    let epoch2 = Epoch::new(2).expect("epoch 2");
+
+    // Mic unavailable: RouteConflict, and no stream effect at all.
+    let (mut core, conn) = owner_core(false);
+    let fx = wire_effects(
+        &mut core,
+        conn,
+        2,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: epoch1,
+        },
+    );
+    assert_eq!(rejected_code(&fx), Some(Code::RouteConflict), "{fx:?}");
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StartMicStream { .. })),
+        "rejected start emitted StartMicStream: {fx:?}"
+    );
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::SpawnVoiceWorker { .. })),
+        "rejected start spawned a worker: {fx:?}"
+    );
+
+    // Busy: a second Start while the first is Starting is rejected.
+    let (mut core, conn) = owner_core(true);
+    let fx = wire_effects(
+        &mut core,
+        conn,
+        2,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: epoch1,
+        },
+    );
+    let worker_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("accepted start spawns a worker");
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StartMicStream { .. })),
+        "start must not emit StartMicStream before the worker is ready: {fx:?}"
+    );
+    let fx = wire_effects(
+        &mut core,
+        conn,
+        3,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: epoch2,
+        },
+    );
+    assert_eq!(rejected_code(&fx), Some(Code::Busy), "{fx:?}");
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StartMicStream { .. })),
+        "busy start emitted StartMicStream: {fx:?}"
+    );
+
+    // Stale epoch: after a completed start/stop cycle, epoch 1 is replayed.
+    let fx = core.handle(
+        MonoMs(0),
+        UnixSecs(0),
+        DesktopEvent::MicWorkerReady { op: worker_op },
+    );
+    assert!(
+        fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::StartMicStream { epoch } if *epoch == epoch1
+        )),
+        "worker-ready must emit StartMicStream: {fx:?}"
+    );
+    let fx = wire_effects(
+        &mut core,
+        conn,
+        4,
+        ClientMessage::Stop {
+            stream: Stream::Mic,
+        },
+    );
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopMicStream)),
+        "stop must emit StopMicStream: {fx:?}"
+    );
+    let fx = wire_effects(
+        &mut core,
+        conn,
+        5,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: epoch1,
+        },
+    );
+    assert_eq!(rejected_code(&fx), Some(Code::Invalid), "{fx:?}");
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StartMicStream { .. })),
+        "stale start emitted StartMicStream: {fx:?}"
+    );
+}
+
+#[test]
+fn capture_faulted_stops_playback_without_touching_mic_or_availability() {
+    let mut sim = sim2();
+    let conn = sim.alloc_conn();
+    sim.conn_phone.insert(conn, 0);
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionOpened {
+            conn,
+            cert: sim.phone_certs[0].clone(),
+            source: PeerSourceId(1),
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionAuthenticated {
+            conn,
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(
+                ReqId::new(10).unwrap(),
+                ClientMessage::Acquire {
+                    expected_generation: None,
+                },
+            ),
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(
+                ReqId::new(11).unwrap(),
+                ClientMessage::Start {
+                    stream: Stream::Mic,
+                    epoch: Epoch::new(1).unwrap(),
+                },
+            ),
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(
+                ReqId::new(12).unwrap(),
+                ClientMessage::Start {
+                    stream: Stream::Playback,
+                    epoch: Epoch::new(1).unwrap(),
+                },
+            ),
+        }));
+    sim.deliver_all();
+    let running = sim.desktop.snapshot().running;
+    assert!(
+        running.mic.is_some(),
+        "mic running before fault: {running:?}"
+    );
+    assert!(
+        running.playback.is_some(),
+        "playback running before fault: {running:?}"
+    );
+
+    let fx = sim
+        .desktop
+        .handle(sim.now(), sim.wall(), DesktopEvent::CaptureFaulted);
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream)),
+        "capture fault must emit StopPlaybackStream: {fx:?}"
+    );
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopMicStream)),
+        "capture fault must not emit StopMicStream: {fx:?}"
+    );
+    sim.process_desktop_effects(fx);
+    sim.deliver_all();
+
+    let snap = sim.desktop.snapshot();
+    assert!(
+        snap.running.mic.is_some(),
+        "mic must keep running after capture fault"
+    );
+    assert!(
+        snap.running.playback.is_none(),
+        "playback must stop after capture fault"
+    );
+    assert!(
+        sim.server_log.iter().rev().any(|(_, record)| matches!(
+            record,
+            ServerRecord::Push {
+                message: ServerPush::DesktopRoutes(routes)
+            } if routes.mic_available == Some(true)
+        )),
+        "mic availability must stay true after capture fault"
+    );
+    sim.quiescence_oracle();
+}
+
+#[test]
+fn mic_worker_failed_during_restart_emits_stop_mic_stream() {
+    let mut sim = sim2();
+    sim.start_phone(0);
+    assert!(
+        sim.desktop.snapshot().running.mic.is_some(),
+        "mic running before restart"
+    );
+    let conn = sim
+        .conn_phone
+        .iter()
+        .find(|(_, owner)| **owner == 0)
+        .map(|(conn, _)| *conn)
+        .expect("phone 0 connection");
+    sim.fault_next_worker_failed = true;
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(
+                ReqId::new(777).unwrap(),
+                ClientMessage::Start {
+                    stream: Stream::Mic,
+                    epoch: Epoch::new(2).unwrap(),
+                },
+            ),
+        }));
+    sim.deliver_all();
+    let snap = sim.desktop.snapshot();
+    assert!(
+        snap.running.mic.is_none(),
+        "failed restart must stop the previously running mic stream"
+    );
+    assert!(
+        sim.server_log.iter().any(|(phone, record)| {
+            *phone == 0
+                && matches!(
+                    record,
+                    ServerRecord::Reply {
+                        id,
+                        message: ServerReply::Error { code: Code::Busy }
+                    } if id.get().get() == 777
+                )
+        }),
+        "restart start must be answered Busy: {:?}",
+        sim.server_log
+    );
+    sim.quiescence_oracle();
 }

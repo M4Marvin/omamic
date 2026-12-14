@@ -463,6 +463,40 @@ struct Voice {
     warmed_at: Option<Instant>,
 }
 
+fn warm_voice(
+    settings: VoiceSettings,
+    history: VecDeque<[f32; FRAME]>,
+    previous_level: Option<(f32, f32)>,
+    passthrough: bool,
+) -> Result<Voice> {
+    #[cfg(not(test))]
+    let _ = passthrough;
+    #[cfg(test)]
+    if passthrough {
+        // Test-only passthrough noise processor inside the real
+        // background thread: exact sample passthrough with no model
+        // cost, so wakeup behavior is exercised deterministically.
+        let warmed_at = (!history.is_empty()).then(Instant::now);
+        let mut pipeline = Pipeline {
+            effects: Effects::try_new(settings),
+            noise: suppression::Processor::None,
+        };
+        for mut frame in history {
+            pipeline.process(&mut frame)?;
+        }
+        if let Some((gain_db, limiter)) = previous_level {
+            pipeline.level.gain_db = gain_db;
+            pipeline.level.limiter = limiter;
+        }
+        return Ok(Voice {
+            pipeline,
+            generation: 0,
+            warmed_at,
+        });
+    }
+    Voice::warm(settings, history, previous_level)
+}
+
 impl Voice {
     fn warm(
         settings: VoiceSettings,
@@ -520,7 +554,13 @@ struct Background {
     input: rtrb::Producer<Job>,
     output: rtrb::Consumer<Reply>,
     thread: Option<thread::JoinHandle<()>>,
-    wake: Wake,
+    /// Caller-to-thread wake (job pushed / stopping): the worker
+    /// thread's listener waits on this.
+    job_wake: Wake,
+    /// Thread-to-caller wake (reply pushed): the caller's listener in
+    /// process_background waits on this. Never shared with job_wake,
+    /// so a reply wakeup can never be stolen by the job wait (H5).
+    reply_wake: Wake,
     desired_generation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
@@ -604,7 +644,13 @@ impl Worker {
         let retained_history = history.clone();
         let warmed_at = (!history.is_empty()).then(Instant::now);
         if suppression::is_background(settings.suppression) {
-            return Self::warm_background(settings, history, previous_level, retained_history);
+            return Self::warm_background(
+                settings,
+                history,
+                previous_level,
+                retained_history,
+                false,
+            );
         }
         let mut pipeline = InlinePipeline::try_new(settings)?;
         for mut frame in history {
@@ -645,22 +691,25 @@ impl Worker {
         history: VecDeque<[f32; FRAME]>,
         previous_level: Option<(f32, f32)>,
         retained_history: VecDeque<[f32; FRAME]>,
+        passthrough: bool,
     ) -> Result<Self> {
         let (input_tx, mut input_rx) = rtrb::RingBuffer::<Job>::new(VOICE_RING);
         let (mut output_tx, output_rx) = rtrb::RingBuffer::<Reply>::new(VOICE_RING);
-        let wake = Wake::try_new().map_err(|error| error.to_string())?;
+        let job_wake = Wake::try_new().map_err(|error| error.to_string())?;
+        let reply_wake = Wake::try_new().map_err(|error| error.to_string())?;
         let desired_generation = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_generation = desired_generation.clone();
         let thread_stop = stop.clone();
-        let thread_wake = wake.clone();
+        let thread_job_wake = job_wake.clone();
+        let thread_reply_wake = reply_wake.clone();
         let (ready, initialized) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("omamic-voice".into())
             .spawn(move || {
                 // Tract owns thread-local inference state. Build and use it on
                 // this worker rather than asserting Send for upstream objects.
-                let mut voice = match Voice::warm(settings, history, previous_level) {
+                let mut voice = match warm_voice(settings, history, previous_level, passthrough) {
                     Ok(voice) => voice,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -677,14 +726,14 @@ impl Worker {
                         return;
                     }
                 };
-                let listener = match runtime.block_on(async { WakeListener::try_new(thread_wake) })
-                {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        let _ = ready.send(Err(error.to_string()));
-                        return;
-                    }
-                };
+                let listener =
+                    match runtime.block_on(async { WakeListener::try_new(thread_job_wake) }) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
                 if ready.send(Ok::<(), String>(())).is_err() {
                     return;
                 }
@@ -703,6 +752,8 @@ impl Worker {
                             if output_tx.push(reply.clone()).is_err() {
                                 // The reply ring is full; drop this stale result.
                                 let _ = reply;
+                            } else {
+                                thread_reply_wake.signal();
                             }
                         }
                         if thread_stop.load(Ordering::Acquire) {
@@ -725,7 +776,8 @@ impl Worker {
                 input: input_tx,
                 output: output_rx,
                 thread: Some(thread),
-                wake,
+                job_wake,
+                reply_wake,
                 desired_generation,
                 stop,
             }),
@@ -751,6 +803,14 @@ impl Worker {
             wake_listener: None,
         })
     }
+    /// Test-only: a real background thread running the passthrough
+    /// pipeline (no model cost), exercising the actual job/reply wake
+    /// plumbing end to end.
+    #[cfg(test)]
+    fn new_background_for_test(settings: VoiceSettings) -> Result<Self> {
+        Self::warm_background(settings, VecDeque::new(), None, VecDeque::new(), true)
+    }
+
     pub fn is_background(&self) -> bool {
         matches!(self.engine, Engine::Background(_))
     }
@@ -871,7 +931,7 @@ impl Worker {
         self.remember(samples);
         if self.wake_listener.is_none() {
             let wake = match &self.engine {
-                Engine::Background(background) => background.wake.clone(),
+                Engine::Background(background) => background.reply_wake.clone(),
                 Engine::Inline(_) => return Err("background voice state".into()),
             };
             self.wake_listener =
@@ -898,7 +958,7 @@ impl Worker {
             {
                 return Err("Voice worker overloaded or stopped".into());
             }
-            background.wake.signal();
+            background.job_wake.signal();
             // Generation-change frames pay a one-shot model reset on the
             // worker thread; the first reply of a new generation gets a
             // grace allowance instead of counting reset time as inference.
@@ -932,10 +992,24 @@ impl Worker {
                     .as_mut()
                     .ok_or("missing voice wake listener")?
                     .wait();
-                tokio::time::timeout(remaining, wait)
-                    .await
-                    .map_err(|_| "Voice processing deadline missed".to_string())?
-                    .map_err(|error| error.to_string())?;
+                match tokio::time::timeout(remaining, wait).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(error.to_string()),
+                    Err(_) => {
+                        // Final check: the reply may have landed right
+                        // at the deadline.
+                        match background.output.pop() {
+                            Ok(reply)
+                                if reply.generation == generation && reply.seq == expected_seq =>
+                            {
+                                let (processed, level) = reply.result?;
+                                self.last_reply_generation = generation;
+                                break (processed, level);
+                            }
+                            _ => return Err("Voice processing deadline missed".into()),
+                        }
+                    }
+                }
             }
         };
         *samples = processed;
@@ -958,6 +1032,12 @@ impl Worker {
     fn advance_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.publish_generation();
+        // Drain dead replies from the prior generation so they never
+        // sit in the reply ring (the seq check discards them anyway;
+        // draining keeps the small ring from filling with corpses).
+        if let Engine::Background(background) = &mut self.engine {
+            while background.output.pop().is_ok() {}
+        }
     }
     fn back_off(&mut self) {
         self.retry_at = Instant::now() + Duration::from_secs(2u64 << self.retry_attempt);
@@ -974,7 +1054,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         if let Engine::Background(background) = &mut self.engine {
             background.stop.store(true, Ordering::Release);
-            background.wake.signal();
+            background.job_wake.signal();
             if let Some(thread) = background.thread.take() {
                 let _ = thread.join();
             }
@@ -1485,7 +1565,8 @@ mod tests {
         };
         let (input_tx, _input_rx) = rtrb::RingBuffer::<Job>::new(VOICE_RING);
         let (mut output_tx, output_rx) = rtrb::RingBuffer::<Reply>::new(VOICE_RING);
-        let wake = Wake::try_new().expect("wake");
+        let job_wake = Wake::try_new().expect("job wake");
+        let reply_wake = Wake::try_new().expect("reply wake");
         let mut worker = Worker {
             settings,
             history: VecDeque::new(),
@@ -1493,7 +1574,8 @@ mod tests {
                 input: input_tx,
                 output: output_rx,
                 thread: None,
-                wake,
+                job_wake,
+                reply_wake,
                 desired_generation: Arc::new(AtomicU64::new(0)),
                 stop: Arc::new(AtomicBool::new(false)),
             }),
@@ -1546,5 +1628,46 @@ mod tests {
             "frame 2 must return its own reply, never frame 1 stale 0.25"
         );
         assert_eq!(worker.next_seq, 2);
+    }
+
+    #[tokio::test]
+    async fn background_worker_thread_signals_reply_wake_without_timeout() {
+        // Real background thread + split job/reply wakes (H5): every
+        // frame must complete via the reply wakeup, never by timeout
+        // (a stolen/shared wakeup would trip the 20 ms deadline, dry
+        // bypass, and disable the worker).
+        let settings = VoiceSettings {
+            suppression: Suppression::Rnnoise,
+            voice_chain: VoiceChainConfig {
+                high_pass: false,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..Default::default()
+        };
+        let mut worker = Worker::new_background_for_test(settings).expect("background test worker");
+        assert!(worker.is_background());
+        let started = Instant::now();
+        for _ in 0..20 {
+            let mut frame = [0.1f32; FRAME];
+            worker
+                .process(&mut frame)
+                .await
+                .expect("frame processed by background thread");
+            assert_eq!(frame, [0.1f32; FRAME], "passthrough must not alter samples");
+            assert!(!worker.disabled, "frame must not time out into bypass");
+        }
+        // Correct wakeup routing completes every frame almost
+        // immediately; a stolen/missing reply wakeup would burn the
+        // full 20 ms deadline on every frame (final-pop rescue only).
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "20 passthrough frames took {:?}; reply wakeup is not firing",
+            started.elapsed()
+        );
+        assert_eq!(
+            worker.runtime(),
+            omamic_core::protocol::VoiceRuntime::Active
+        );
     }
 }

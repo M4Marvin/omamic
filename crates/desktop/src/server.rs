@@ -98,12 +98,16 @@ pub struct AudioHardware {
 /// The right to serve phones, which one omamic holds for its whole life.
 pub struct Claim {
     _lock: fs::File,
-    path: PathBuf,
+    dir: PathBuf,
 }
 
 impl Claim {
     pub fn dir(&self) -> &Path {
-        self.path.parent().unwrap_or_else(|| Path::new("."))
+        &self.dir
+    }
+
+    pub fn store(&self) -> DesktopStore {
+        DesktopStore::open(self.dir.clone())
     }
 }
 
@@ -115,7 +119,7 @@ pub fn claim() -> Result<Claim> {
     let lock = crate::identity::agent_lock(&directory)?.ok_or("omamic is already running")?;
     Ok(Claim {
         _lock: lock,
-        path: directory.join("identity.json"),
+        dir: directory,
     })
 }
 
@@ -123,11 +127,20 @@ pub fn claim() -> Result<Claim> {
 /// corrupt-file quarantine), so backends never import the legacy
 /// settings module.
 pub fn load_startup_settings(claim: &Claim) -> LoadedSettings {
-    DesktopStore::open(claim.dir().to_path_buf()).load_settings()
+    let store = DesktopStore::open(claim.dir().to_path_buf());
+    let settings = store.load_settings();
+    let paired_empty = store.load_trust().map(|t| t.is_empty()).unwrap_or(false);
+    LoadedSettings {
+        settings,
+        paired_empty,
+    }
 }
 
 /// The saved label names only the saved route.
-pub fn saved_label(saved: &LoadedSettings, route: &StateRoute) -> Option<String> {
+pub fn saved_label(
+    saved: &omamic_state::types::PersistedSettings,
+    route: &StateRoute,
+) -> Option<String> {
     (saved.route == *route)
         .then(|| saved.label.clone())
         .flatten()
@@ -258,6 +271,9 @@ struct LiveCoordinatorRuntime {
     rig_return_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<SessionAudioRig>>>>,
     pending_workers: Arc<Mutex<HashMap<OpId, crate::audio::voice::Worker>>>,
     installed_worker: Arc<Mutex<Option<OpId>>>,
+    playback_active: Arc<AtomicBool>,
+    resolved_watch: Arc<Mutex<Option<Resolved>>>,
+    fatal_tx: watch::Sender<u64>,
     approvals: Arc<Mutex<HashMap<OpId, oneshot::Sender<()>>>>,
     commands: Arc<crate::audio::CommandSender>,
     command_slots: Arc<tokio::sync::Semaphore>,
@@ -266,13 +282,16 @@ struct LiveCoordinatorRuntime {
     discovery_tx: watch::Sender<u64>,
 }
 
+fn retire_worker_blocking(worker: crate::audio::voice::Worker) {
+    tokio::task::spawn_blocking(move || drop(worker));
+}
+
 fn install_worker_on(
     pump: &Mutex<Option<MediaPumpHandle>>,
     pending: &Mutex<HashMap<OpId, crate::audio::voice::Worker>>,
     installed: &Mutex<Option<OpId>>,
     op: OpId,
     worker: crate::audio::voice::Worker,
-    start_mic: Option<Epoch>,
 ) {
     if lock(pump).is_some() {
         let pumped = {
@@ -282,9 +301,6 @@ fn install_worker_on(
                     let pumped = handle.install_voice_worker(op, Some(Box::new(worker)));
                     if pumped {
                         *lock(installed) = Some(op);
-                        if let Some(epoch) = start_mic {
-                            handle.start_mic(epoch);
-                        }
                     }
                     pumped
                 }
@@ -298,7 +314,9 @@ fn install_worker_on(
     }
     // No pump yet: the worker stays pending and is dropped by retire
     // instead of leaking a thread.
-    lock(pending).insert(op, worker);
+    if let Some(old) = lock(pending).insert(op, worker) {
+        retire_worker_blocking(old);
+    }
 }
 
 async fn capture_command<T>(
@@ -306,15 +324,18 @@ async fn capture_command<T>(
     slots: &Arc<tokio::sync::Semaphore>,
     build: impl FnOnce(oneshot::Sender<T>) -> CaptureOperation,
 ) -> Option<T> {
-    let permit = match slots.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => return None,
+    // Bounded end-to-end (permit + reply): a wedged backend must never
+    // hang route opens, inventory, or session release indefinitely.
+    let work = async {
+        let permit = slots.clone().acquire_owned().await.ok()?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        commands.send((build(reply_tx), permit)).ok()?;
+        reply_rx.await.ok()
     };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if commands.send((build(reply_tx), permit)).is_err() {
-        return None;
-    }
-    reply_rx.await.ok()
+    tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .ok()
+        .flatten()
 }
 
 struct ReleaseParts {
@@ -324,6 +345,15 @@ struct ReleaseParts {
     commands: Arc<crate::audio::CommandSender>,
     command_slots: Arc<tokio::sync::Semaphore>,
     installed_worker: Arc<Mutex<Option<OpId>>>,
+    playback_active: Arc<AtomicBool>,
+    fatal_tx: watch::Sender<u64>,
+}
+
+impl ReleaseParts {
+    fn trip_fatal(&self) {
+        let next = self.fatal_tx.borrow().saturating_add(1);
+        let _ = self.fatal_tx.send(next);
+    }
 }
 
 impl ReleaseParts {
@@ -335,6 +365,8 @@ impl ReleaseParts {
             commands: runtime.commands.clone(),
             command_slots: runtime.command_slots.clone(),
             installed_worker: runtime.installed_worker.clone(),
+            playback_active: runtime.playback_active.clone(),
+            fatal_tx: runtime.fatal_tx.clone(),
         }
     }
 }
@@ -346,8 +378,14 @@ async fn release_inner(
     force: bool,
 ) {
     let _ = lock(&parts.installed_worker).take();
+    parts.playback_active.store(false, Ordering::Release);
+    let _ = capture_command::<bool>(&parts.commands, &parts.command_slots, |reply| {
+        CaptureOperation::Active(false, reply)
+    })
+    .await;
     let mut rig = None;
     let taken_pump = lock(&parts.pump).take();
+    let had_pump = taken_pump.is_some();
     if let Some(mut pump) = taken_pump {
         if force {
             pump.abort();
@@ -359,9 +397,13 @@ async fn release_inner(
                     .flatten();
             }
         } else {
-            rig = pump.shutdown().await;
+            rig = tokio::time::timeout(Duration::from_secs(2), pump.shutdown())
+                .await
+                .ok()
+                .flatten();
             if rig.is_none() {
-                // The pump task died before its ack: its Drop guard
+                // Shutdown timed out or the pump task died before its
+                // ack: its Drop guard (or the ack-failure forward)
                 // returns the rig through the return channel instead.
                 let returned = lock(&parts.rig_return_rx).take();
                 if let Some(mut rx) = returned {
@@ -374,20 +416,23 @@ async fn release_inner(
         }
     }
     if let Some(rig) = rig {
-        if rig.capture.is_some() {
-            let _ = capture_command::<bool>(&parts.commands, &parts.command_slots, |reply| {
-                CaptureOperation::Active(false, reply)
-            })
-            .await;
-        }
+        // The rig is back in its idle slot BEFORE the release event:
+        // DesktopCore may grant the next session only after this, and
+        // that grant must find the rig waiting.
         let mut slot = lock(&parts.rig);
         if slot.is_some() {
             warning!("session rig returned while another rig is idle; dropping the extra rig");
         } else {
             *slot = Some(rig);
         }
-    } else {
-        warning!("media pump release for {session_op:?} returned no rig");
+        drop(slot);
+    } else if had_pump {
+        // Rig lost: never tell the core the hardware is released (the
+        // next grant would run pump-less). Trip the fatal path so the
+        // backend restarts the engine cleanly instead.
+        warning!("media pump release for {session_op:?} lost the session rig; restarting engine");
+        parts.trip_fatal();
+        return;
     }
     let _ = tx.send(CoordinatorInput::Desktop(
         DesktopEvent::AudioHardwareReleased { session_op },
@@ -402,7 +447,7 @@ impl LiveCoordinatorRuntime {
         capture_command(&self.commands, &self.command_slots, build).await
     }
 
-    async fn inventory(&self) -> Vec<StateEndpoint> {
+    async fn inventory(&self) -> Option<Vec<StateEndpoint>> {
         let listed = match self
             .capture_command::<std::result::Result<Vec<Endpoint>, String>>(
                 CaptureOperation::Inventory,
@@ -410,20 +455,26 @@ impl LiveCoordinatorRuntime {
             .await
         {
             Some(Ok(listed)) => listed,
-            _ => {
-                warning!("output inventory failed or timed out; keeping previous endpoints");
-                Vec::new()
+            other => {
+                warning!("output inventory failed ({other:?}); keeping previous endpoints");
+                return None;
             }
         };
-        listed
-            .into_iter()
-            .filter_map(|endpoint| {
-                Some(StateEndpoint {
-                    name: EndpointText::new(endpoint.name)?,
-                    label: EndpointText::new(endpoint.label)?,
+        Some(
+            listed
+                .into_iter()
+                .filter_map(|endpoint| {
+                    Some(StateEndpoint {
+                        name: EndpointText::new(endpoint.name)?,
+                        label: EndpointText::new(endpoint.label)?,
+                    })
                 })
-            })
-            .collect()
+                .collect(),
+        )
+    }
+
+    fn resolved_watch(&self) -> Option<Resolved> {
+        lock(&self.resolved_watch).clone()
     }
 
     fn spawn_worker_build(
@@ -431,7 +482,7 @@ impl LiveCoordinatorRuntime {
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         voice: omamic_state::types::VoiceSettings,
-        start_mic: Option<Epoch>,
+        install: bool,
     ) {
         let pump = self.pump.clone();
         let pending = self.pending_workers.clone();
@@ -456,8 +507,8 @@ impl LiveCoordinatorRuntime {
             match built {
                 Ok(Ok(worker)) => {
                     let runtime_state = state_voice_runtime(worker.runtime());
-                    if start_mic.is_some() {
-                        install_worker_on(&pump, &pending, &installed, op, worker, start_mic);
+                    if install {
+                        install_worker_on(&pump, &pending, &installed, op, worker);
                     } else {
                         lock(&pending).insert(op, worker);
                     }
@@ -487,21 +538,53 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         voice: omamic_state::types::VoiceSettings,
-        epoch: Epoch,
+        _epoch: Epoch,
     ) {
-        self.spawn_worker_build(tx, op, voice, Some(epoch));
+        // Install only: DesktopCore starts the mic stream itself via
+        // StartMicStream once this worker reports MicWorkerReady.
+        self.spawn_worker_build(tx, op, voice, true);
     }
 
-    fn playback_started(&self, _conn: ConnId, epoch: Epoch) {
+    fn start_mic_stream(&self, epoch: Epoch) {
+        if let Some(handle) = &*lock(&self.pump) {
+            handle.start_mic(epoch);
+        }
+    }
+
+    fn stop_mic_stream(&self) {
+        if let Some(handle) = &*lock(&self.pump) {
+            handle.stop_mic();
+        }
+    }
+
+    fn start_playback_stream(&self, epoch: Epoch) {
+        self.playback_active.store(true, Ordering::Release);
         if let Some(handle) = &*lock(&self.pump) {
             handle.start_playback(epoch);
         }
+        let commands = self.commands.clone();
+        let command_slots = self.command_slots.clone();
+        tokio::spawn(async move {
+            let _ = capture_command::<bool>(&commands, &command_slots, |reply| {
+                CaptureOperation::Active(true, reply)
+            })
+            .await;
+        });
     }
 
-    fn playback_stopped(&self, _conn: ConnId) {
+    fn stop_playback_stream(&self) {
+        self.playback_active.store(false, Ordering::Release);
         if let Some(handle) = &*lock(&self.pump) {
             handle.stop_playback();
         }
+        let commands = self.commands.clone();
+        let command_slots = self.command_slots.clone();
+        tokio::spawn(async move {
+            let _ = capture_command::<bool>(&commands, &command_slots, |reply| {
+                CaptureOperation::Active(false, reply)
+            })
+            .await;
+        });
     }
 
     fn prepare_voice_worker(
@@ -510,22 +593,23 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         op: OpId,
         voice: omamic_state::types::VoiceSettings,
     ) {
-        self.spawn_worker_build(tx, op, voice, None);
+        self.spawn_worker_build(tx, op, voice, false);
     }
 
     fn retire_voice_worker(&self, op: OpId) {
+        // Never stop the mic stream here: DesktopCore owns stream
+        // start/stop (StopMicStream arrives separately). Retiring is
+        // op-aware so a stale retire cannot touch a newer worker.
         let is_installed = lock(&self.installed_worker).as_ref() == Some(&op);
         if is_installed {
             let _ = lock(&self.installed_worker).take();
             if let Some(handle) = &*lock(&self.pump) {
-                handle.stop_mic();
-                handle.retire_voice_worker();
+                handle.retire_voice_worker(op);
             }
             return;
         }
-        let pending = lock(&self.pending_workers).remove(&op);
-        if let Some(worker) = pending {
-            tokio::task::spawn_blocking(move || drop(worker));
+        if let Some(worker) = lock(&self.pending_workers).remove(&op) {
+            retire_worker_blocking(worker);
         }
     }
 
@@ -558,6 +642,8 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     ) {
         let pump = self.pump.clone();
         let rig_slot = self.rig.clone();
+        let resolved_slot = self.resolved_watch.clone();
+        let playback_active = self.playback_active.clone();
         let commands = self.commands.clone();
         let command_slots = self.command_slots.clone();
         let tx = tx.clone();
@@ -568,19 +654,43 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
                     CaptureOperation::Route(core, reply)
                 })
                 .await;
-            let result = match opened {
+            let result = match opened.flatten() {
                 Some(capture) => {
-                    if lock(&pump).is_some() {
-                        if let Some(handle) = &*lock(&pump) {
-                            handle.set_capture_route(capture);
+                    // Publish the new route's resolved watch first so
+                    // the outputs watcher tracks it immediately.
+                    *lock(&resolved_slot) = Some(capture.resolved.clone());
+                    // One pump-lock acquisition decides the install
+                    // target (rig checked while holding it): no
+                    // check-then-lock race against release/attach.
+                    let installed = {
+                        let slot = lock(&pump);
+                        match &*slot {
+                            Some(handle) => handle.set_capture_route(Some(capture)),
+                            None => {
+                                let mut rig = lock(&rig_slot);
+                                match &mut *rig {
+                                    Some(rig) => {
+                                        rig.capture = Some(capture);
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            }
                         }
-                    } else {
-                        let mut slot = lock(&rig_slot);
-                        if let Some(rig) = &mut *slot {
-                            rig.capture = capture;
-                        }
+                    };
+                    if installed && playback_active.load(Ordering::Acquire) {
+                        // Mid-playback route change: activate the new
+                        // capture so audio keeps flowing immediately.
+                        let _ = capture_command::<bool>(&commands, &command_slots, |reply| {
+                            CaptureOperation::Active(true, reply)
+                        })
+                        .await;
                     }
-                    Ok(())
+                    if installed {
+                        Ok(())
+                    } else {
+                        Err(Code::Invalid)
+                    }
                 }
                 None => Err(Code::Invalid),
             };
@@ -600,7 +710,11 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     ) {
         let rig = lock(&self.rig).take();
         let Some(rig) = rig else {
-            warning!("attach for {session_op:?} without an idle session rig");
+            crate::log::error!(
+                "attach for {session_op:?} without an idle session rig; restarting engine"
+            );
+            let next = self.fatal_tx.borrow().saturating_add(1);
+            let _ = self.fatal_tx.send(next);
             return;
         };
         let (rig_return_tx, rig_return_rx) = mpsc::unbounded_channel();
@@ -636,6 +750,25 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         name: DisplayName,
         replaces: Option<(String, u64)>,
     ) {
+        self.request_human_approval_from(
+            tx,
+            op,
+            code,
+            name,
+            replaces,
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+        );
+    }
+
+    fn request_human_approval_from(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        code: String,
+        name: DisplayName,
+        replaces: Option<(String, u64)>,
+        remote_addr: std::net::SocketAddr,
+    ) {
         let (abandon_tx, abandon_rx) = oneshot::channel::<()>();
         lock(&self.approvals).insert(op, abandon_tx);
         let approvals = self.approvals.clone();
@@ -644,7 +777,7 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
             let name_text = name.to_string();
             let request = ApprovalRequest {
                 name: &name_text,
-                address: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                address: remote_addr.ip(),
                 code: &code,
                 replaces: replaces
                     .as_ref()
@@ -703,8 +836,7 @@ pub fn start(
     hardware: AudioHardware,
     failed: impl FnOnce() + Send + 'static,
 ) -> Result<Network> {
-    let path = claim.path.clone();
-    let dir = claim.dir().to_path_buf();
+    let store = claim.store();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -713,7 +845,8 @@ pub fn start(
         .name("omamic-engine".into())
         .spawn(move || {
             let mut failure = FailureCallback::new(failed);
-            let result = runtime.block_on(listen(dir, path, hardware, stopped));
+            let result = runtime.block_on(listen(store, hardware, stopped));
+            runtime.shutdown_timeout(Duration::from_secs(5));
             if result.is_ok() {
                 failure.disarm();
             }
@@ -736,10 +869,23 @@ fn project_pairing_uri(
     let token = preserve_token_from
         .and_then(|uri| omamic_state::pairing_uri::parse(uri).ok())
         .and_then(|uri| uri.token());
-    let uri =
-        omamic_state::pairing_uri::PairingUri::new(ip, port, fingerprint, name.clone(), token)
+    let endpoint = format!("{ip}:{port}");
+    match token {
+        Some(token) => {
+            let uri = omamic_state::pairing_uri::PairingUri::new(
+                ip,
+                port,
+                fingerprint,
+                name.clone(),
+                Some(token),
+            )
             .map(|uri| uri.format());
-    ui.set_pairing_info(uri, Some(format!("{ip}:{port}")));
+            ui.set_pairing_info(uri, Some(endpoint));
+        }
+        // Never project a tokenless URI: a displayed QR without the
+        // bound token would be dead on arrival.
+        None => ui.set_pairing_info(None, Some(endpoint)),
+    }
 }
 
 fn peer_source(conn: &quinn::Connection) -> PeerSourceId {
@@ -764,16 +910,37 @@ async fn start_publisher(name: &str, id: &str, port: u16) -> Option<crate::disco
     }
 }
 
+async fn inventory_list(runtime: &LiveCoordinatorRuntime) -> Option<EndpointList> {
+    let mut endpoints = runtime.inventory().await?;
+    endpoints.truncate(omamic_state::types::MAX_ENDPOINTS);
+    EndpointList::new(endpoints)
+}
+
+fn current_resolved(watch: &Option<Resolved>) -> Option<EndpointText> {
+    watch
+        .as_ref()
+        .and_then(|watch| (*watch.borrow()).clone())
+        .and_then(EndpointText::new)
+}
+
+async fn resolved_changed(
+    watch: &mut Option<Resolved>,
+) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
+    match watch {
+        Some(watch) => watch.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn listen(
-    dir: PathBuf,
-    identity_path: PathBuf,
+    store: DesktopStore,
     hardware: AudioHardware,
     mut stop: oneshot::Receiver<()>,
 ) -> transport::Result<()> {
     crate::platform::raise_thread_priority().await;
-    let identity: Identity =
-        crate::identity::load_or_create(&identity_path).map_err(|error| error.to_string())?;
-    let store = DesktopStore::open(dir);
+    let identity: Identity = store
+        .load_or_create_identity()
+        .map_err(|error| error.to_string())?;
     let settings = store.load_settings();
     let trust = store.load_trust()?;
     let trusted_mode = hardware.trusted_override.unwrap_or(settings.saved_trusted);
@@ -801,12 +968,21 @@ async fn listen(
 
     let (resume_tx, mut resume_rx) = watch::channel(0u64);
     let (discovery_tx, mut discovery_rx) = watch::channel(0u64);
+    let (fatal_tx, mut fatal_rx) = watch::channel(0u64);
+    let initial_resolved = hardware
+        .rig
+        .capture
+        .as_ref()
+        .map(|capture| capture.resolved.clone());
     let runtime = Arc::new(LiveCoordinatorRuntime {
         rig: Arc::new(Mutex::new(Some(hardware.rig))),
         pump: Arc::new(Mutex::new(None)),
         rig_return_rx: Arc::new(Mutex::new(None)),
         pending_workers: Arc::new(Mutex::new(HashMap::new())),
         installed_worker: Arc::new(Mutex::new(None)),
+        playback_active: Arc::new(AtomicBool::new(false)),
+        resolved_watch: Arc::new(Mutex::new(initial_resolved)),
+        fatal_tx,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         commands: Arc::new(hardware.commands),
         command_slots: hardware.command_slots.clone(),
@@ -862,17 +1038,58 @@ async fn listen(
     let outputs_task = tokio::spawn({
         let mut outputs = hardware.outputs;
         let watcher_runtime = runtime.clone();
+        // The resolved-output watch lives on the rig capture route;
+        // cloning its receiver here lets this task publish the output
+        // a Mirror route currently follows, not only the inventory.
+        let mut resolved_watch = watcher_runtime.resolved_watch();
         let handle = coordinator_handle.clone();
         async move {
+            // Outputs may have been enumerated before this receiver was
+            // created (the graph watch only fires on later changes), so
+            // publish one inventory up front, then follow changes. The
+            // resolved output rides along on every publish.
+            let mut endpoints =
+                EndpointList::new(Vec::new()).expect("empty endpoint list is valid");
+            let mut first = true;
             loop {
-                if outputs.changed().await.is_err() {
-                    break;
+                if first {
+                    first = false;
+                    if let Some(listed) = inventory_list(&watcher_runtime).await {
+                        endpoints = listed;
+                        handle.on_outputs_changed(
+                            endpoints.clone(),
+                            current_resolved(&resolved_watch),
+                        );
+                    }
+                    continue;
                 }
-                let endpoints = watcher_runtime.inventory().await;
-                let mut endpoints = endpoints;
-                endpoints.truncate(omamic_state::types::MAX_ENDPOINTS);
-                let list = EndpointList::new(endpoints).expect("bounded inventory is valid");
-                handle.on_outputs_changed(list, None);
+                tokio::select! {
+                    changed = outputs.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        resolved_watch = watcher_runtime.resolved_watch();
+                        if let Some(listed) = inventory_list(&watcher_runtime).await {
+                            endpoints = listed;
+                            handle.on_outputs_changed(
+                                endpoints.clone(),
+                                current_resolved(&resolved_watch),
+                            );
+                        }
+                    }
+                    changed = resolved_changed(&mut resolved_watch) => {
+                        if changed.is_err() {
+                            // The watched route was replaced: follow the
+                            // runtime's current resolved watch.
+                            resolved_watch = watcher_runtime.resolved_watch();
+                            continue;
+                        }
+                        handle.on_outputs_changed(
+                            endpoints.clone(),
+                            current_resolved(&resolved_watch),
+                        );
+                    }
+                }
             }
         }
     });
@@ -902,31 +1119,67 @@ async fn listen(
                 if changed.is_err() {
                     break Err("power-resume watcher closed".into());
                 }
-                // Rebind on a fresh endpoint, then retire the old one.
+                // Always refresh the pairing URI, even if the rebind
+                // below turns out unnecessary or fails.
+                let preserved = ui.pairing_uri();
+                let current_port = endpoint
+                    .local_addr()
+                    .map_err(|e| e.to_string())
+                    .unwrap_or(identity.bind)
+                    .port();
+                project_pairing_uri(
+                    &ui,
+                    fingerprint,
+                    &desktop_name,
+                    current_port,
+                    preserved.as_deref(),
+                );
+                // Prefer a fresh bind beside the live endpoint; if the
+                // old socket still holds the port (the common case: no
+                // SO_REUSEADDR), retire it first, then bind. Existing
+                // connections are already presumed dead after suspend.
                 match transport::server_endpoint_v3(server_config.clone(), identity.bind) {
                     Ok(fresh) => {
                         let old = std::mem::replace(&mut endpoint, fresh);
                         old.close(close::ENDED, b"rebind");
                         let _ =
                             tokio::time::timeout(Duration::from_secs(2), old.wait_idle()).await;
-                        let port = endpoint
-                            .local_addr()
-                            .map_err(|e| e.to_string())
-                            .unwrap_or(identity.bind)
-                            .port();
-                        let preserved = ui.pairing_uri();
-                        project_pairing_uri(
-                            &ui,
-                            fingerprint,
-                            &desktop_name,
-                            port,
-                            preserved.as_deref(),
+                    }
+                    Err(first_error) => {
+                        warning!(
+                            "power-resume bind failed ({first_error}); retiring old endpoint and retrying"
                         );
-                        publisher = start_publisher(&service_name, &device_id, port).await;
+                        endpoint.close(close::ENDED, b"rebind");
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            endpoint.wait_idle(),
+                        )
+                        .await;
+                        match transport::server_endpoint_v3(server_config.clone(), identity.bind)
+                        {
+                            Ok(fresh) => endpoint = fresh,
+                            Err(error) => {
+                                break Err(format!("power-resume rebind failed: {error}").into());
+                            }
+                        }
                     }
-                    Err(error) => {
-                        warning!("power-resume rebind failed: {error}");
-                    }
+                }
+                let port = endpoint
+                    .local_addr()
+                    .map_err(|e| e.to_string())
+                    .unwrap_or(identity.bind)
+                    .port();
+                project_pairing_uri(
+                    &ui,
+                    fingerprint,
+                    &desktop_name,
+                    port,
+                    preserved.as_deref(),
+                );
+                if let Some(fresh_publisher) =
+                    start_publisher(&service_name, &device_id, port).await
+                {
+                    publisher = Some(fresh_publisher);
                 }
             }
             changed = discovery_rx.changed() => {
@@ -938,7 +1191,17 @@ async fn listen(
                     .map_err(|e| e.to_string())
                     .unwrap_or(identity.bind)
                     .port();
-                publisher = start_publisher(&service_name, &device_id, port).await;
+                if let Some(fresh_publisher) =
+                    start_publisher(&service_name, &device_id, port).await
+                {
+                    publisher = Some(fresh_publisher);
+                }
+            }
+            changed = fatal_rx.changed() => {
+                if changed.is_err() {
+                    break Err("fatal watcher closed".into());
+                }
+                break Err("session rig recovery failed".into());
             }
             incoming = endpoint.accept() => {
                 let Some(connecting) = incoming else {
@@ -966,6 +1229,7 @@ async fn listen(
     devices_task.abort();
     #[cfg(target_os = "linux")]
     logind_task.abort();
+    let _ = logind_task.await;
     outputs_task.abort();
     mic_task.abort();
     endpoint.close(close::ENDED, b"shutdown");
@@ -1090,7 +1354,7 @@ mod tests {
             _lock: crate::identity::agent_lock(&dir)
                 .expect("claim lock")
                 .expect("claim lock free"),
-            path: dir.join("identity.json"),
+            dir: dir.clone(),
         };
         let (mic_producer, mic_consumer) = pcm::channel();
         let (demand_tx, demand_rx) = rtrb::RingBuffer::new(64);
@@ -1532,5 +1796,259 @@ mod tests {
         .expect("finish task")
         .expect("network finish");
         let _ = std::fs::remove_dir_all(&server.dir);
+    }
+    fn fake_capture_route() -> CaptureRoute {
+        let (_producer, consumer) = rtrb::RingBuffer::new(64);
+        let (_sender, resolved) = watch::channel(Some("out".to_string()));
+        CaptureRoute {
+            samples: consumer,
+            fault: Arc::new(AtomicBool::new(false)),
+            resolved,
+        }
+    }
+
+    fn recording_answer(log: Arc<Mutex<Vec<bool>>>, give_route: bool) -> impl Fn(CaptureCommand) {
+        move |(operation, _permit)| match operation {
+            CaptureOperation::Active(active, reply) => {
+                lock(&log).push(active);
+                let _ = reply.send(true);
+            }
+            CaptureOperation::Inventory(reply) => {
+                let _ = reply.send(Ok(vec![Endpoint {
+                    name: "out".into(),
+                    label: "Out".into(),
+                }]));
+            }
+            CaptureOperation::Route(_, reply) => {
+                let _ = reply.send(give_route.then(fake_capture_route));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recording_commands(
+        give_route: bool,
+    ) -> (crate::audio::CommandSender, Arc<Mutex<Vec<bool>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        ::pipewire::init();
+        let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        let answer = recording_answer(log.clone(), give_route);
+        std::thread::Builder::new()
+            .name("test-recording-capture".into())
+            .spawn(move || {
+                let mainloop =
+                    ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
+                let _attached = receiver.attach(mainloop.loop_(), answer);
+                mainloop.run();
+            })
+            .expect("fake backend thread");
+        (crate::audio::CommandSender::PipeWire(sender), log)
+    }
+
+    #[cfg(windows)]
+    fn recording_commands(
+        give_route: bool,
+    ) -> (crate::audio::CommandSender, Arc<Mutex<Vec<bool>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let answer = recording_answer(log.clone(), give_route);
+        let (sender, receiver) = crate::audio::wasapi::CommandSender::channel();
+        std::thread::Builder::new()
+            .name("test-recording-capture".into())
+            .spawn(move || {
+                while let Ok(work) = receiver.recv() {
+                    if let crate::audio::wasapi::DeviceWork::Command(command) = work {
+                        answer(command);
+                    }
+                }
+            })
+            .expect("fake backend thread");
+        (sender, log)
+    }
+
+    fn test_rig(reset: Arc<TestAtomicBool>) -> SessionAudioRig {
+        let (mic_producer, _mic_consumer) = pcm::channel();
+        let (_demand_tx, demand_rx) = rtrb::RingBuffer::new(64);
+        SessionAudioRig {
+            mic: mic_producer,
+            demand: demand_rx,
+            wake: Wake::try_new().expect("wake"),
+            reset,
+            capture: None,
+        }
+    }
+
+    fn test_runtime(
+        commands: crate::audio::CommandSender,
+        rig: Option<SessionAudioRig>,
+    ) -> Arc<LiveCoordinatorRuntime> {
+        let (resume_tx, _resume_rx) = watch::channel(0u64);
+        let (discovery_tx, _discovery_rx) = watch::channel(0u64);
+        let (fatal_tx, _fatal_rx) = watch::channel(0u64);
+        Arc::new(LiveCoordinatorRuntime {
+            rig: Arc::new(Mutex::new(rig)),
+            pump: Arc::new(Mutex::new(None)),
+            rig_return_rx: Arc::new(Mutex::new(None)),
+            pending_workers: Arc::new(Mutex::new(HashMap::new())),
+            installed_worker: Arc::new(Mutex::new(None)),
+            playback_active: Arc::new(AtomicBool::new(false)),
+            resolved_watch: Arc::new(Mutex::new(None)),
+            fatal_tx,
+            approvals: Arc::new(Mutex::new(HashMap::new())),
+            commands: Arc::new(commands),
+            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            ui: UiState::new(true),
+            resume_tx,
+            discovery_tx,
+        })
+    }
+
+    async fn wait_active_log(log: &Arc<Mutex<Vec<bool>>>, expected: &[bool]) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if lock(log).as_slice() == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active log {:?} never became {expected:?}",
+                lock(log)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn start_and_stop_playback_stream_sends_active_true_and_false() {
+        let (commands, log) = recording_commands(true);
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let runtime = test_runtime(commands, Some(test_rig(reset)));
+
+        runtime.start_playback_stream(Epoch::new(1).expect("epoch"));
+        wait_active_log(&log, &[true]).await;
+        assert!(runtime.playback_active.load(Ordering::Acquire));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.open_route(&tx, OpId(41), StateRoute::Mirror { name: None });
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("route opened in time")
+            .expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::RouteOpened { op, result: Ok(()) }) => {
+                assert_eq!(op, OpId(41))
+            }
+            _other => panic!("expected RouteOpened Ok"),
+        }
+        // Installing the route re-sends Active(true) for live playback.
+        wait_active_log(&log, &[true, true]).await;
+        assert!(
+            lock(&runtime.rig)
+                .as_ref()
+                .is_some_and(|rig| rig.capture.is_some()),
+            "new capture route must be installed into the idle rig"
+        );
+
+        runtime.stop_playback_stream();
+        wait_active_log(&log, &[true, true, false]).await;
+        assert!(!runtime.playback_active.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn stale_retire_voice_worker_does_not_stop_newer_mic_session() {
+        // Real pump over a loopback QUIC pair so stop_mic is observable
+        // through the rig reset flag (StopMic sets it; retire must not).
+        let (desktop_cert, desktop_key) = generated_identity();
+        let (phone_cert, phone_key) = generated_identity();
+        let server_config =
+            transport::server_v3(desktop_cert.clone(), desktop_key).expect("server config");
+        let server_ep =
+            transport::server_endpoint_v3(server_config, "127.0.0.1:0".parse().expect("addr"))
+                .expect("server endpoint");
+        let addr = server_ep.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming");
+            tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .expect("server connect in time")
+                .expect("server connection")
+        });
+        let mut client_ep =
+            client_endpoint_v3("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+        client_ep.set_default_client_config(
+            client_v3(desktop_cert.clone(), phone_cert, phone_key).expect("client config"),
+        );
+        let client = client_ep
+            .connect(addr, "omamic.local")
+            .expect("connecting")
+            .await
+            .expect("client connection");
+        let server_conn = server_task.await.expect("server task");
+
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let rig = test_rig(reset.clone());
+        let (rig_return_tx, rig_return_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let handle = MediaPumpHandle::spawn(MediaPumpArgs {
+            conn: server_conn,
+            rig,
+            rig_return: rig_return_tx,
+            ui: UiState::new(true),
+            events: events_tx,
+        });
+        let worker =
+            crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
+                .expect("worker");
+        assert!(handle.install_voice_worker(OpId(5), Some(Box::new(worker))));
+        assert!(handle.start_mic(Epoch::new(1).expect("epoch")));
+        // StopMic (the bug) would set reset; wait for StartMic's own set,
+        // then clear it so the stale-retire effect is observable.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !reset.load(Ordering::Acquire) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "start_mic never set reset"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        reset.store(false, Ordering::Release);
+        let _client = client;
+
+        let (commands, _log) = recording_commands(false);
+        let runtime = test_runtime(commands, None);
+        *lock(&runtime.rig_return_rx) = Some(rig_return_rx);
+        *lock(&runtime.installed_worker) = Some(OpId(5));
+        *lock(&runtime.pump) = Some(handle);
+
+        // Stale retire for an older op: must not stop the mic or clear
+        // the newer installed worker.
+        runtime.retire_voice_worker(OpId(3));
+        assert_eq!(
+            *lock(&runtime.installed_worker),
+            Some(OpId(5)),
+            "stale retire must not clear the newer installed worker"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            assert!(
+                !reset.load(Ordering::Acquire),
+                "stale retire must not stop the mic stream"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        runtime.retire_voice_worker(OpId(5));
+        assert_eq!(
+            *lock(&runtime.installed_worker),
+            None,
+            "exact retire clears the installed worker"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            assert!(
+                !reset.load(Ordering::Acquire),
+                "retire without stop must not set reset"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

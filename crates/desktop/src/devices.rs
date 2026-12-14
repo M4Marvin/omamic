@@ -556,112 +556,18 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::coordinator::{CoordinatorInput, CoordinatorRuntime, spawn as spawn_coordinator};
+    use crate::coordinator::test_support::FakeRuntime;
+    use crate::coordinator::{CoordinatorRuntime, spawn as spawn_coordinator};
     use crate::persistence::PersistenceHandle;
     use crate::ui_state::UiState;
-    use omamic_state::desktop::{DesktopConfig, DesktopEvent};
+    use omamic_state::desktop::DesktopConfig;
     use omamic_state::types::{
-        CertDer, ConnId, DisplayName, EndpointList, EndpointText, OpId, PlatformText, Route,
-        Suppression, SuppressionList, UnixSecs, VoiceRuntime, VoiceSettings,
+        CertDer, DisplayName, EndpointList, EndpointText, PlatformText, Suppression,
+        SuppressionList, UnixSecs, VoiceRuntime,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::sync::mpsc;
-
-    // No hardware in tests: completions the coordinator waits for are
-    // reported immediately, everything else is a no-op.
-    struct NullRuntime;
-
-    impl CoordinatorRuntime for NullRuntime {
-        fn spawn_voice_worker(
-            &self,
-            tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            op: OpId,
-            _voice: VoiceSettings,
-            _epoch: omamic_state::types::Epoch,
-        ) {
-            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerReady {
-                op,
-            }));
-        }
-
-        fn prepare_voice_worker(
-            &self,
-            tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            op: OpId,
-            _voice: VoiceSettings,
-        ) {
-            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerReady {
-                op,
-            }));
-        }
-
-        fn retire_voice_worker(&self, _op: OpId) {}
-
-        fn swap_voice_worker(&self, _op: OpId) {}
-
-        fn open_route(
-            &self,
-            tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            op: OpId,
-            _route: Route,
-        ) {
-            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::RouteOpened {
-                op,
-                result: Ok(()),
-            }));
-        }
-
-        fn attach_session_hardware(
-            &self,
-            _tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            _conn: ConnId,
-            _session_op: OpId,
-            _quinn_conn: quinn::Connection,
-        ) {
-        }
-
-        fn release_session_hardware(
-            &self,
-            tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            session_op: OpId,
-            _force: bool,
-        ) {
-            let _ = tx.send(CoordinatorInput::Desktop(
-                DesktopEvent::AudioHardwareReleased { session_op },
-            ));
-        }
-
-        fn request_human_approval(
-            &self,
-            tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            op: OpId,
-            _code: String,
-            _name: DisplayName,
-            _replaces: Option<(String, u64)>,
-        ) {
-            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::HumanApproved {
-                op,
-            }));
-        }
-
-        fn cancel_human_approval(&self, _op: OpId) {}
-
-        fn force_reset_audio_hardware(
-            &self,
-            tx: &mpsc::UnboundedSender<CoordinatorInput>,
-            session_op: OpId,
-        ) {
-            let _ = tx.send(CoordinatorInput::Desktop(
-                DesktopEvent::AudioHardwareReleased { session_op },
-            ));
-        }
-
-        fn refresh_discovery(&self, _pairing_uri: Option<String>) {}
-
-        fn on_power_resume(&self) {}
-    }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -714,7 +620,7 @@ mod tests {
             persisted: Default::default(),
         };
         let trust = TrustStore::from_persisted(phones).expect("trust store");
-        let runtime: Arc<dyn CoordinatorRuntime> = Arc::new(NullRuntime);
+        let runtime: Arc<dyn CoordinatorRuntime> = FakeRuntime::new(true, true);
         spawn_coordinator(
             config,
             trust,

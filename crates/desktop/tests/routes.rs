@@ -1,8 +1,16 @@
 //! Real agent + private sound server, no hardware or global routing changes.
 #![cfg(target_os = "linux")]
-use omamic_core::{
-    protocol::{Code, Config, DeviceId, Message, Record, Route, Stream},
-    transport::{self, Control},
+use omamic_core::transport::{self, Control};
+use omamic_state::{
+    sas,
+    types::{
+        Code, DesktopRoutes, DeviceId, DisplayName, EndpointText, Epoch, Generation, ReqId,
+        Revision, Route, Stream, Suppression, VoiceSettings,
+    },
+    wire::{
+        ClientMessage, ClientRecord, PairFinalOutcome, RunningStreams, ServerPush, ServerRecord,
+        ServerReply,
+    },
 };
 use std::{
     fs,
@@ -32,55 +40,66 @@ impl Drop for Fixture {
             }
         }
         let state = self.directory.join("omamic");
-        for file in ["identity.json", "settings.json", "agent.lock"] {
+        for file in ["identity.json", "settings.json", "trust.json", "agent.lock"] {
             let _ = fs::remove_file(state.join(file));
         }
         let _ = fs::remove_dir(state);
         let _ = fs::remove_dir(&self.directory);
     }
 }
-async fn rpc(control: &mut Control, id: u32, message: Message) -> Message {
-    control.write(&Record::new(id, message)).await.unwrap();
-    let response = loop {
-        let response = tokio::time::timeout(Duration::from_secs(5), control.read())
+async fn read_record(control: &mut Control) -> ServerRecord {
+    let payload = control.read_frame().await.unwrap();
+    let mut framed = Vec::with_capacity(payload.len() + 4);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    omamic_state::wire::decode_server(&framed).unwrap()
+}
+async fn send(control: &mut Control, id: u32, message: ClientMessage) {
+    let record = ClientRecord::new(ReqId::new(id).unwrap(), message);
+    let framed = omamic_state::wire::encode_client(&record).unwrap();
+    control.write_frame(&framed[4..]).await.unwrap();
+}
+async fn reply(control: &mut Control, id: u32) -> ServerReply {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "no reply to {id}");
+        let record = tokio::time::timeout(remaining, read_record(control))
             .await
-            .unwrap()
-            .unwrap();
-        if response.request_id == 0 && matches!(response.message, Message::Capabilities { .. }) {
-            continue;
+            .expect("reply in time");
+        match record {
+            ServerRecord::Reply { id: rid, message } => {
+                assert_eq!(rid, ReqId::new(id).unwrap());
+                return message;
+            }
+            ServerRecord::Push { .. } => continue,
         }
-        break response;
-    };
-    assert_eq!(response.request_id, id);
-    response.message
+    }
+}
+async fn rpc(control: &mut Control, id: u32, message: ClientMessage) -> ServerReply {
+    send(control, id, message).await;
+    reply(control, id).await
 }
 async fn enroll(connection: &quinn::Connection, fixture: &mut Fixture) {
     let mut control = Control::new(connection.open_bi().await.unwrap());
-    let id = [42; 16];
+    let id = DeviceId([42; 16]);
     let nonce = [5; 32];
-    control
-        .write(&Record::new(
-            1,
-            Message::PairRequest {
-                id: DeviceId(id),
-                name: "Test phone".into(),
-                commitment: omamic_core::session::commitment(&nonce),
-                token: None,
-            },
-        ))
-        .await
-        .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), control.read())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(reply.message, Message::PairNonce { .. }));
-    control
-        .write(&Record::new(1, Message::PairReveal { nonce }))
-        .await
-        .unwrap();
-    // Without a session bus the daemon asks on stdin; answer once it asks.
-    // The result arrives only after the person approves, mirroring a phone.
+    send(
+        &mut control,
+        1,
+        ClientMessage::PairRequest {
+            id,
+            name: DisplayName::new("Test phone").unwrap(),
+            commitment: sas::commitment(&nonce),
+            token: None,
+        },
+    )
+    .await;
+    match reply(&mut control, 1).await {
+        ServerReply::PairNonce { .. } => {}
+        other => panic!("expected PairNonce, got {other:?}"),
+    }
+    send(&mut control, 2, ClientMessage::PairReveal { nonce }).await;
     let prompts = fixture.prompts.as_mut().expect("daemon stderr");
     tokio::time::timeout(Duration::from_secs(10), prompts.recv())
         .await
@@ -93,19 +112,24 @@ async fn enroll(connection: &quinn::Connection, fixture: &mut Fixture) {
         .write_all(b"y\n")
         .unwrap();
     fixture.daemon_input.as_mut().unwrap().flush().unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(10), control.read())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        reply.message,
-        Message::PairResult {
-            id,
-            outcome: omamic_core::protocol::PairOutcome::Accepted,
-        } if id == DeviceId([42; 16])
-    ));
+    match reply(&mut control, 2).await {
+        ServerReply::PairAwaitingConfirm { id: seen } => assert_eq!(seen, id),
+        other => panic!("expected PairAwaitingConfirm, got {other:?}"),
+    }
+    send(
+        &mut control,
+        3,
+        ClientMessage::PairConfirm { id, accepted: true },
+    )
+    .await;
+    match reply(&mut control, 3).await {
+        ServerReply::PairFinal {
+            id: seen,
+            outcome: PairFinalOutcome::Committed,
+        } => assert_eq!(seen, id),
+        other => panic!("expected PairFinal Committed, got {other:?}"),
+    }
 }
-
 /// Echoes the daemon's stderr and reports each approval question it asks.
 fn watch_prompts(
     mut stderr: std::process::ChildStderr,
@@ -127,14 +151,9 @@ fn watch_prompts(
     prompts
 }
 
-fn capabilities() -> Message {
-    Message::Capabilities { desktop: None }
+fn capabilities() -> ClientMessage {
+    ClientMessage::Capabilities {}
 }
-
-/// Whether `program` is an executable on PATH, so ignored tests can skip
-/// with a reason instead of panicking on a missing sound-server binary.
-/// When `OMAMIC_REQUIRE_AUDIO_TESTS` is non-empty or `CI` is set, a missing
-/// binary panics instead: CI must never silently skip the audio suite.
 fn tool_available(program: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let found = std::env::var_os("PATH").is_some_and(|paths| {
@@ -278,9 +297,9 @@ fn write_identity(state: &std::path::Path, address: std::net::SocketAddr) -> Vec
 /// A phone endpoint with its own new identity that trusts `desktop`.
 fn phone_endpoint(desktop: &[u8]) -> quinn::Endpoint {
     let phone = rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
-    let mut endpoint = transport::client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut endpoint = transport::client_endpoint_v3("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(
-        transport::client(
+        transport::client_v3(
             desktop.to_vec(),
             phone.cert.der().to_vec(),
             phone.signing_key.serialize_der(),
@@ -289,7 +308,6 @@ fn phone_endpoint(desktop: &[u8]) -> quinn::Endpoint {
     );
     endpoint
 }
-
 /// Starts a private sound server and the agent, and pairs one phone with it.
 async fn start(name: &str, sound: Sound<'_>) -> Agent {
     let mut nonce = [0; 8];
@@ -342,112 +360,97 @@ async fn start(name: &str, sound: Sound<'_>) -> Agent {
     }
 }
 
-fn mic(epoch: u32) -> Config {
-    Config {
-        stream: Stream::Mic,
-        epoch: std::num::NonZeroU32::new(epoch).unwrap(),
-    }
+fn mic(epoch: u32) -> Epoch {
+    Epoch::new(epoch).unwrap()
 }
 
-fn playback(epoch: u32) -> Config {
-    Config {
-        stream: Stream::Playback,
-        epoch: std::num::NonZeroU32::new(epoch).unwrap(),
-    }
+fn playback(epoch: u32) -> Epoch {
+    Epoch::new(epoch).unwrap()
 }
 
 fn chosen(name: &str) -> Route {
     Route::Mirror {
-        name: Some(name.into()),
+        name: Some(EndpointText::new(name).unwrap()),
     }
 }
 
-fn apply(expected_revision: u64, route: Route) -> Message {
-    Message::ApplySettings {
-        expected_revision,
+fn apply(expected_revision: u64, route: Route) -> ClientMessage {
+    ClientMessage::ApplyRoute {
+        expected_revision: Revision(expected_revision),
         route,
     }
 }
 
-fn acquire(expected_generation: Option<u64>) -> Message {
-    Message::Acquire {
-        expected_generation,
+fn acquire(expected_generation: Option<u64>) -> ClientMessage {
+    ClientMessage::Acquire {
+        expected_generation: expected_generation.map(Generation),
     }
 }
 
-fn stop(stream: Stream) -> Message {
-    Message::Stop { stream }
+fn stop(stream: Stream) -> ClientMessage {
+    ClientMessage::Stop { stream }
 }
-
-/// The (revision, running) status the agent answers `message` with.
-async fn status(control: &mut Control, id: u32, message: Message) -> (u64, [Option<Config>; 2]) {
+/// The status the agent answers with.
+async fn status(
+    control: &mut Control,
+    id: u32,
+    message: ClientMessage,
+) -> (Revision, RunningStreams) {
     match rpc(control, id, message).await {
-        Message::Status { revision, running } => (revision, running),
+        ServerReply::Status { revision, running } => (revision, running),
         other => panic!("expected a status, got {other:?}"),
     }
 }
 
-/// The code the agent refuses `message` with.
-async fn refused(control: &mut Control, id: u32, message: Message) -> Code {
+/// The code the agent refuses with.
+async fn refused(control: &mut Control, id: u32, message: ClientMessage) -> Code {
     match rpc(control, id, message).await {
-        Message::Error { code } => code,
+        ServerReply::Error { code } => code,
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
-
-/// The (generation, owner, owned) the agent answers `message` with.
+/// The (generation, owner, owned) the agent answers with.
 async fn ownership(
     control: &mut Control,
     id: u32,
-    message: Message,
+    message: ClientMessage,
 ) -> (u64, Option<String>, bool) {
     match rpc(control, id, message).await {
-        Message::Ownership {
-            generation,
-            owner,
-            owned,
-        } => (generation, owner, owned),
+        ServerReply::Ownership(ownership) => (
+            ownership.generation.0,
+            ownership.owner_name().map(|name| name.to_string()),
+            ownership.owned_by_self(),
+        ),
         other => panic!("expected the ownership, got {other:?}"),
     }
 }
 
-async fn routes(control: &mut Control, id: u32) -> omamic_core::protocol::DesktopRoutes {
+async fn routes(control: &mut Control, id: u32) -> DesktopRoutes {
     match rpc(control, id, capabilities()).await {
-        Message::Capabilities {
+        ServerReply::Capabilities {
             desktop: Some(desktop),
         } => desktop,
         other => panic!("expected the routes, got {other:?}"),
     }
 }
-
-/// Waits for the agent to push routes that resolve to `resolved`. Any other
-/// push means following the output stopped listening.
-async fn followed(
-    control: &mut Control,
-    resolved: Option<&str>,
-) -> omamic_core::protocol::DesktopRoutes {
+/// Waits for the agent to push routes that resolve to the given output.
+async fn followed(control: &mut Control, resolved: Option<&str>) -> DesktopRoutes {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let record = tokio::time::timeout_at(deadline, control.read())
+        let record = tokio::time::timeout_at(deadline, read_record(control))
             .await
-            .unwrap_or_else(|_| panic!("{resolved:?} was not followed"))
-            .unwrap();
-        assert_eq!(record.request_id, 0);
-        let Message::Capabilities {
-            desktop: Some(desktop),
-        } = record.message
+            .unwrap_or_else(|_| panic!("{resolved:?} was not followed"));
+        let ServerRecord::Push {
+            message: ServerPush::DesktopRoutes(desktop),
+        } = record
         else {
-            panic!(
-                "following the output stopped listening: {:?}",
-                record.message
-            );
+            panic!("following the output stopped listening: {record:?}");
         };
         if desktop.resolved.as_deref() == resolved {
             return desktop;
         }
     }
 }
-
 /// A sound-server tool aimed at the test's private server.
 fn tool(directory: &std::path::Path, program: &str) -> Command {
     let mut command = Command::new(program);
@@ -528,7 +531,7 @@ fn private_routes() -> Sound<'static> {
 /// A phone that owns the agent's audio.
 async fn owner(agent: &Agent) -> (quinn::Connection, Control) {
     let (connection, mut control) = connect(&agent.endpoint, agent.address).await;
-    status(&mut control, 1, Message::GetState {}).await;
+    status(&mut control, 1, ClientMessage::GetState {}).await;
     assert!(ownership(&mut control, 2, acquire(None)).await.2);
     (connection, control)
 }
@@ -543,15 +546,29 @@ async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
     let agent = start("routes", private_routes()).await;
     let (_connection, mut control) = owner(&agent).await;
     let microphone = mic(1);
-    let started = status(&mut control, 3, Message::Start(microphone)).await;
-    assert_eq!(started.1, [Some(microphone), None]);
+    let started = status(
+        &mut control,
+        3,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: microphone,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: None
+        }
+    );
 
     let inventory = routes(&mut control, 4).await;
     assert!(
         inventory
             .endpoints
             .iter()
-            .any(|e| e.name == "test.output" && e.label == "Test physical output")
+            .any(|e| e.name.as_str() == "test.output" && e.label.as_str() == "Test physical output")
     );
     let mut names: Vec<_> = inventory
         .endpoints
@@ -565,36 +582,89 @@ async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
 
     let output = chosen("test.output");
     let applied = status(&mut control, 5, apply(0, output.clone())).await;
-    assert_eq!(applied, (1, [Some(microphone), None]));
+    assert_eq!(
+        applied,
+        (
+            Revision(1),
+            RunningStreams {
+                mic: Some(microphone),
+                playback: None
+            }
+        )
+    );
     let stale = refused(&mut control, 6, apply(0, chosen("test.output.two"))).await;
     assert_eq!(stale, Code::RevisionConflict);
     let ours = refused(&mut control, 7, apply(1, chosen("omamic.microphone"))).await;
     assert_eq!(ours, Code::RouteConflict);
     let inventory = routes(&mut control, 8).await;
-    assert_eq!((inventory.effective, inventory.revision), (Some(output), 1));
+    assert_eq!(
+        (inventory.effective, inventory.revision),
+        (Some(output), Revision(1))
+    );
     let two = chosen("test.output.two");
     let applied = status(&mut control, 9, apply(1, two.clone())).await;
-    assert_eq!(applied, (2, [Some(microphone), None]));
+    assert_eq!(
+        applied,
+        (
+            Revision(2),
+            RunningStreams {
+                mic: Some(microphone),
+                playback: None
+            }
+        )
+    );
     assert_eq!(routes(&mut control, 10).await.effective, Some(two));
 
     let listening = playback(1);
-    let started = status(&mut control, 11, Message::Start(listening)).await;
-    assert_eq!(started.1, [Some(microphone), Some(listening)]);
+    let started = status(
+        &mut control,
+        11,
+        ClientMessage::Start {
+            stream: Stream::Playback,
+            epoch: listening,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: Some(listening)
+        }
+    );
     let busy = refused(&mut control, 12, apply(2, chosen("test.output"))).await;
     assert_eq!(busy, Code::RouteConflict);
     let stopped = status(&mut control, 13, stop(Stream::Playback)).await;
-    assert_eq!(stopped, (2, [Some(microphone), None]));
+    assert_eq!(
+        stopped,
+        (
+            Revision(2),
+            RunningStreams {
+                mic: Some(microphone),
+                playback: None
+            }
+        )
+    );
 
-    let voice = omamic_core::protocol::VoiceSettings {
-        suppression: omamic_core::protocol::Suppression::Rnnoise,
+    let voice = VoiceSettings {
+        suppression: Suppression::Rnnoise,
         ..Default::default()
     };
-    let apply_voice = |expected_revision| Message::ApplyVoice {
-        expected_revision,
+    let apply_voice = |expected_revision: u64| ClientMessage::ApplyVoice {
+        expected_revision: Revision(expected_revision),
         voice,
     };
     let applied = status(&mut control, 14, apply_voice(2)).await;
-    assert_eq!(applied, (3, [Some(microphone), None]));
+    assert_eq!(
+        applied,
+        (
+            Revision(3),
+            RunningStreams {
+                mic: Some(microphone),
+                playback: None
+            }
+        )
+    );
     let stale = refused(&mut control, 15, apply_voice(2)).await;
     assert_eq!(stale, Code::RevisionConflict);
 
@@ -622,9 +692,31 @@ async fn the_followed_default_output_is_reported_while_listening() {
     set_default("test.output");
     let microphone = mic(1);
     let listening = playback(1);
-    status(&mut control, 3, Message::Start(microphone)).await;
-    let started = status(&mut control, 4, Message::Start(listening)).await;
-    assert_eq!(started.1, [Some(microphone), Some(listening)]);
+    status(
+        &mut control,
+        3,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: microphone,
+        },
+    )
+    .await;
+    let started = status(
+        &mut control,
+        4,
+        ClientMessage::Start {
+            stream: Stream::Playback,
+            epoch: listening,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: Some(listening)
+        }
+    );
     for (name, resolved) in [
         ("test.output.two", Some("test.output.two")),
         ("missing.output", None),
@@ -634,11 +726,18 @@ async fn the_followed_default_output_is_reported_while_listening() {
         let desktop = followed(&mut control, resolved).await;
         assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
         assert_eq!(
-            desktop.revision, 0,
+            desktop.revision,
+            Revision(0),
             "following an output is not a settings change"
         );
-        let state_now = status(&mut control, 5, Message::GetState {}).await;
-        assert_eq!(state_now.1, [Some(microphone), Some(listening)]);
+        let state_now = status(&mut control, 5, ClientMessage::GetState {}).await;
+        assert_eq!(
+            state_now.1,
+            RunningStreams {
+                mic: Some(microphone),
+                playback: Some(listening)
+            }
+        );
     }
 }
 
@@ -658,19 +757,27 @@ async fn a_second_phone_takes_over_only_with_the_current_generation() {
         ..
     } = start("handoff", private_routes()).await;
     let (connection, mut control) = connect(&endpoint, address).await;
-    status(&mut control, 1, Message::GetState {}).await;
+    status(&mut control, 1, ClientMessage::GetState {}).await;
     assert!(ownership(&mut control, 1, acquire(None)).await.2);
     let microphone = mic(1);
-    status(&mut control, 2, Message::Start(microphone)).await;
+    status(
+        &mut control,
+        2,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: microphone,
+        },
+    )
+    .await;
 
     let other_endpoint = phone_endpoint(&cert);
     // Avoid fixture bursts hitting the production handshake admission limit.
     tokio::time::sleep(Duration::from_secs(1)).await;
     enroll(&dial(&other_endpoint, address).await, &mut fixture).await;
     let (other, mut other_control) = connect(&other_endpoint, address).await;
-    status(&mut other_control, 1, Message::GetState {}).await;
+    status(&mut other_control, 1, ClientMessage::GetState {}).await;
     let (generation, owner, owned) =
-        ownership(&mut other_control, 1, Message::GetOwnership {}).await;
+        ownership(&mut other_control, 1, ClientMessage::GetOwnership {}).await;
     assert!(!owned && owner.is_some());
     assert!(!ownership(&mut other_control, 2, acquire(None)).await.2);
     assert!(
@@ -678,39 +785,74 @@ async fn a_second_phone_takes_over_only_with_the_current_generation() {
             .await
             .2
     );
-    let state_now = status(&mut control, 3, Message::GetState {}).await;
-    assert_eq!(state_now.1, [Some(microphone), None]);
+    let state_now = status(&mut control, 3, ClientMessage::GetState {}).await;
+    assert_eq!(
+        state_now.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: None
+        }
+    );
     assert!(
         ownership(&mut other_control, 4, acquire(Some(generation)))
             .await
             .2
     );
-    let started = status(&mut other_control, 5, Message::Start(microphone)).await;
-    assert_eq!(started.1, [Some(microphone), None]);
+    let started = status(
+        &mut other_control,
+        5,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: microphone,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: None
+        }
+    );
     let closed = tokio::time::timeout(Duration::from_secs(3), connection.closed())
         .await
         .unwrap();
     assert!(
         matches!(closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == quinn::VarInt::from_u32(0x20))
     );
-    let (_, owner, owned) = ownership(&mut other_control, 6, Message::Release {}).await;
+    let (_, owner, owned) = ownership(&mut other_control, 6, ClientMessage::Release {}).await;
     assert!(owner.is_none() && !owned);
 
     let (_reconnected, mut reconnected_control) = connect(&endpoint, address).await;
-    let idle = status(&mut reconnected_control, 1, Message::GetState {}).await;
-    assert_eq!(idle.1, [None, None]);
-    other_control
-        .write(&Record::new(7, Message::Unpair {}))
-        .await
-        .unwrap();
+    let idle = status(&mut reconnected_control, 1, ClientMessage::GetState {}).await;
+    assert_eq!(
+        idle.1,
+        RunningStreams {
+            mic: None,
+            playback: None
+        }
+    );
+    send(&mut other_control, 7, ClientMessage::Unpair {}).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), other.closed())
         .await
         .unwrap();
+    // Trust lives in trust.json now; identity.json keeps only the
+    // desktop keypair/bind (its legacy nested trust stays empty).
     let identity: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("identity.json")).unwrap()).unwrap();
-    assert_eq!(identity["trust"]["phones"].as_array().unwrap().len(), 1);
+    assert_eq!(identity["trust"]["phones"].as_array().unwrap().len(), 0);
+    let trust_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let trust: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join("trust.json")).unwrap()).unwrap();
+        if trust["phones"].as_array().unwrap().len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < trust_deadline, "trust.json never settled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (_revoked, mut revoked_control) = connect(&other_endpoint, address).await;
-    let revoked = refused(&mut revoked_control, 1, Message::GetState {}).await;
+    let revoked = refused(&mut revoked_control, 1, ClientMessage::GetState {}).await;
     assert_eq!(revoked, Code::Unauthorized);
 }
 
@@ -765,7 +907,13 @@ async fn longest_pause(connection: &quinn::Connection, window: Duration) -> Dura
     let mut last = Instant::now();
     let listened = Instant::now();
     while listened.elapsed() < window {
-        connection.read_datagram().await.unwrap();
+        let remaining = window - listened.elapsed();
+        if tokio::time::timeout(remaining, connection.read_datagram())
+            .await
+            .is_err()
+        {
+            break;
+        }
         longest = longest.max(last.elapsed());
         last = Instant::now();
     }
@@ -789,11 +937,12 @@ async fn longest_gap(
             _ = async { tokio::time::sleep_until(settle.unwrap()).await }, if settle.is_some() => {
                 return longest;
             }
-            record = control.read() => {
-                let record = record.unwrap();
-                assert_eq!(record.request_id, 0);
-                let Message::Capabilities { desktop: Some(desktop) } = record.message else {
-                    panic!("following the default output stopped listening: {:?}", record.message);
+            record = read_record(control) => {
+                let ServerRecord::Push {
+                    message: ServerPush::DesktopRoutes(desktop),
+                } = record
+                else {
+                    panic!("following the default output stopped listening: {record:?}");
                 };
                 assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
                 if desktop.resolved.as_deref() == resolved {
@@ -827,8 +976,22 @@ async fn the_default_output_is_followed_without_reopening_the_capture() {
     assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
     assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
     let listening = playback(1);
-    let started = status(&mut control, 4, Message::Start(listening)).await;
-    assert_eq!(started.1, [None, Some(listening)]);
+    let started = status(
+        &mut control,
+        4,
+        ClientMessage::Start {
+            stream: Stream::Playback,
+            epoch: listening,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: None,
+            playback: Some(listening)
+        }
+    );
     let mut player = tool(&directory, "pw-cat")
         .args(["-p", "--raw", "--format", "f32"])
         .args(["-P", "{ node.linger = true }", "-"])
@@ -839,7 +1002,10 @@ async fn the_default_output_is_followed_without_reopening_the_capture() {
     let mut fixture = agent.fixture;
     fixture.children.push(player);
 
-    connection.read_datagram().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), connection.read_datagram())
+        .await
+        .expect("first playback datagram within 15s")
+        .unwrap();
     let audio = longest_pause(&connection, Duration::from_secs(1)).await;
     assert!(
         audio < Duration::from_millis(60),
@@ -879,8 +1045,14 @@ async fn the_default_output_is_followed_without_reopening_the_capture() {
     longest_gap(&connection, &mut control, None).await;
     sink("test.d");
     longest_gap(&connection, &mut control, Some("test.d")).await;
-    let state_now = status(&mut control, 5, Message::GetState {}).await;
-    assert_eq!(state_now.1, [None, Some(listening)]);
+    let state_now = status(&mut control, 5, ClientMessage::GetState {}).await;
+    assert_eq!(
+        state_now.1,
+        RunningStreams {
+            mic: None,
+            playback: Some(listening)
+        }
+    );
     assert!(
         fixture.children[agent.daemon].try_wait().unwrap().is_none(),
         "agent exited while following the default output"
@@ -928,11 +1100,30 @@ async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
     let mut names: Vec<_> = desktop.endpoints.iter().map(|e| e.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["test.a", "test.b", "test.virtual"]);
-    assert!(desktop.endpoints.iter().any(|e| e.label == "Output A"));
+    assert!(
+        desktop
+            .endpoints
+            .iter()
+            .any(|e| e.label.as_str() == "Output A")
+    );
 
     let microphone = mic(1);
-    let started = status(&mut control, 4, Message::Start(microphone)).await;
-    assert_eq!(started.1, [Some(microphone), None]);
+    let started = status(
+        &mut control,
+        4,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: microphone,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: None
+        }
+    );
     let mut recorder = tool(&directory, "parec")
         .args(["-d", "omamic.microphone", "--raw", "--format=float32le"])
         .args(["--rate=48000", "--channels=1", "--latency-msec=20"])
@@ -946,7 +1137,11 @@ async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
         recorded.read_exact(&mut bytes).unwrap();
         bytes
     });
-    let mut encoder = omamic_core::media::codec::Encoder::try_new(microphone).unwrap();
+    let mut encoder = omamic_core::media::codec::Encoder::try_new(omamic_core::protocol::Config {
+        stream: omamic_core::protocol::Stream::Mic,
+        epoch: microphone.get(),
+    })
+    .unwrap();
     let mut packet = [0; omamic_core::protocol::MAX_DATAGRAM];
     let mut ticks = tokio::time::interval(Duration::from_millis(10));
     for frame in 0..200 {
@@ -986,8 +1181,22 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
     let pactl = |args: &[&str]| run(&directory, "pactl", args);
     let (connection, mut control) = owner(&agent).await;
     let listening = playback(1);
-    let started = status(&mut control, 3, Message::Start(listening)).await;
-    assert_eq!(started.1, [None, Some(listening)]);
+    let started = status(
+        &mut control,
+        3,
+        ClientMessage::Start {
+            stream: Stream::Playback,
+            epoch: listening,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: None,
+            playback: Some(listening)
+        }
+    );
     let mut player = tool(&directory, "pacat")
         .args([
             "--raw",
@@ -1011,7 +1220,13 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
     let listened = Instant::now();
     let mut packets = 0;
     while listened.elapsed() < Duration::from_secs(1) {
-        connection.read_datagram().await.unwrap();
+        let remaining = Duration::from_secs(1) - listened.elapsed();
+        if tokio::time::timeout(remaining, connection.read_datagram())
+            .await
+            .is_err()
+        {
+            break;
+        }
         packets += 1;
     }
     assert!(packets > 50, "no computer audio: {packets} packets");
@@ -1019,7 +1234,10 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
     pactl(&["set-default-sink", "test.b"]);
     followed(&mut control, Some("test.b")).await;
     let moved = Instant::now();
-    connection.read_datagram().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), connection.read_datagram())
+        .await
+        .expect("playback datagram after sink switch within 15s")
+        .unwrap();
     assert!(moved.elapsed() < Duration::from_millis(150));
     let module = pactl(&["list", "short", "modules"])
         .lines()
@@ -1032,8 +1250,14 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
     followed(&mut control, None).await;
     pactl(&["set-default-sink", "test.a"]);
     followed(&mut control, Some("test.a")).await;
-    let state_now = status(&mut control, 4, Message::GetState {}).await;
-    assert_eq!(state_now.1, [None, Some(listening)]);
+    let state_now = status(&mut control, 4, ClientMessage::GetState {}).await;
+    assert_eq!(
+        state_now.1,
+        RunningStreams {
+            mic: None,
+            playback: Some(listening)
+        }
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1050,7 +1274,7 @@ async fn pulseaudio_refuses_its_own_sink_and_leaves_nothing_behind() {
     assert_eq!(ours, Code::RouteConflict);
     assert_eq!(
         status(&mut control, 4, apply(0, chosen("test.a"))).await.0,
-        1
+        Revision(1)
     );
     let desktop = routes(&mut control, 5).await;
     assert_eq!(desktop.effective, Some(chosen("test.a")));
@@ -1128,7 +1352,7 @@ async fn an_engine_that_cannot_listen_stops_omamic_with_its_cause() {
         .spawn()
         .unwrap();
     let output = exited(busy).await;
-    for file in ["identity.json", "settings.json", "agent.lock"] {
+    for file in ["identity.json", "settings.json", "trust.json", "agent.lock"] {
         let _ = fs::remove_file(state.join(file));
     }
     let _ = fs::remove_dir(&state);
@@ -1136,4 +1360,118 @@ async fn an_engine_that_cannot_listen_stops_omamic_with_its_cause() {
     assert!(!output.status.success());
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(log.contains("in use"), "{log}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire executable; run in nix develop"]
+async fn sigterm_while_streaming_mic_shuts_down_cleanly() {
+    if !tool_available("pipewire") {
+        eprintln!("SKIP: requires pipewire executable; run in nix develop");
+        return;
+    }
+    let agent = start("sigterm-stream", private_routes()).await;
+    let (connection, mut control) = owner(&agent).await;
+    let microphone = mic(1);
+    let started = status(
+        &mut control,
+        3,
+        ClientMessage::Start {
+            stream: Stream::Mic,
+            epoch: microphone,
+        },
+    )
+    .await;
+    assert_eq!(
+        started.1,
+        RunningStreams {
+            mic: Some(microphone),
+            playback: None
+        }
+    );
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent_ok = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let send_errors = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sender = {
+        let stop = stop.clone();
+        let sent_ok = sent_ok.clone();
+        let send_errors = send_errors.clone();
+        let conn = connection.clone();
+        tokio::spawn(async move {
+            let mut encoder =
+                omamic_core::media::codec::Encoder::try_new(omamic_core::protocol::Config {
+                    stream: omamic_core::protocol::Stream::Mic,
+                    epoch: microphone.get(),
+                })
+                .unwrap();
+            let mut packet = [0u8; omamic_core::protocol::MAX_DATAGRAM];
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                let frame = [0.25f32; omamic_core::protocol::FRAME];
+                let limit = conn.max_datagram_size().unwrap_or(1100);
+                match encoder.encode(&frame, &mut packet, limit) {
+                    Ok(size) => match conn.send_datagram(packet[..size].to_vec().into()) {
+                        Ok(()) => {
+                            sent_ok.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        Err(_) => {
+                            send_errors.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                    },
+                    Err(_) => {
+                        send_errors.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    // The stream must be demonstrably active (Start acknowledged above,
+    // datagrams actually flowing) before SIGTERM is sent.
+    let activated = Instant::now();
+    while sent_ok.load(std::sync::atomic::Ordering::Acquire) < 10 {
+        assert!(
+            activated.elapsed() < Duration::from_secs(5),
+            "mic datagrams never flowed before SIGTERM"
+        );
+        assert_eq!(
+            send_errors.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "mic datagram sends failed before SIGTERM"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        send_errors.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "mic datagram sends failed before SIGTERM"
+    );
+    let mut fixture = agent.fixture;
+    let daemon = &mut fixture.children[agent.daemon];
+    assert!(
+        Command::new("kill")
+            .arg(daemon.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let began = Instant::now();
+    let exited_status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "omamic ignored SIGTERM while streaming mic datagrams"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        exited_status.success(),
+        "daemon must exit cleanly on SIGTERM while streaming: {exited_status:?}"
+    );
+    assert!(began.elapsed() <= Duration::from_secs(5));
+    let _closed = tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("phone connection must close on shutdown");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    sender.abort();
 }

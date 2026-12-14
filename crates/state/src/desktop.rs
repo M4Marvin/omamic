@@ -344,6 +344,7 @@ pub enum DesktopEffect {
     },
     RequestHumanApproval {
         op: OpId,
+        conn: ConnId,
         code: String,
         name: DisplayName,
         replaces: Option<Fingerprint>,
@@ -366,6 +367,7 @@ pub enum DesktopEffect {
     SpawnVoiceWorker {
         op: OpId,
         voice: VoiceSettings,
+        epoch: Epoch,
     },
     PrepareVoiceWorker {
         op: OpId,
@@ -389,6 +391,14 @@ pub enum DesktopEffect {
     ReleaseAudioHardware {
         session_op: OpId,
     },
+    StartMicStream {
+        epoch: Epoch,
+    },
+    StopMicStream,
+    StartPlaybackStream {
+        epoch: Epoch,
+    },
+    StopPlaybackStream,
     ResumeNetworkAndAudio,
 }
 
@@ -444,6 +454,15 @@ pub struct DesktopCore {
 
 /// Retires every worker a dying session spawned: the mic worker and any
 /// voice-prepare worker of an in-flight settings operation.
+fn stop_stream_effects(session: &ActiveSession, fx: &mut Vec<DesktopEffect>) {
+    if session.session.running().mic.is_some() {
+        fx.push(DesktopEffect::StopMicStream);
+    }
+    if session.session.running().playback.is_some() {
+        fx.push(DesktopEffect::StopPlaybackStream);
+    }
+}
+
 fn retire_session_workers(session: &ActiveSession, fx: &mut Vec<DesktopEffect>) {
     if let Some(op) = session.mic_worker {
         fx.push(DesktopEffect::RetireVoiceWorker { op });
@@ -544,6 +563,39 @@ impl DesktopCore {
             }
             DesktopEvent::MicAvailabilityChanged(available) => {
                 self.mic_available = available;
+                let mut mic_stopped = false;
+                let mut pending: Option<(ConnId, ReqId)> = None;
+                if !available && let LeaseState::Owned(session) = &mut self.lease {
+                    mic_stopped = session.session.running().mic.is_some();
+                    let mut retire: Option<OpId> = None;
+                    match &session.mic {
+                        MicSessionState::Running { .. } => {
+                            retire = session.mic_worker.take();
+                        }
+                        MicSessionState::Starting { op, req, .. } => {
+                            pending = Some((session.conn, *req));
+                            retire = Some(*op);
+                            session.mic_worker = None;
+                        }
+                        MicSessionState::Stopped => {}
+                    }
+                    session.mic = MicSessionState::Stopped;
+                    session.session.stop(Stream::Mic);
+                    if mic_stopped {
+                        fx.push(DesktopEffect::StopMicStream);
+                    }
+                    if let Some(op) = retire {
+                        fx.push(DesktopEffect::RetireVoiceWorker { op });
+                    }
+                }
+                if let Some((conn, req)) = pending
+                    && self.connections.contains_key(&conn)
+                {
+                    self.err(&mut fx, conn, req, Code::Busy);
+                }
+                if mic_stopped {
+                    self.push_status(&mut fx);
+                }
                 self.push_routes_all(&mut fx);
             }
             DesktopEvent::VoiceRuntimeChanged(runtime) => {
@@ -1157,6 +1209,9 @@ impl DesktopCore {
                                 .unwrap_or_else(DisplayName::phone_fallback)
                         });
                     self.bump_generation();
+                    if let LeaseState::Owned(departing_session) = &self.lease {
+                        stop_stream_effects(departing_session, fx);
+                    }
                     self.lease = LeaseState::HandingOver {
                         departing,
                         departing_op,
@@ -1198,6 +1253,7 @@ impl DesktopCore {
         {
             self.bump_generation();
             let op = session.session_op;
+            stop_stream_effects(&session, fx);
             retire_session_workers(&session, fx);
             self.lease = LeaseState::HandingOver {
                 departing: conn,
@@ -1272,6 +1328,7 @@ impl DesktopCore {
                 self.generation = Generation(self.generation.0.saturating_add(1));
                 let op = session.session_op;
                 let name = session.name.clone();
+                stop_stream_effects(session, fx);
                 retire_session_workers(session, fx);
                 self.lease = LeaseState::HandingOver {
                     departing: conn,
@@ -1294,35 +1351,76 @@ impl DesktopCore {
     }
 
     fn capture_faulted(&mut self, fx: &mut Vec<DesktopEffect>) {
-        self.mic_available = false;
-        let mut retire: Option<OpId> = None;
+        // H3: a capture fault kills Playback (the capture-fed direction),
+        // never Mic, and mic availability is a property of the mic
+        // device, not of the capture route.
+        let mut pending: Option<(ConnId, ReqId)> = None;
+        let mut stream_stopped = false;
         if let LeaseState::Owned(session) = &mut self.lease {
-            if matches!(session.mic, MicSessionState::Running { .. }) {
-                retire = session.mic_worker.take();
+            stream_stopped = session.session.running().playback.is_some();
+            if let PlaybackSessionState::Reopening {
+                pending_start: Some((req, _)),
+                ..
+            } = session.playback
+            {
+                pending = Some((session.conn, req));
             }
-            session.mic = MicSessionState::Stopped;
-            session.session.stop(Stream::Mic);
+            session.playback = PlaybackSessionState::Stopped;
+            session.session.stop(Stream::Playback);
         }
-        if let Some(op) = retire {
-            fx.push(DesktopEffect::RetireVoiceWorker { op });
+        if stream_stopped {
+            fx.push(DesktopEffect::StopPlaybackStream);
+        }
+        if let Some((conn, req)) = pending
+            && self.connections.contains_key(&conn)
+        {
+            self.err(fx, conn, req, Code::Busy);
         }
         self.push_routes(fx);
         self.push_status(fx);
     }
 
     fn power_suspended(&mut self, fx: &mut Vec<DesktopEffect>) {
+        let mut pending: Vec<(ConnId, ReqId)> = Vec::new();
         if let LeaseState::Owned(session) = &mut self.lease {
-            let retire = if matches!(session.mic, MicSessionState::Running { .. }) {
-                session.mic_worker.take()
-            } else {
-                None
-            };
+            let mic_stopped = session.session.running().mic.is_some();
+            let playback_stopped = session.session.running().playback.is_some();
+            let mut retire: Option<OpId> = None;
+            match &session.mic {
+                MicSessionState::Running { .. } => {
+                    retire = session.mic_worker.take();
+                }
+                MicSessionState::Starting { op, req, .. } => {
+                    pending.push((session.conn, *req));
+                    retire = Some(*op);
+                    session.mic_worker = None;
+                }
+                MicSessionState::Stopped => {}
+            }
+            if let PlaybackSessionState::Reopening {
+                pending_start: Some((req, _)),
+                ..
+            } = session.playback
+            {
+                pending.push((session.conn, req));
+            }
             session.mic = MicSessionState::Stopped;
             session.session.stop(Stream::Mic);
+            if mic_stopped {
+                fx.push(DesktopEffect::StopMicStream);
+            }
             session.playback = PlaybackSessionState::Stopped;
             session.session.stop(Stream::Playback);
+            if playback_stopped {
+                fx.push(DesktopEffect::StopPlaybackStream);
+            }
             if let Some(op) = retire {
                 fx.push(DesktopEffect::RetireVoiceWorker { op });
+            }
+        }
+        for (conn, req) in pending {
+            if self.connections.contains_key(&conn) {
+                self.err(fx, conn, req, Code::Busy);
             }
         }
         self.push_routes(fx);
@@ -1384,6 +1482,7 @@ impl DesktopCore {
         self.abort_pairing(fx, None);
         self.qr = None;
         if let LeaseState::Owned(session) = &self.lease {
+            stop_stream_effects(session, fx);
             fx.push(DesktopEffect::ReleaseAudioHardware {
                 session_op: session.session_op,
             });
@@ -1592,6 +1691,7 @@ impl DesktopCore {
             };
             let op = pending.op;
             let name = pending.name.clone();
+            let conn = pending.conn;
             self.slot = PairingSlot::AwaitingApproval {
                 pending,
                 code: code.clone(),
@@ -1599,6 +1699,7 @@ impl DesktopCore {
             };
             fx.push(DesktopEffect::RequestHumanApproval {
                 op,
+                conn,
                 code: code.clone(),
                 name,
                 replaces,
@@ -1707,6 +1808,7 @@ impl DesktopCore {
             };
             let op = pending.op;
             let name = pending.name.clone();
+            let approval_conn = pending.conn;
             pending.deadline = MonoMs(now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS));
             self.slot = PairingSlot::AwaitingApproval {
                 pending,
@@ -1715,6 +1817,7 @@ impl DesktopCore {
             };
             fx.push(DesktopEffect::RequestHumanApproval {
                 op,
+                conn: approval_conn,
                 code: code.clone(),
                 name,
                 replaces,
@@ -1967,6 +2070,7 @@ impl DesktopCore {
                 fx.push(DesktopEffect::SpawnVoiceWorker {
                     op,
                     voice: snapshot,
+                    epoch,
                 });
             }
             Stream::Playback => {
@@ -2002,6 +2106,7 @@ impl DesktopCore {
                             let _ = session.session.start(stream, epoch);
                             session.playback = PlaybackSessionState::Running { epoch };
                         }
+                        fx.push(DesktopEffect::StartPlaybackStream { epoch });
                         let status = self.status_message();
                         self.reply(fx, conn, req, status);
                     }
@@ -2022,10 +2127,12 @@ impl DesktopCore {
         }
         let mut superseded: Option<ReqId> = None;
         let mut retire_worker: Option<OpId> = None;
+        let stream_stopped: bool;
         {
             let LeaseState::Owned(session) = &mut self.lease else {
                 return;
             };
+            stream_stopped = session.session.running().epoch(stream).is_some();
             match stream {
                 Stream::Mic => {
                     let was_running = matches!(session.mic, MicSessionState::Running { .. });
@@ -2056,6 +2163,12 @@ impl DesktopCore {
         if let Some(start_req) = superseded {
             self.err(fx, conn, start_req, Code::Busy);
         }
+        if stream_stopped {
+            fx.push(match stream {
+                Stream::Mic => DesktopEffect::StopMicStream,
+                Stream::Playback => DesktopEffect::StopPlaybackStream,
+            });
+        }
         if let Some(worker) = retire_worker {
             fx.push(DesktopEffect::RetireVoiceWorker { op: worker });
         }
@@ -2067,14 +2180,25 @@ impl DesktopCore {
             return;
         };
         if matches!(&session.mic, MicSessionState::Starting { op: mic_op, .. } if *mic_op == op) {
+            // H1: a failed restart (Starting replacing a Running mic)
+            // leaves the old epoch running in the session; stop it and
+            // tell the runtime, or core and pump drift apart.
+            let was_running = session.session.running().mic.is_some();
             let MicSessionState::Starting { req, .. } =
                 std::mem::replace(&mut session.mic, MicSessionState::Stopped)
             else {
                 return;
             };
             session.mic_worker = None;
+            if was_running {
+                session.session.stop(Stream::Mic);
+            }
             let conn = session.conn;
             self.err(fx, conn, req, Code::Busy);
+            if was_running {
+                fx.push(DesktopEffect::StopMicStream);
+                self.push_status(fx);
+            }
             return;
         }
         match &session.settings_op {
@@ -2106,6 +2230,7 @@ impl DesktopCore {
             MicStarted {
                 conn: ConnId,
                 req: ReqId,
+                epoch: Epoch,
             },
             MicFailed {
                 conn: ConnId,
@@ -2141,7 +2266,7 @@ impl DesktopCore {
                 match session.session.start(Stream::Mic, epoch) {
                     Ok(()) => {
                         session.mic = MicSessionState::Running { epoch };
-                        Action::MicStarted { conn, req }
+                        Action::MicStarted { conn, req, epoch }
                     }
                     Err(code) => Action::MicFailed { conn, req, code },
                 }
@@ -2202,7 +2327,8 @@ impl DesktopCore {
             }
         };
         match action {
-            Action::MicStarted { conn, req } => {
+            Action::MicStarted { conn, req, epoch } => {
+                fx.push(DesktopEffect::StartMicStream { epoch });
                 let status = self.status_message();
                 self.reply(fx, conn, req, status);
             }
@@ -2593,6 +2719,7 @@ impl DesktopCore {
             Started {
                 conn: ConnId,
                 req: ReqId,
+                epoch: Epoch,
             },
             Failed {
                 conn: ConnId,
@@ -2613,7 +2740,7 @@ impl DesktopCore {
                     match session.session.start(Stream::Playback, epoch) {
                         Ok(()) => {
                             session.playback = PlaybackSessionState::Running { epoch };
-                            Outcome::Started { conn, req }
+                            Outcome::Started { conn, req, epoch }
                         }
                         Err(code) => {
                             session.playback = PlaybackSessionState::Stopped;
@@ -2625,7 +2752,8 @@ impl DesktopCore {
             }
         };
         match outcome {
-            Outcome::Started { conn, req } => {
+            Outcome::Started { conn, req, epoch } => {
+                fx.push(DesktopEffect::StartPlaybackStream { epoch });
                 let status = self.status_message();
                 self.reply(fx, conn, req, status);
             }

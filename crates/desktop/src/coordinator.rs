@@ -17,9 +17,9 @@ use omamic_state::desktop::{
 use omamic_state::trust::{SavedPeer, TrustStore};
 use omamic_state::types::{
     CertDer, CloseCode, ConnId, DisplayName, EndpointList, EndpointText, Epoch, Fingerprint,
-    MonoMs, OpId, PairToken, Route, Stream, UnixSecs, VoiceSettings,
+    MonoMs, OpId, PairToken, Route, UnixSecs, VoiceSettings,
 };
-use omamic_state::wire::{self, ClientMessage, ServerRecord};
+use omamic_state::wire::{self, ServerRecord};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +51,7 @@ pub enum CoordinatorInput {
     },
     MicAvailabilityChanged(bool),
     CaptureFaulted,
+    PumpFault(crate::media_pump::PumpFault),
     ListTrusted(oneshot::Sender<Vec<SavedPeer>>),
 }
 
@@ -68,11 +69,18 @@ pub trait CoordinatorRuntime: Send + Sync {
         voice: VoiceSettings,
         epoch: Epoch,
     );
-    /// The owning phone started playback with this epoch: the live
-    /// runtime forwards it to the session media pump.
-    fn playback_started(&self, _conn: ConnId, _epoch: Epoch) {}
-    /// The owning phone stopped playback.
-    fn playback_stopped(&self, _conn: ConnId) {}
+    /// DesktopCore transitioned the mic into Running with this epoch
+    /// (only from MicWorkerReady): start the pump mic receiver.
+    fn start_mic_stream(&self, epoch: Epoch);
+    /// DesktopCore transitioned the mic out of Running: stop the pump
+    /// mic receiver.
+    fn stop_mic_stream(&self);
+    /// DesktopCore transitioned playback into Running with this epoch:
+    /// start the pump playback encoder.
+    fn start_playback_stream(&self, epoch: Epoch);
+    /// DesktopCore transitioned playback out of Running: stop the pump
+    /// playback encoder.
+    fn stop_playback_stream(&self);
     /// Prepare a replacement worker for a pending voice change; send
     /// MicWorkerReady/MicWorkerFailed for the same op.
     fn prepare_voice_worker(
@@ -113,6 +121,22 @@ pub trait CoordinatorRuntime: Send + Sync {
         name: DisplayName,
         replaces: Option<(String, u64)>,
     );
+    /// request_human_approval with the requesting peer's real socket
+    /// address, so prompts can show the phone's IP. Runtimes that can
+    /// display an address override this; the default keeps the plain
+    /// prompt (used only by test runtimes with no display).
+    fn request_human_approval_from(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        code: String,
+        name: DisplayName,
+        replaces: Option<(String, u64)>,
+        remote_addr: std::net::SocketAddr,
+    ) {
+        let _ = remote_addr;
+        self.request_human_approval(tx, op, code, name, replaces);
+    }
     fn cancel_human_approval(&self, op: OpId);
     /// Force-reset the audio hardware after a lost release ack; must also
     /// complete the release by sending AudioHardwareReleased.
@@ -221,7 +245,9 @@ pub fn spawn(
 ) -> (CoordinatorHandle, JoinHandle<()>) {
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let persistence = make_persistence(input_tx.clone());
-    let ui_rx = ui.bind_coordinator();
+    let ui_rx = ui
+        .take_command_rx()
+        .expect("UiState command receiver taken twice");
     let desktop_fingerprint = config.desktop_cert.fingerprint();
     let desktop_name = DisplayName::new(config.name.as_str())
         .unwrap_or_else(|| DisplayName::new("Phone").expect("static valid display name"));
@@ -243,8 +269,6 @@ pub fn spawn(
             synced_names: BTreeMap::new(),
             active_session: None,
             workers: BTreeSet::new(),
-            mic_epochs: BTreeMap::new(),
-            playback_epochs: BTreeMap::new(),
             desktop_fingerprint,
             desktop_name,
             origin: tokio::time::Instant::now(),
@@ -258,6 +282,7 @@ pub fn spawn(
 
 struct ConnHandle {
     quinn: quinn::Connection,
+    remote_addr: std::net::SocketAddr,
     out_tx: mpsc::Sender<Outbound>,
     task: JoinHandle<()>,
 }
@@ -284,8 +309,6 @@ struct State {
     synced_names: BTreeMap<ConnId, String>,
     active_session: Option<OpId>,
     workers: BTreeSet<OpId>,
-    mic_epochs: BTreeMap<ConnId, Epoch>,
-    playback_epochs: BTreeMap<ConnId, Epoch>,
     origin: tokio::time::Instant,
 }
 
@@ -371,6 +394,7 @@ impl State {
                 }
                 DesktopEffect::RequestHumanApproval {
                     op,
+                    conn,
                     code,
                     name,
                     replaces,
@@ -382,8 +406,27 @@ impl State {
                             .find(|peer| peer.fingerprint() == fingerprint)
                             .map(|peer| (peer.name().to_string(), peer.last_seen().0))
                     });
-                    self.runtime
-                        .request_human_approval(&self.input_tx, op, code, name, replaces);
+                    // The prompting connection is live by construction
+                    // (pairing aborts on disconnect); loopback is only
+                    // the unreachable fallback and never unspecified.
+                    let remote_addr = self
+                        .connections
+                        .get(&conn)
+                        .map(|handle| handle.remote_addr)
+                        .unwrap_or_else(|| {
+                            std::net::SocketAddr::new(
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                                0,
+                            )
+                        });
+                    self.runtime.request_human_approval_from(
+                        &self.input_tx,
+                        op,
+                        code,
+                        name,
+                        replaces,
+                        remote_addr,
+                    );
                 }
                 DesktopEffect::CancelHumanApproval { op } => {
                     self.runtime.cancel_human_approval(op);
@@ -398,11 +441,8 @@ impl State {
                 DesktopEffect::OpenRoute { op, route } => {
                     self.runtime.open_route(&self.input_tx, op, route);
                 }
-                DesktopEffect::SpawnVoiceWorker { op, voice } => {
+                DesktopEffect::SpawnVoiceWorker { op, voice, epoch } => {
                     self.workers.insert(op);
-                    let epoch = lease_owner
-                        .and_then(|conn| self.mic_epochs.get(&conn).copied())
-                        .unwrap_or_default();
                     self.runtime
                         .spawn_voice_worker(&self.input_tx, op, voice, epoch);
                 }
@@ -456,6 +496,18 @@ impl State {
                     }
                     self.runtime
                         .release_session_hardware(&self.input_tx, session_op, false);
+                }
+                DesktopEffect::StartMicStream { epoch } => {
+                    self.runtime.start_mic_stream(epoch);
+                }
+                DesktopEffect::StopMicStream => {
+                    self.runtime.stop_mic_stream();
+                }
+                DesktopEffect::StartPlaybackStream { epoch } => {
+                    self.runtime.start_playback_stream(epoch);
+                }
+                DesktopEffect::StopPlaybackStream => {
+                    self.runtime.stop_playback_stream();
                 }
                 DesktopEffect::ResumeNetworkAndAudio => {
                     self.runtime.on_power_resume();
@@ -525,48 +577,13 @@ impl State {
     fn handle_input(&mut self, input: CoordinatorInput) {
         match input {
             CoordinatorInput::Desktop(event) => {
-                if let DesktopEvent::WireIn { conn, record } = &event {
-                    // The media pump's receiver/encoder configs must use
-                    // the exact epoch the phone announced in its Start
-                    // message (packet headers are epoch-checked), so the
-                    // coordinator records it here and threads it to the
-                    // runtime instead of inventing its own tag.
-                    match &record.message {
-                        ClientMessage::Start {
-                            stream: Stream::Mic,
-                            epoch,
-                        } => {
-                            self.mic_epochs.insert(*conn, *epoch);
-                        }
-                        ClientMessage::Start {
-                            stream: Stream::Playback,
-                            epoch,
-                        } => {
-                            self.playback_epochs.insert(*conn, *epoch);
-                            self.runtime.playback_started(*conn, *epoch);
-                        }
-                        ClientMessage::Stop {
-                            stream: Stream::Mic,
-                        } => {
-                            self.mic_epochs.remove(conn);
-                        }
-                        ClientMessage::Stop {
-                            stream: Stream::Playback,
-                        } => {
-                            self.playback_epochs.remove(conn);
-                            self.runtime.playback_stopped(*conn);
-                        }
-                        _ => {}
-                    }
+                if let DesktopEvent::MicWorkerFailed { op } = &event {
+                    self.workers.remove(op);
                 }
                 if let DesktopEvent::Disconnected { conn } = event
                     && let Some(handle) = self.connections.remove(&conn)
                 {
                     handle.task.abort();
-                }
-                if let DesktopEvent::Disconnected { conn } = &event {
-                    self.mic_epochs.remove(conn);
-                    self.playback_epochs.remove(conn);
                 }
                 self.step(event);
             }
@@ -576,6 +593,7 @@ impl State {
                     return;
                 }
                 let conn_id = ConnId(self.next_conn);
+                let remote_addr = conn.remote_address();
                 self.next_conn = self.next_conn.saturating_add(1).max(1);
                 if let Ok(rtt) = u32::try_from(conn.rtt().as_millis()) {
                     self.ui.set_rtt_ms(Some(rtt));
@@ -592,6 +610,7 @@ impl State {
                     conn_id,
                     ConnHandle {
                         quinn: conn,
+                        remote_addr,
                         out_tx,
                         task,
                     },
@@ -644,6 +663,18 @@ impl State {
                 self.step(DesktopEvent::MicAvailabilityChanged(available));
             }
             CoordinatorInput::CaptureFaulted => self.step(DesktopEvent::CaptureFaulted),
+            CoordinatorInput::PumpFault(fault) => match fault {
+                crate::media_pump::PumpFault::PlaybackEncoder
+                | crate::media_pump::PumpFault::WakeListener => {
+                    warning!("media pump fault {fault:?}; stopping playback");
+                    self.step(DesktopEvent::CaptureFaulted);
+                }
+                crate::media_pump::PumpFault::MicReceiver => {
+                    warning!(
+                        "media pump mic receiver failed; mic audio silent until session restart"
+                    );
+                }
+            },
             CoordinatorInput::ListTrusted(reply) => {
                 let _ = reply.send(self.trust.phones().to_vec());
             }
@@ -870,23 +901,16 @@ async fn run_connection(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::persistence::{DesktopStore, PersistenceHandle};
-    use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
-    use omamic_state::types::{
-        Code, EndpointList, Epoch, PersistedSettings, PlatformText, ReqId, Revision, Stream,
-        Suppression, SuppressionList, VoiceRuntime,
-    };
-    use omamic_state::wire::{
-        ClientMessage, ClientRecord, OwnershipState, RunningStreams, ServerReply,
-    };
-    use std::net::SocketAddr;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Mutex, MutexGuard};
+pub(crate) mod test_support {
+    use super::{CoordinatorInput, CoordinatorRuntime};
+    use omamic_state::desktop::DesktopEvent;
+    use omamic_state::types::{ConnId, DisplayName, Epoch, OpId, Route, VoiceSettings};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
 
-    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -894,8 +918,8 @@ mod tests {
 
     // -- controllable fake runtime -------------------------------------
 
-    struct Gate {
-        open: AtomicBool,
+    pub(crate) struct Gate {
+        pub(crate) open: AtomicBool,
     }
 
     impl Gate {
@@ -904,7 +928,7 @@ mod tests {
                 open: AtomicBool::new(open),
             }
         }
-        fn open(&self) {
+        pub(crate) fn open(&self) {
             self.open.store(true, Ordering::Release);
         }
         async fn wait(&self) {
@@ -915,36 +939,44 @@ mod tests {
     }
 
     #[derive(Default, Debug)]
-    struct Records {
-        spawned: Vec<OpId>,
-        acquired: Vec<OpId>,
-        released: Vec<OpId>,
-        retired: Vec<OpId>,
-        refreshes: usize,
-        resumes: usize,
+    pub(crate) struct Records {
+        pub(crate) spawned: Vec<OpId>,
+        pub(crate) acquired: Vec<OpId>,
+        pub(crate) released: Vec<OpId>,
+        pub(crate) retired: Vec<OpId>,
+        pub(crate) mic_starts: Vec<Epoch>,
+        pub(crate) mic_stops: usize,
+        pub(crate) playback_starts: Vec<Epoch>,
+        pub(crate) playback_stops: usize,
+        pub(crate) refreshes: usize,
+        pub(crate) resumes: usize,
     }
 
-    struct FakeRuntime {
-        records: Arc<Mutex<Records>>,
-        mic_gate: Arc<Gate>,
-        release_gate: Arc<Gate>,
+    pub(crate) struct FakeRuntime {
+        pub(crate) records: Arc<Mutex<Records>>,
+        pub(crate) mic_gate: Arc<Gate>,
+        pub(crate) release_gate: Arc<Gate>,
     }
 
     impl FakeRuntime {
-        fn new(mic_open: bool, release_open: bool) -> Arc<Self> {
+        pub(crate) fn new(mic_open: bool, release_open: bool) -> Arc<Self> {
             Arc::new(Self {
                 records: Arc::new(Mutex::new(Records::default())),
                 mic_gate: Arc::new(Gate::new(mic_open)),
                 release_gate: Arc::new(Gate::new(release_open)),
             })
         }
-        fn snapshot(&self) -> Records {
+        pub(crate) fn snapshot(&self) -> Records {
             let records = lock(&self.records);
             Records {
                 spawned: records.spawned.clone(),
                 acquired: records.acquired.clone(),
                 released: records.released.clone(),
                 retired: records.retired.clone(),
+                mic_starts: records.mic_starts.clone(),
+                mic_stops: records.mic_stops,
+                playback_starts: records.playback_starts.clone(),
+                playback_stops: records.playback_stops,
                 refreshes: records.refreshes,
                 resumes: records.resumes,
             }
@@ -992,6 +1024,22 @@ mod tests {
         }
 
         fn swap_voice_worker(&self, _op: OpId) {}
+
+        fn start_mic_stream(&self, epoch: Epoch) {
+            lock(&self.records).mic_starts.push(epoch);
+        }
+
+        fn stop_mic_stream(&self) {
+            lock(&self.records).mic_stops += 1;
+        }
+
+        fn start_playback_stream(&self, epoch: Epoch) {
+            lock(&self.records).playback_starts.push(epoch);
+        }
+
+        fn stop_playback_stream(&self) {
+            lock(&self.records).playback_stops += 1;
+        }
 
         fn open_route(
             &self,
@@ -1074,6 +1122,24 @@ mod tests {
             lock(&self.records).resumes += 1;
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::test_support::FakeRuntime;
+    use crate::persistence::{DesktopStore, PersistenceHandle};
+    use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
+    use omamic_state::types::{
+        Code, EndpointList, Epoch, PersistedSettings, PlatformText, ReqId, Revision, Stream,
+        Suppression, SuppressionList, VoiceRuntime,
+    };
+    use omamic_state::wire::{
+        ClientMessage, ClientRecord, OwnershipState, RunningStreams, ServerReply,
+    };
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     // -- real QUIC harness ----------------------------------------------
 
@@ -1794,6 +1860,53 @@ mod tests {
         assert!(
             ownership_of(&record).owned_by_self(),
             "trusted phone acquires after unauthorized flood: {record:?}"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_start_when_mic_unavailable_never_starts_media_pump() {
+        let (cert_a, key_a) = identity();
+        let runtime = FakeRuntime::new(true, true);
+        let dir = scratch("rejected-start");
+        let harness = spawn_harness(
+            vec![trusted(&cert_a, "Phone A")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime.clone(),
+        )
+        .await;
+        harness.handle.on_mic_availability_changed(false);
+        let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
+        let record = phone_a
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        assert!(
+            ownership_of(&record).owned_by_self(),
+            "phone owns the lease: {record:?}"
+        );
+        let record = phone_a
+            .call(ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch: Epoch::new(1).expect("epoch"),
+            })
+            .await;
+        match &record {
+            ServerRecord::Reply {
+                message:
+                    ServerReply::Error {
+                        code: Code::RouteConflict,
+                    },
+                ..
+            } => {}
+            other => panic!("expected RouteConflict for unavailable mic, got {other:?}"),
+        }
+        let records = runtime.snapshot();
+        assert!(
+            records.mic_starts.is_empty(),
+            "rejected start must never start the media pump mic: {records:?}"
         );
         harness.finish().await;
     }

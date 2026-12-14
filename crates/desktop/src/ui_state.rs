@@ -47,38 +47,36 @@ struct UiSnapshot {
 
 pub struct UiState {
     snapshot: Mutex<UiSnapshot>,
-    command_tx: Mutex<Option<mpsc::UnboundedSender<UiCommand>>>,
+    /// Created in new() before any coordinator exists: commands sent
+    /// before take_command_rx are buffered by the channel itself, so
+    /// dropping a pre-bind command is structurally impossible.
+    command_tx: mpsc::UnboundedSender<UiCommand>,
+    command_rx: Mutex<Option<mpsc::UnboundedReceiver<UiCommand>>>,
     refresh_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl UiState {
     pub fn new(mic_available: bool) -> Arc<Self> {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
             snapshot: Mutex::new(UiSnapshot {
                 mic_available,
                 ..UiSnapshot::default()
             }),
-            command_tx: Mutex::new(None),
+            command_tx,
+            command_rx: Mutex::new(Some(command_rx)),
             refresh_cb: Mutex::new(None),
         })
     }
 
-    /// Binds the coordinator command channel and returns its receiver for
-    /// the coordinator event loop to own.
-    pub fn bind_coordinator(&self) -> mpsc::UnboundedReceiver<UiCommand> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        *lock_unpoisoned(&self.command_tx) = Some(tx);
-        rx
-    }
-
-    fn command_tx(&self) -> Option<mpsc::UnboundedSender<UiCommand>> {
-        lock_unpoisoned(&self.command_tx).clone()
+    /// Hands the command receiver to the coordinator event loop (once,
+    /// at startup). None only if it was already taken.
+    pub fn take_command_rx(&self) -> Option<mpsc::UnboundedReceiver<UiCommand>> {
+        lock_unpoisoned(&self.command_rx).take()
     }
 
     fn send_command(&self, command: UiCommand) {
-        if let Some(tx) = self.command_tx() {
-            let _ = tx.send(command);
-        }
+        let _ = self.command_tx.send(command);
     }
 
     pub fn set_refresh_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
@@ -135,8 +133,19 @@ impl UiState {
     }
 
     pub fn set_rtt_ms(&self, rtt: Option<u32>) {
-        lock_unpoisoned(&self.snapshot).rtt_ms = rtt;
-        self.notify_ui();
+        // RTT updates arrive per packet; only notify on change so the
+        // shell is not spammed with PostMessage/tray updates.
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.rtt_ms != rtt;
+            if changed {
+                snapshot.rtt_ms = rtt;
+            }
+            changed
+        };
+        if changed {
+            self.notify_ui();
+        }
     }
 
     pub fn rtt_ms(&self) -> Option<u32> {
@@ -232,6 +241,20 @@ impl UiState {
         self.notify_ui();
     }
 
+    /// Clears only the pairing URI (preserving the endpoint for
+    /// display), notifying only if it was present.
+    pub fn clear_pairing_uri(&self) {
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.pairing_uri.is_some();
+            snapshot.pairing_uri = None;
+            changed
+        };
+        if changed {
+            self.notify_ui();
+        }
+    }
+
     pub fn pairing_uri(&self) -> Option<String> {
         lock_unpoisoned(&self.snapshot).pairing_uri.clone()
     }
@@ -275,7 +298,7 @@ mod tests {
     #[test]
     fn bound_commands_are_non_blocking_and_complete() {
         let ui = UiState::new(true);
-        let mut rx = ui.bind_coordinator();
+        let mut rx = ui.take_command_rx().expect("command receiver present");
         // Unbounded sends enqueue synchronously, so try_recv is exact.
         ui.activate_qr_pairing();
         assert!(
@@ -362,5 +385,38 @@ mod tests {
         assert_eq!(ui.pairing_endpoint().as_deref(), Some("192.0.2.2:47165"));
         ui.set_update_version(Some("1.2.3".into()));
         assert_eq!(ui.update_version().as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn pre_bind_activate_qr_command_is_buffered_until_coordinator_takes_rx() {
+        let ui = UiState::new(true);
+        ui.activate_qr_pairing();
+        let mut rx = ui
+            .take_command_rx()
+            .expect("command receiver present for the coordinator");
+        assert!(
+            matches!(rx.try_recv(), Ok(UiCommand::ActivateQr)),
+            "pre-bind ActivateQr must be buffered in the channel"
+        );
+    }
+
+    #[test]
+    fn set_rtt_ms_only_notifies_when_value_changes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let ui = UiState::new(true);
+        let count = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = count.clone();
+        ui.set_refresh_callback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        ui.set_rtt_ms(Some(12));
+        ui.set_rtt_ms(Some(12));
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "duplicate RTT must not notify"
+        );
+        ui.set_rtt_ms(Some(15));
+        assert_eq!(count.load(Ordering::SeqCst), 2, "changed RTT must notify");
     }
 }

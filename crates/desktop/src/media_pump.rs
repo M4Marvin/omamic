@@ -1,0 +1,703 @@
+//! Pure media pump: one task per leased session owns only the media
+//! datagrams and the audio rings — phone mic audio into the virtual
+//! microphone ring, desktop capture audio out to the phone. It never
+//! reads or writes control frames, never owns session revisions or
+//! epochs beyond the stream configs it was told to start, and never
+//! touches persisted settings. Control-plane decisions stay in
+//! DesktopCore; the pump reports capture faults back as
+//! CoordinatorInput::CaptureFaulted and nothing else.
+use crate::audio::voice::Worker;
+use crate::coordinator::CoordinatorInput;
+use crate::log::warning;
+use crate::server::{CaptureRoute, Demand};
+use crate::ui_state::UiState;
+use omamic_core::media::codec::Encoder;
+use omamic_core::media::receiver::{CHUNK, Receiver};
+use omamic_core::pcm::{self, PcmProducer};
+use omamic_core::protocol::{Config, FRAME, MAX_DATAGRAM, Stream};
+use omamic_core::transport::MediaSender;
+use omamic_core::wake::{Wake, WakeListener};
+use omamic_state::types::{Epoch, OpId};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+/// Detach-drops a voice worker off the async runtime: dropping it inline
+/// would join its thread on a tokio worker.
+fn retire(worker: Option<Worker>) {
+    if let Some(worker) = worker {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || drop(worker));
+            }
+            Err(_) => drop(worker),
+        }
+    }
+}
+
+/// Pushes one decoded mic slice to the virtual microphone ring, zeroing
+/// both the samples and the displayed level while muted.
+fn push_mic_samples(ui: &UiState, mic: &mut PcmProducer, slice: &mut [f32]) -> usize {
+    if ui.is_muted() {
+        slice.fill(0.0);
+        ui.set_mic_level(0.0);
+    } else {
+        let peak = slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        ui.set_mic_level(peak);
+    }
+    mic.push(slice)
+}
+
+pub enum MediaPumpCmd {
+    StartMic { epoch: Epoch },
+    StopMic,
+    StartPlayback { epoch: Epoch },
+    StopPlayback,
+    InstallVoiceWorker { op: OpId, worker: Option<Worker> },
+    RetireVoiceWorker,
+    SetCaptureRoute(Option<CaptureRoute>),
+    Shutdown { ack: oneshot::Sender<()> },
+}
+
+pub struct MediaPumpArgs {
+    pub conn: quinn::Connection,
+    /// Producer end of the virtual microphone ring.
+    pub mic: PcmProducer,
+    /// Demand frames queued by the microphone render callback.
+    pub demand: rtrb::Consumer<Demand>,
+    /// Signalled by the audio callbacks when demand or capture is ready.
+    pub wake: Wake,
+    /// Read by the microphone consumer; set on stop/shutdown so stale
+    /// samples are discarded instead of played.
+    pub reset: Arc<AtomicBool>,
+    pub ui: Arc<UiState>,
+    /// Receives capture-fault notifications for DesktopCore.
+    pub events: mpsc::UnboundedSender<CoordinatorInput>,
+}
+
+pub struct MediaPumpHandle {
+    tx: mpsc::UnboundedSender<MediaPumpCmd>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl MediaPumpHandle {
+    pub fn spawn(args: MediaPumpArgs) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let wake_listener = match WakeListener::try_new(args.wake.clone()) {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    warning!("media pump wake listener unavailable: {error}");
+                    None
+                }
+            };
+            let mut pump = Pump::new(args, wake_listener);
+            pump.run(&mut rx).await;
+        });
+        Self {
+            tx,
+            task: Some(task),
+        }
+    }
+
+    fn send(&self, cmd: MediaPumpCmd) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+
+    pub fn start_mic(&self, epoch: Epoch) -> bool {
+        self.send(MediaPumpCmd::StartMic { epoch })
+    }
+
+    pub fn stop_mic(&self) -> bool {
+        self.send(MediaPumpCmd::StopMic)
+    }
+
+    pub fn start_playback(&self, epoch: Epoch) -> bool {
+        self.send(MediaPumpCmd::StartPlayback { epoch })
+    }
+
+    pub fn stop_playback(&self) -> bool {
+        self.send(MediaPumpCmd::StopPlayback)
+    }
+
+    pub fn install_voice_worker(&self, op: OpId, worker: Option<Worker>) -> bool {
+        self.send(MediaPumpCmd::InstallVoiceWorker { op, worker })
+    }
+
+    pub fn retire_voice_worker(&self) -> bool {
+        self.send(MediaPumpCmd::RetireVoiceWorker)
+    }
+
+    pub fn set_capture_route(&self, route: Option<CaptureRoute>) -> bool {
+        self.send(MediaPumpCmd::SetCaptureRoute(route))
+    }
+
+    /// Stops all datagram I/O, flushes the reset flag, detaches the voice
+    /// worker, and resolves only after the pump task has exited, so no
+    /// hardware write can land after the caller releases the session.
+    pub async fn shutdown(mut self) {
+        let (ack, rx) = oneshot::channel();
+        if self.send(MediaPumpCmd::Shutdown { ack }) {
+            let _ = rx.await;
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Decoded microphone audio not yet written to the ring:
+/// samples[offset..len].
+struct MicBlock {
+    samples: [f32; FRAME],
+    offset: usize,
+    len: usize,
+}
+
+impl Default for MicBlock {
+    fn default() -> Self {
+        Self {
+            samples: [0.0; FRAME],
+            offset: 0,
+            len: 0,
+        }
+    }
+}
+
+impl MicBlock {
+    fn clear(&mut self) {
+        self.offset = 0;
+        self.len = 0;
+    }
+}
+
+struct Pump {
+    conn: quinn::Connection,
+    mic: PcmProducer,
+    demand: rtrb::Consumer<Demand>,
+    wake: Wake,
+    wake_listener: Option<WakeListener>,
+    reset: Arc<AtomicBool>,
+    ui: Arc<UiState>,
+    events: mpsc::UnboundedSender<CoordinatorInput>,
+    receiver: Option<Receiver>,
+    voice: Option<Worker>,
+    voice_op: Option<OpId>,
+    encoder: Option<Encoder>,
+    capture: Option<CaptureRoute>,
+    sender: MediaSender,
+    packet: [u8; MAX_DATAGRAM],
+    mic_block: MicBlock,
+    captured: [f32; FRAME * 2],
+    captured_frames: usize,
+    origin: Instant,
+    last_demand_at: Option<Instant>,
+    last_render_log: Option<Instant>,
+    /// Drop guard arm: while true, dropping the pump (task abort or a
+    /// closed command channel) flushes reset and detaches the worker.
+    /// The Shutdown command disarms it after doing the same work itself
+    /// and acknowledging, so the flush always precedes the ack.
+    armed: bool,
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        if self.armed {
+            self.reset.store(true, Ordering::Release);
+            retire(self.voice.take());
+            self.armed = false;
+        }
+    }
+}
+
+impl Pump {
+    fn new(args: MediaPumpArgs, wake_listener: Option<WakeListener>) -> Self {
+        Self {
+            conn: args.conn,
+            mic: args.mic,
+            demand: args.demand,
+            wake: args.wake,
+            wake_listener,
+            reset: args.reset,
+            ui: args.ui,
+            events: args.events,
+            receiver: None,
+            voice: None,
+            voice_op: None,
+            encoder: None,
+            capture: None,
+            sender: MediaSender::default(),
+            packet: [0; MAX_DATAGRAM],
+            mic_block: MicBlock::default(),
+            captured: [0.0; FRAME * 2],
+            captured_frames: 0,
+            origin: Instant::now(),
+            last_demand_at: None,
+            last_render_log: None,
+            armed: true,
+        }
+    }
+
+    async fn run(&mut self, rx: &mut mpsc::UnboundedReceiver<MediaPumpCmd>) {
+        loop {
+            tokio::select! {
+                biased;
+                cmd = rx.recv() => {
+                    match cmd {
+                        Some(MediaPumpCmd::Shutdown { ack }) => {
+                            self.receiver = None;
+                            self.encoder = None;
+                            self.capture = None;
+                            self.mic_block.clear();
+                            self.captured_frames = 0;
+                            retire(self.voice.take());
+                            self.voice_op = None;
+                            self.reset.store(true, Ordering::Release);
+                            self.armed = false;
+                            let _ = ack.send(());
+                            return;
+                        }
+                        Some(cmd) => self.command(cmd).await,
+                        None => return,
+                    }
+                }
+                datagram = self.conn.read_datagram(), if self.receiver.is_some() => {
+                    match datagram {
+                        Ok(packet) => self.datagram(&packet),
+                        Err(error) => {
+                            warning!("media datagram read failed: {error}");
+                            self.receiver = None;
+                            self.mic_block.clear();
+                            self.last_demand_at = None;
+                        }
+                    }
+                }
+                ready = omamic_core::optional(
+                    self.wake_listener.as_ref().map(|listener| listener.wait()),
+                ) => {
+                    if ready.is_ok() {
+                        self.audio_ready().await;
+                    } else {
+                        warning!("media pump wake listener failed; disabling wakeups");
+                        self.wake_listener = None;
+                    }
+                }
+                changed = omamic_core::optional(
+                    self.capture.as_mut().map(|capture| capture.resolved.changed()),
+                ), if self.encoder.is_some() => {
+                    if changed.is_err() {
+                        self.capture_faulted();
+                    }
+                }
+            }
+        }
+    }
+
+    async fn command(&mut self, cmd: MediaPumpCmd) {
+        match cmd {
+            MediaPumpCmd::StartMic { epoch } => {
+                self.last_demand_at = None;
+                self.mic_block.clear();
+                let config = Config {
+                    stream: Stream::Mic,
+                    epoch: epoch.get(),
+                };
+                match tokio::task::spawn_blocking(move || Receiver::try_new(config)).await {
+                    Ok(Ok(receiver)) => self.receiver = Some(receiver),
+                    Ok(Err(error)) => {
+                        warning!("microphone receiver setup failed: {error}")
+                    }
+                    Err(error) => {
+                        warning!("microphone receiver task failed: {error}")
+                    }
+                }
+                self.reset.store(true, Ordering::Release);
+            }
+            MediaPumpCmd::StopMic => {
+                self.receiver = None;
+                self.mic_block.clear();
+                self.last_demand_at = None;
+                self.reset.store(true, Ordering::Release);
+            }
+            MediaPumpCmd::StartPlayback { epoch } => {
+                self.captured_frames = 0;
+                let config = Config {
+                    stream: Stream::Playback,
+                    epoch: epoch.get(),
+                };
+                // Opus allocates native encoder state off the async runtime.
+                match tokio::task::spawn_blocking(move || Encoder::try_new(config)).await {
+                    Ok(Ok(encoder)) => self.encoder = Some(encoder),
+                    Ok(Err(error)) => warning!("playback encoder setup failed: {error}"),
+                    Err(error) => warning!("playback encoder task failed: {error}"),
+                }
+            }
+            MediaPumpCmd::StopPlayback => {
+                self.encoder = None;
+                self.captured_frames = 0;
+            }
+            MediaPumpCmd::InstallVoiceWorker { op, worker } => {
+                retire(self.voice.take());
+                self.voice_op = worker.is_some().then_some(op);
+                self.voice = worker;
+            }
+            MediaPumpCmd::RetireVoiceWorker => {
+                self.voice_op = None;
+                retire(self.voice.take());
+            }
+            MediaPumpCmd::SetCaptureRoute(route) => {
+                self.capture = route;
+                self.captured_frames = 0;
+            }
+            MediaPumpCmd::Shutdown { .. } => unreachable!("handled in run"),
+        }
+    }
+
+    /// A faulted capture source or a closed resolved watch ends the route;
+    /// DesktopCore decides what happens to the streams from CaptureFaulted.
+    fn capture_faulted(&mut self) {
+        warning!("capture route faulted; notifying the coordinator");
+        self.capture = None;
+        self.captured_frames = 0;
+        let _ = self.events.send(CoordinatorInput::CaptureFaulted);
+    }
+
+    fn datagram(&mut self, packet: &[u8]) {
+        let Some(receiver) = &mut self.receiver else {
+            return;
+        };
+        // Nobody has demanded microphone audio recently (the render
+        // callback is paused): pushing would overflow the receiver ring
+        // and reset it repeatedly, so drop until demand resumes.
+        if self
+            .last_demand_at
+            .is_none_or(|at| at.elapsed() > Duration::from_millis(150))
+        {
+            return;
+        }
+        let generation = receiver.generation();
+        if let Err(error) = receiver.push(packet, self.origin.elapsed().as_secs_f64()) {
+            warning!("playback receiver push failed: {error}");
+        }
+        if receiver.generation() != generation {
+            self.mic_block.clear();
+            self.reset.store(true, Ordering::Release);
+            if let Some(voice) = &mut self.voice
+                && let Err(error) = voice.reset()
+            {
+                warning!("voice reset after receiver reset failed: {error}");
+            }
+        }
+    }
+
+    async fn audio_ready(&mut self) {
+        self.fill_demand().await;
+        self.send_capture().await;
+    }
+
+    async fn fill_demand(&mut self) {
+        while let Ok(demand) = self.demand.pop() {
+            if demand.frames > 0 {
+                self.last_demand_at = Some(Instant::now());
+            }
+            let stale = demand.at.elapsed() > Duration::from_millis(40);
+            if stale || demand.reset {
+                if let Some(receiver) = &mut self.receiver {
+                    receiver.clear();
+                }
+                self.mic_block.clear();
+                if let Some(voice) = &mut self.voice
+                    && let Err(error) = voice.reset()
+                {
+                    warning!("voice reset on stale demand failed: {error}");
+                }
+            }
+            if stale {
+                self.reset.store(true, Ordering::Release);
+                continue;
+            }
+            let now = demand.at.saturating_duration_since(self.origin);
+            if tokio::time::timeout(
+                Duration::from_millis(40),
+                self.fill_mic(demand.frames, now.as_secs_f64()),
+            )
+            .await
+            .is_err()
+            {
+                warning!("fill_mic timed out; dropped demand");
+                self.mic_block.clear();
+            }
+        }
+    }
+
+    async fn fill_mic(&mut self, frames: usize, now: f64) {
+        // Inline DSP needs no receiver lookahead; the background worker
+        // consumes whole frames and keeps the deeper queue.
+        let lookahead = if self.voice.as_ref().is_some_and(Worker::is_background) {
+            FRAME
+        } else {
+            CHUNK
+        };
+        let ui = self.ui.clone();
+        match &mut self.receiver {
+            Some(receiver) => receiver.set_render_quantum(frames.max(lookahead)),
+            None => return,
+        }
+        let mut remaining = frames.min(pcm::CAPACITY);
+        let mut pushed_any = false;
+        while remaining > 0 {
+            if self.mic_block.offset == self.mic_block.len {
+                let Some(receiver) = &mut self.receiver else {
+                    return;
+                };
+                let generation = receiver.generation();
+                let decode = if self.voice.is_some() {
+                    FRAME
+                } else {
+                    lookahead
+                };
+                for chunk in self.mic_block.samples[..decode].as_chunks_mut::<CHUNK>().0 {
+                    if let Err(error) = receiver.render(now, chunk) {
+                        chunk.fill(0.0);
+                        receiver.clear();
+                        let at = Instant::now();
+                        let due = self
+                            .last_render_log
+                            .is_none_or(|last| at.duration_since(last) >= Duration::from_secs(5));
+                        if due {
+                            self.last_render_log = Some(at);
+                            warning!("receiver render failed; substituting silence ({error})");
+                        }
+                    }
+                }
+                if let Some(voice) = &mut self.voice {
+                    if receiver.generation() != generation
+                        && let Err(error) = voice.reset()
+                    {
+                        warning!("voice reset after receiver generation change failed: {error}");
+                    }
+                    let processed = tokio::time::timeout(
+                        Duration::from_millis(40),
+                        voice.process(&mut self.mic_block.samples),
+                    )
+                    .await;
+                    match processed {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            warning!("voice processing failed; dropping mic audio ({error})");
+                            self.mic_block.clear();
+                            return;
+                        }
+                        Err(_) => {
+                            warning!("voice processing timed out; dropping mic audio");
+                            self.mic_block.clear();
+                            return;
+                        }
+                    }
+                }
+                self.mic_block.offset = 0;
+                self.mic_block.len = decode;
+            }
+            let take = remaining
+                .min(self.mic_block.len - self.mic_block.offset)
+                .min(self.mic.free_samples());
+            if take == 0 {
+                break;
+            }
+            let offset = self.mic_block.offset;
+            let slice = &mut self.mic_block.samples[offset..offset + take];
+            if push_mic_samples(&ui, &mut self.mic, slice) > 0 {
+                pushed_any = true;
+            }
+            self.mic_block.offset += take;
+            remaining -= take;
+        }
+        if pushed_any {
+            self.wake.signal();
+        }
+    }
+
+    async fn send_capture(&mut self) {
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.fault.swap(false, Ordering::AcqRel))
+        {
+            self.capture_faulted();
+            return;
+        }
+        let mut popped = 0usize;
+        while let Some(frame) = self
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.samples.pop().ok())
+        {
+            if frame.gap.swap(false, Ordering::AcqRel) {
+                self.captured_frames = 0;
+            }
+            if popped == 0 && frame.at.elapsed() > Duration::from_millis(40) {
+                if let Some(capture) = &mut self.capture {
+                    while capture.samples.pop().is_ok() {}
+                }
+                self.captured_frames = 0;
+                break;
+            }
+            popped += 1;
+            let Some(encoder) = &mut self.encoder else {
+                continue;
+            };
+            let at = self.captured_frames * 2;
+            self.captured[at..at + 2].copy_from_slice(&frame.samples);
+            self.captured_frames += 1;
+            if self.captured_frames < FRAME {
+                continue;
+            }
+            self.captured_frames = 0;
+            let limit = self.conn.max_datagram_size().unwrap_or(0);
+            if !encoder.fits(limit) {
+                self.sender.note_oversized();
+                if let Err(error) = encoder.adapt(false, Instant::now()) {
+                    warning!("encoder adapt failed: {error}");
+                }
+                continue;
+            }
+            let size = match encoder.encode(&self.captured, &mut self.packet, limit) {
+                Ok(size) => size,
+                Err("codec frame/limit") => {
+                    self.sender.note_oversized();
+                    if let Err(error) = encoder.adapt(false, Instant::now()) {
+                        warning!("encoder adapt failed: {error}");
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    warning!("playback encode failed: {error}");
+                    continue;
+                }
+            };
+            match self.sender.send(&self.conn, &self.packet[..size]).await {
+                Ok(sent) => {
+                    if let Err(error) = encoder.adapt(sent, Instant::now()) {
+                        warning!("encoder adapt failed: {error}");
+                    }
+                }
+                Err(error) => warning!("playback datagram send failed: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
+    use std::sync::atomic::AtomicBool as TestAtomicBool;
+
+    fn identity() -> (Vec<u8>, Vec<u8>) {
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["omamic.local".to_string()]).expect("identity");
+        (
+            generated.cert.der().to_vec(),
+            generated.signing_key.serialize_der(),
+        )
+    }
+
+    #[test]
+    fn muted_ui_state_zeroes_mic_ring_output_and_level() {
+        let ui = UiState::new(true);
+        ui.set_muted(true);
+        let (mut producer, mut consumer) = pcm::channel();
+        let mut samples = [0.5f32; 8];
+        assert_eq!(push_mic_samples(&ui, &mut producer, &mut samples), 8);
+        assert!(
+            samples.iter().all(|sample| *sample == 0.0),
+            "muted samples are zeroed before the ring"
+        );
+        let mut bytes = [255u8; 32];
+        assert_eq!(consumer.render(&mut bytes), 8);
+        assert!(
+            bytes.iter().all(|byte| *byte == 0),
+            "muted ring output renders silence"
+        );
+        assert_eq!(ui.mic_level(), 0.0, "muted level reads zero");
+        // Unmuted control: the same slice passes through at full level.
+        ui.set_muted(false);
+        let mut samples = [0.5f32; 4];
+        assert_eq!(push_mic_samples(&ui, &mut producer, &mut samples), 4);
+        let mut bytes = [0u8; 16];
+        assert_eq!(consumer.render(&mut bytes), 4);
+        assert!(bytes.iter().any(|byte| *byte != 0), "unmuted audio passes");
+        assert_eq!(ui.mic_level(), 0.5);
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_reset_flag_and_acks_only_after_loop_exits() {
+        let (desktop_cert, desktop_key) = identity();
+        let (phone_cert, phone_key) = identity();
+        let server_config = server_v3(desktop_cert.clone(), desktop_key).expect("server config");
+        let server_ep = server_endpoint_v3(server_config, "127.0.0.1:0".parse().expect("addr"))
+            .expect("server endpoint");
+        let addr = server_ep.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming");
+            tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .expect("server connect in time")
+                .expect("server connection")
+        });
+        let mut client_ep =
+            client_endpoint_v3("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+        client_ep.set_default_client_config(
+            client_v3(desktop_cert.clone(), phone_cert, phone_key).expect("client config"),
+        );
+        let client = client_ep
+            .connect(addr, "omamic.local")
+            .expect("connecting")
+            .await
+            .expect("client connection");
+        let server_conn = server_task.await.expect("server task");
+        let _ = client;
+
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let (mic_producer, _mic_consumer) = pcm::channel();
+        let (demand_producer, demand_consumer) = rtrb::RingBuffer::new(8);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let handle = MediaPumpHandle::spawn(MediaPumpArgs {
+            conn: server_conn,
+            mic: mic_producer,
+            demand: demand_consumer,
+            wake: Wake::try_new().expect("wake"),
+            reset: reset.clone(),
+            ui: UiState::new(true),
+            events: events_tx,
+        });
+        let _ = demand_producer;
+        assert!(!reset.load(Ordering::Acquire), "reset starts clear");
+        let (ack_tx, ack_rx) = oneshot::channel();
+        assert!(
+            handle
+                .tx
+                .send(MediaPumpCmd::Shutdown { ack: ack_tx })
+                .is_ok(),
+            "shutdown queued"
+        );
+        tokio::time::timeout(Duration::from_secs(5), ack_rx)
+            .await
+            .expect("ack in time")
+            .expect("ack sender alive");
+        // The reset flush is ordered strictly before the ack: when the
+        // acknowledgement arrives the loop has already stopped I/O.
+        assert!(
+            reset.load(Ordering::Acquire),
+            "shutdown must flush the reset flag before acking"
+        );
+        let mut handle = handle;
+        let task = handle.task.take().expect("pump task");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("pump exits after ack")
+            .expect("pump task");
+    }
+}

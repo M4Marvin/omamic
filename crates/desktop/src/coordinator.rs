@@ -38,8 +38,13 @@ pub enum CoordinatorInput {
         conn: quinn::Connection,
         source: PeerSourceId,
     },
-    ForgetPeer(String),
-    ForgetAll,
+    ForgetPeer {
+        query: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    ForgetAll {
+        reply: oneshot::Sender<Result<Vec<String>, String>>,
+    },
     OutputsChanged {
         endpoints: EndpointList,
         resolved: Option<EndpointText>,
@@ -137,21 +142,36 @@ impl CoordinatorHandle {
             .is_ok()
     }
 
-    pub fn list_trusted(&self, reply: oneshot::Sender<Vec<SavedPeer>>) -> bool {
+    pub async fn list_trusted(&self) -> Result<Vec<SavedPeer>, String> {
+        let (reply, rx) = oneshot::channel();
         self.input_tx
             .send(CoordinatorInput::ListTrusted(reply))
-            .is_ok()
+            .map_err(|_| "coordinator is gone".to_string())?;
+        rx.await
+            .map_err(|_| "coordinator dropped the reply".to_string())
     }
 
     /// Forget the trusted phone matching a name or fingerprint (prefix ok).
-    pub fn forget_peer(&self, query: &str) -> bool {
+    /// Err when no phone matches or the name/query is ambiguous.
+    pub async fn forget_peer(&self, query: &str) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
         self.input_tx
-            .send(CoordinatorInput::ForgetPeer(query.to_string()))
-            .is_ok()
+            .send(CoordinatorInput::ForgetPeer {
+                query: query.to_string(),
+                reply,
+            })
+            .map_err(|_| "coordinator is gone".to_string())?;
+        rx.await
+            .map_err(|_| "coordinator dropped the reply".to_string())?
     }
 
-    pub fn forget_all(&self) -> bool {
-        self.input_tx.send(CoordinatorInput::ForgetAll).is_ok()
+    pub async fn forget_all(&self) -> Result<Vec<String>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.input_tx
+            .send(CoordinatorInput::ForgetAll { reply })
+            .map_err(|_| "coordinator is gone".to_string())?;
+        rx.await
+            .map_err(|_| "coordinator dropped the reply".to_string())?
     }
 
     pub fn on_outputs_changed(
@@ -470,23 +490,40 @@ impl State {
                     },
                 );
             }
-            CoordinatorInput::ForgetPeer(query) => {
+            CoordinatorInput::ForgetPeer { query, reply } => {
                 let lowered = query.to_lowercase();
-                let cert = self
+                let matches: Vec<&SavedPeer> = self
                     .trust
                     .phones()
                     .iter()
-                    .find(|peer| {
+                    .filter(|peer| {
                         peer.name().as_str().eq_ignore_ascii_case(&query)
                             || peer.fingerprint().to_string().starts_with(&lowered)
                     })
-                    .map(|peer| peer.certificate().clone());
-                match cert {
-                    Some(cert) => self.step(DesktopEvent::ForgetPhone { cert }),
-                    None => warning!("forget_peer: no trusted phone matches {query:?}"),
-                }
+                    .collect();
+                let _ = reply.send(match matches.as_slice() {
+                    [] => Err(format!("no paired phone matches \u{201c}{query}\u{201d}")),
+                    [peer] => {
+                        let cert = peer.certificate().clone();
+                        let name = peer.name().to_string();
+                        self.step(DesktopEvent::ForgetPhone { cert });
+                        Ok(name)
+                    }
+                    _ => Err(
+                        "several phones have that name; use the ID from 'omamic devices'".into(),
+                    ),
+                });
             }
-            CoordinatorInput::ForgetAll => self.step(DesktopEvent::ForgetAllPhones),
+            CoordinatorInput::ForgetAll { reply } => {
+                let names: Vec<String> = self
+                    .trust
+                    .phones()
+                    .iter()
+                    .map(|peer| peer.name().to_string())
+                    .collect();
+                self.step(DesktopEvent::ForgetAllPhones);
+                let _ = reply.send(Ok(names));
+            }
             CoordinatorInput::OutputsChanged {
                 endpoints,
                 resolved,
@@ -610,9 +647,10 @@ async fn run_connection(
         tx: tx.clone(),
         conn: conn_id,
     };
-    let Ok(Ok(streams)) = tokio::time::timeout(WRITE_TIMEOUT, conn.accept_bi()).await else {
-        return;
-    };
+    // Register with DesktopCore as soon as the peer certificate is known,
+    // before waiting for a stream or the first frame: an idle post-TLS
+    // peer then counts against MAX_CONNECTIONS from the start and the
+    // disconnect guard cleans it up on the handshake timeout below.
     let Ok(cert_bytes) = transport::peer_certificate(&conn) else {
         conn.close(CloseCode::Failed.wire_value().into(), b"identity");
         return;
@@ -630,7 +668,15 @@ async fn run_connection(
     let _ = tx.send(CoordinatorInput::Desktop(
         DesktopEvent::ConnectionAuthenticated { conn: conn_id },
     ));
+    let Ok(Ok(streams)) = tokio::time::timeout(WRITE_TIMEOUT, conn.accept_bi()).await else {
+        conn.close(CloseCode::Failed.wire_value().into(), b"handshake");
+        return;
+    };
     let mut control = Control::new(streams);
+    // First-frame handshake deadline: a peer that opens the control
+    // stream but never sends a frame is closed after WRITE_TIMEOUT.
+    let first_frame_deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+    let mut first_frame = true;
     loop {
         tokio::select! {
             biased;
@@ -651,6 +697,7 @@ async fn run_connection(
             frame = control.read_frame() => {
                 match frame {
                     Ok(payload) => {
+                        first_frame = false;
                         match wire::decode_client(&frame_payload(&payload)) {
                             Ok(record) => {
                                 if tx.send(CoordinatorInput::Desktop(DesktopEvent::WireIn { conn: conn_id, record })).is_err() {
@@ -666,6 +713,10 @@ async fn run_connection(
                     Err(_) => break,
                 }
             }
+            _ = tokio::time::sleep_until(first_frame_deadline), if first_frame => {
+                conn.close(CloseCode::Failed.wire_value().into(), b"handshake");
+                break;
+            }
             _reason = conn.closed() => break,
         }
     }
@@ -677,11 +728,11 @@ mod tests {
     use crate::persistence::{PersistenceHandle, load_settings};
     use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
     use omamic_state::types::{
-        Code, EndpointList, Epoch, Generation, PersistedSettings, PlatformText, ReqId, Revision,
-        Stream, Suppression, SuppressionList,
+        Code, EndpointList, Epoch, PersistedSettings, PlatformText, ReqId, Revision, Stream,
+        Suppression, SuppressionList,
     };
     use omamic_state::wire::{
-        ClientMessage, ClientRecord, OwnershipState, RunningStreams, ServerPush, ServerReply,
+        ClientMessage, ClientRecord, OwnershipState, RunningStreams, ServerReply,
     };
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -1338,7 +1389,7 @@ mod tests {
         let record = phone_a
             .call(ClientMessage::ApplyVoice {
                 expected_revision: Revision(0),
-                voice: voice.clone(),
+                voice,
             })
             .await;
         let (revision, _running) = status_of(&record);
@@ -1465,7 +1516,10 @@ mod tests {
         let mut phone_b = TestPhone::connect(&harness, cert_b, key_b).await;
         let _ = phone_b.call(ClientMessage::GetState {}).await;
 
-        assert!(harness.handle.forget_peer(&fingerprint_a), "forget queued");
+        assert!(
+            harness.handle.forget_peer(&fingerprint_a).await.is_ok(),
+            "forget queued"
+        );
         phone_a.wait_closed(0x21).await;
         // B now observes the lease free (poll through the handover).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

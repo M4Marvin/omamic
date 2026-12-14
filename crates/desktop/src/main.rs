@@ -7,11 +7,14 @@ mod discovery;
 mod doctor;
 mod identity;
 mod log;
+mod media_pump;
 #[cfg(target_os = "linux")]
 mod notification;
 mod pairing;
 mod persistence;
 mod platform;
+#[cfg(target_os = "linux")]
+mod power;
 mod server;
 mod settings;
 mod stream;

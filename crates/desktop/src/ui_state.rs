@@ -440,4 +440,55 @@ mod tests {
         assert_eq!(ui.rtt_ms(), None);
         assert_eq!(ui.mic_level(), 0.0);
     }
+
+    #[test]
+    fn bound_ui_state_routes_qr_and_mute_through_coordinator_commands() {
+        let ui = UiState::new(true);
+        let mut rx = ui.bind_coordinator();
+        fn next_command(rx: &mut mpsc::UnboundedReceiver<UiCommand>) -> UiCommand {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match rx.try_recv() {
+                    Ok(command) => return command,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        assert!(Instant::now() < deadline, "expected a UiCommand within 5s");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        panic!("coordinator command channel disconnected")
+                    }
+                }
+            }
+        }
+        // activate_qr_pairing blocks on the reply from the tray thread, so
+        // drive it from its own thread while this thread plays coordinator.
+        let tray_ui = ui.clone();
+        let tray = std::thread::spawn(move || tray_ui.activate_qr_pairing());
+        match next_command(&mut rx) {
+            UiCommand::ActivateQr(reply) => {
+                assert!(reply.send(Ok("bound-token".into())).is_ok());
+            }
+            _ => panic!("expected UiCommand::ActivateQr"),
+        }
+        let token = tray
+            .join()
+            .expect("tray thread")
+            .expect("coordinator token");
+        assert_eq!(token, "bound-token");
+        ui.deactivate_qr_pairing();
+        assert!(
+            matches!(next_command(&mut rx), UiCommand::DeactivateQr),
+            "deactivate must emit UiCommand::DeactivateQr"
+        );
+        let _ = ui.toggle_muted();
+        assert!(
+            matches!(next_command(&mut rx), UiCommand::ToggleMute),
+            "toggle_muted must emit UiCommand::ToggleMute"
+        );
+        ui.send_power_event(PowerEvent::Suspend);
+        assert!(
+            matches!(next_command(&mut rx), UiCommand::Power(PowerEvent::Suspend)),
+            "send_power_event must emit UiCommand::Power"
+        );
+    }
 }

@@ -500,6 +500,9 @@ pub enum Failure {
         stream: Stream,
     },
     DesktopStorageFailed,
+    /// The per-connection epoch space is exhausted; the core closes and
+    /// reconnects cleanly instead of wrapping into a rejected epoch.
+    EpochExhausted,
 }
 
 /// Settings as persisted by the desktop shell. Every save carries every
@@ -522,10 +525,155 @@ impl Default for PersistedSettings {
             route: Route::Mirror { name: None },
             label: None,
             voice: VoiceSettings::default(),
-            saved_trusted: true,
+            saved_trusted: false,
             check_updates: true,
         }
     }
+}
+impl PersistedSettings {
+    /// Migrates a legacy v2 desktop `settings.json` payload. Missing or
+    /// null route becomes the default mirror; missing `trusted` means
+    /// untrusted; missing `check_updates` means enabled; a stored
+    /// `dpdf_net`/`DpdfNet` suppression (parked in v3) maps to `None`.
+    /// An incompatible voice object resets only the voice chain, matching
+    /// the legacy resilient voice loader.
+    pub fn from_v2_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        fn v2_default_true() -> bool {
+            true
+        }
+
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct V2Settings {
+            revision: u64,
+            route: Option<serde_json::Value>,
+            label: Option<String>,
+            voice: Option<serde_json::Value>,
+            trusted: bool,
+            #[serde(default = "v2_default_true")]
+            check_updates: bool,
+        }
+        impl Default for V2Settings {
+            fn default() -> Self {
+                Self {
+                    revision: 0,
+                    route: None,
+                    label: None,
+                    voice: None,
+                    trusted: false,
+                    check_updates: true,
+                }
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum V2Level {
+            Light,
+            Balanced,
+            Max,
+            CustomDb(u8),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct V2Chain {
+            #[serde(default = "v2_default_true")]
+            high_pass: bool,
+            #[serde(default = "v2_default_true")]
+            voice_gate_expander: bool,
+            #[serde(default = "v2_default_true")]
+            auto_leveling: bool,
+        }
+        impl Default for V2Chain {
+            fn default() -> Self {
+                Self {
+                    high_pass: true,
+                    voice_gate_expander: true,
+                    auto_leveling: true,
+                }
+            }
+        }
+
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct V2Voice {
+            suppression: Option<String>,
+            level: Option<V2Level>,
+            voice_chain: Option<V2Chain>,
+            eq_db: Option<[i8; 3]>,
+        }
+
+        fn parse_v2_voice(value: serde_json::Value) -> VoiceSettings {
+            let v2: V2Voice = match serde_json::from_value(value) {
+                Ok(voice) => voice,
+                Err(_) => return VoiceSettings::default(),
+            };
+            let suppression = match v2.suppression.as_deref() {
+                None | Some("none") | Some("dpdf_net") | Some("DpdfNet") => Suppression::None,
+                Some("rnnoise") => Suppression::Rnnoise,
+                Some("deep_filter_net") => Suppression::DeepFilterNet,
+                Some(_) => return VoiceSettings::default(),
+            };
+            let level = match v2.level {
+                None | Some(V2Level::Balanced) => SuppressionLevel::Balanced,
+                Some(V2Level::Light) => SuppressionLevel::Light,
+                Some(V2Level::Max) => SuppressionLevel::Max,
+                Some(V2Level::CustomDb(db)) => CustomSuppressionDb::new(db)
+                    .map(SuppressionLevel::CustomDb)
+                    .unwrap_or(SuppressionLevel::Balanced),
+            };
+            let voice_chain = match v2.voice_chain {
+                Some(chain) => VoiceChainConfig {
+                    high_pass: chain.high_pass,
+                    voice_gate_expander: chain.voice_gate_expander,
+                    auto_leveling: chain.auto_leveling,
+                },
+                None => VoiceChainConfig::default(),
+            };
+            let eq_db = v2
+                .eq_db
+                .map(|gains| gains.map(|gain| GainDb::new(gain).unwrap_or_default()))
+                .unwrap_or_default();
+            VoiceSettings {
+                suppression,
+                level,
+                voice_chain,
+                eq_db,
+            }
+        }
+
+        let v2: V2Settings = serde_json::from_slice(bytes)?;
+        let route = match v2.route {
+            None | Some(serde_json::Value::Null) => Route::Mirror { name: None },
+            Some(value) => serde_json::from_value(value)?,
+        };
+        let label = v2.label.and_then(EndpointText::new);
+        let voice = match v2.voice {
+            None | Some(serde_json::Value::Null) => VoiceSettings::default(),
+            Some(value) => parse_v2_voice(value),
+        };
+        Ok(Self {
+            revision: Revision(v2.revision),
+            route,
+            label,
+            voice,
+            saved_trusted: v2.trusted,
+            check_updates: v2.check_updates,
+        })
+    }
+}
+
+/// Sanitizes a legacy free-form name into a valid `DisplayName`: control
+/// characters are removed and the result truncated to the character bound.
+/// Returns `None` when nothing usable remains.
+pub(crate) fn sanitize_display_name(text: &str) -> Option<DisplayName> {
+    let cleaned: String = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_DISPLAY_NAME)
+        .collect();
+    DisplayName::new(cleaned)
 }
 /// Actual voice-effects state, independent of the saved preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,5 +956,47 @@ mod tests {
         assert!(serde_json::from_value::<EndpointList>(too_many).is_err());
         let algorithms: Vec<_> = (0..9).map(|_| serde_json::json!("rnnoise")).collect();
         assert!(serde_json::from_value::<SuppressionList>(serde_json::json!(algorithms)).is_err());
+    }
+
+    #[test]
+    fn v2_settings_migration_matches_legacy_defaults_and_dpdfnet() {
+        // The v3 default must be untrusted (fresh installs prompt).
+        assert!(!PersistedSettings::default().saved_trusted);
+        assert!(PersistedSettings::default().check_updates);
+
+        let migrated = PersistedSettings::from_v2_json(
+            br#"{"revision":7,"route":null,"voice":{"suppression":"dpdf_net","eq_db":[1,-2,3]}}"#,
+        )
+        .unwrap();
+        assert_eq!(migrated.revision, Revision(7));
+        assert_eq!(migrated.route, Route::Mirror { name: None });
+        assert!(!migrated.saved_trusted, "missing trusted means untrusted");
+        assert!(
+            migrated.check_updates,
+            "missing check_updates means enabled"
+        );
+        assert_eq!(migrated.voice.suppression, Suppression::None);
+        assert_eq!(migrated.voice.eq_db.map(GainDb::get), [1, -2, 3]);
+
+        // The PascalCase v2 tag maps the same way; an explicit trusted
+        // flag and a named route survive the migration.
+        let camel = PersistedSettings::from_v2_json(
+            br#"{"revision":1,"route":{"Mirror":{"name":"Speakers"}},"voice":{"suppression":"DpdfNet"},"trusted":true,"check_updates":false}"#,
+        )
+        .unwrap();
+        assert_eq!(camel.voice.suppression, Suppression::None);
+        assert!(camel.saved_trusted);
+        assert!(!camel.check_updates);
+        assert_eq!(
+            camel.route,
+            Route::Mirror {
+                name: EndpointText::new("Speakers")
+            }
+        );
+
+        // Missing route entirely also lands on the default mirror.
+        let bare = PersistedSettings::from_v2_json(br#"{"revision":0}"#).unwrap();
+        assert_eq!(bare.route, Route::Mirror { name: None });
+        assert_eq!(bare.voice, VoiceSettings::default());
     }
 }

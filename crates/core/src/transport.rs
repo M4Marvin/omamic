@@ -20,6 +20,17 @@ pub fn server_endpoint(
 pub fn client_endpoint(address: std::net::SocketAddr) -> Result<quinn::Endpoint> {
     endpoint(None, address)
 }
+
+pub fn server_endpoint_v3(
+    config: quinn::ServerConfig,
+    address: std::net::SocketAddr,
+) -> Result<quinn::Endpoint> {
+    endpoint(Some(config), address)
+}
+
+pub fn client_endpoint_v3(address: std::net::SocketAddr) -> Result<quinn::Endpoint> {
+    endpoint(None, address)
+}
 fn endpoint(
     server: Option<quinn::ServerConfig>,
     address: std::net::SocketAddr,
@@ -210,6 +221,14 @@ impl ClientCertVerifier for PhoneVerifier {
 }
 
 pub fn server(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ServerConfig> {
+    server_with_alpn(cert, key, ALPN)
+}
+
+pub fn server_v3(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ServerConfig> {
+    server_with_alpn(cert, key, omamic_state::wire::ALPN)
+}
+
+fn server_with_alpn(cert: Vec<u8>, key: Vec<u8>, alpn: &[u8]) -> Result<quinn::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(PhoneVerifier))
@@ -217,7 +236,7 @@ pub fn server(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ServerConfig> {
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     tls.max_early_data_size = 0;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
@@ -285,6 +304,18 @@ impl ServerCertVerifier for ProvisionalDesktopVerifier {
 }
 
 pub fn provisional_client(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
+    provisional_client_with_alpn(cert, key, ALPN)
+}
+
+pub fn provisional_client_v3(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
+    provisional_client_with_alpn(cert, key, omamic_state::wire::ALPN)
+}
+
+fn provisional_client_with_alpn(
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig> {
     let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -293,7 +324,7 @@ pub fn provisional_client(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientCo
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    quic_client(tls)
+    quic_client_with_alpn(tls, alpn)
 }
 
 /// Trusts exactly the pinned desktop certificate and nothing else. The bytes
@@ -342,6 +373,19 @@ impl ServerCertVerifier for PinnedDesktopVerifier {
 }
 
 pub fn client(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
+    client_with_alpn(desktop, cert, key, ALPN)
+}
+
+pub fn client_v3(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
+    client_with_alpn(desktop, cert, key, omamic_state::wire::ALPN)
+}
+
+fn client_with_alpn(
+    desktop: Vec<u8>,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig> {
     let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -350,11 +394,14 @@ pub fn client(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::Cl
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    quic_client(tls)
+    quic_client_with_alpn(tls, alpn)
 }
 
-fn quic_client(mut tls: rustls::ClientConfig) -> Result<quinn::ClientConfig> {
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+fn quic_client_with_alpn(
+    mut tls: rustls::ClientConfig,
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig> {
+    tls.alpn_protocols = vec![alpn.to_vec()];
     tls.enable_early_data = false;
     let mut config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,

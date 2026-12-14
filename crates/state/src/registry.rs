@@ -181,6 +181,67 @@ impl PhoneRegistry {
             selected,
         })
     }
+    /// Migrates a legacy v2 phone registry (`registry_version`,
+    /// `certificate`, `private_key`, `desktop`, `endpoint`,
+    /// `known_desktops`): names are sanitized, entries with invalid
+    /// certificates or unreachable endpoints are dropped, duplicates
+    /// collapse by fingerprint (last wins, as re-pinning), the list is
+    /// capped at 16, and a `selected` pointing at a dropped entry clears.
+    pub fn from_v2_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct V2Registry {
+            certificate: Vec<u8>,
+            private_key: Vec<u8>,
+            #[serde(default)]
+            desktop: Vec<u8>,
+            #[serde(default)]
+            known_desktops: Vec<V2Computer>,
+        }
+        #[derive(Deserialize)]
+        struct V2Computer {
+            name: String,
+            certificate: Vec<u8>,
+            endpoint: SocketAddr,
+        }
+        fn invalid(message: &'static str) -> serde_json::Error {
+            <serde_json::Error as de::Error>::custom(message)
+        }
+        let v2: V2Registry = serde_json::from_slice(bytes)?;
+        let certificate =
+            CertDer::new(v2.certificate).ok_or_else(|| invalid("invalid phone certificate"))?;
+        if !valid_private_key(&v2.private_key) {
+            return Err(invalid("invalid private key"));
+        }
+        let mut saved: Vec<SavedDesktop> = Vec::new();
+        for computer in v2.known_desktops {
+            let Some(cert) = CertDer::new(computer.certificate) else {
+                continue;
+            };
+            if !reachable_endpoint(computer.endpoint) {
+                continue;
+            }
+            let name = crate::types::sanitize_display_name(&computer.name)
+                .unwrap_or_else(DisplayName::phone_fallback);
+            let Some(desktop) = SavedDesktop::new(name, cert, computer.endpoint) else {
+                continue;
+            };
+            saved.retain(|known| known.fingerprint() != desktop.fingerprint());
+            saved.push(desktop);
+        }
+        saved.truncate(MAX_SAVED_DESKTOPS);
+        let selected = if v2.desktop.is_empty() {
+            None
+        } else {
+            CertDer::new(v2.desktop)
+                .map(|desktop| desktop.fingerprint())
+                .filter(|fingerprint| {
+                    saved
+                        .iter()
+                        .any(|known| known.fingerprint() == *fingerprint)
+                })
+        };
+        Self::from_parts(certificate, v2.private_key, saved, selected).map_err(invalid)
+    }
     pub fn certificate(&self) -> &CertDer {
         &self.certificate
     }
@@ -507,5 +568,61 @@ mod tests {
             let wire = serde_json::to_vec(&registry).unwrap();
             prop_assert_eq!(serde_json::from_slice::<PhoneRegistry>(&wire).unwrap(), registry);
         }
+    }
+
+    #[test]
+    fn v2_registry_migration_drops_unreachable_and_unselects() {
+        let payload = serde_json::json!({
+            "registry_version": 1,
+            "certificate": [200],
+            "private_key": [9],
+            "desktop": [4],
+            "endpoint": "0.0.0.0:47165",
+            "known_desktops": [
+                {
+                    "name": "Stale PC",
+                    "certificate": [4],
+                    "verified_endpoint": null,
+                    "endpoint": "0.0.0.0:0",
+                },
+                {
+                    "name": "Good PC",
+                    "certificate": [5],
+                    "endpoint": "192.0.2.1:47165",
+                },
+                {
+                    "name": "",
+                    "certificate": [6],
+                    "endpoint": "192.0.2.2:47165",
+                },
+            ],
+        })
+        .to_string();
+        let registry = PhoneRegistry::from_v2_json(payload.as_bytes()).unwrap();
+        let fingerprints: Vec<_> = registry
+            .saved()
+            .iter()
+            .map(SavedDesktop::fingerprint)
+            .collect();
+        assert_eq!(
+            fingerprints,
+            vec![cert(5).fingerprint(), cert(6).fingerprint()],
+            "unreachable selected entry dropped, reachable ones kept"
+        );
+        assert_eq!(
+            registry.selected(),
+            None,
+            "selected pointed at the dropped entry"
+        );
+        assert_eq!(
+            registry.saved()[1].name().as_str(),
+            "Phone",
+            "empty sanitized name falls back"
+        );
+
+        // When the selected desktop survives, it stays selected.
+        let payload = payload.replace("\"desktop\":[4]", "\"desktop\":[5]");
+        let registry = PhoneRegistry::from_v2_json(payload.as_bytes()).unwrap();
+        assert_eq!(registry.selected(), Some(cert(5).fingerprint()));
     }
 }

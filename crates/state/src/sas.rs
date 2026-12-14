@@ -2,11 +2,16 @@
 //! `omamic_core::session`: a SHA-256 commitment to the phone nonce, then a
 //! 6-digit code over both certificates and both nonces, stretched with
 //! 65,536 extra SHA-256 rounds so a MITM cannot offline-grind the window.
-use crate::types::CertDer;
+use crate::types::Fingerprint;
 use sha2::{Digest, Sha256};
 
 /// Extra SHA-256 rounds after the initial commitment hash.
 pub const SAS_ROUNDS: usize = 65_536;
+
+/// SHA-256 of a certificate's exact DER bytes (legacy `fingerprint`).
+pub fn fingerprint(cert: &[u8]) -> Fingerprint {
+    Fingerprint(Sha256::digest(cert).into())
+}
 
 /// SHA-256 of the domain-separated phone nonce.
 pub fn commitment(nonce: &[u8; 32]) -> [u8; 32] {
@@ -36,15 +41,15 @@ pub fn commitment_matches(expected: &[u8; 32], nonce: &[u8; 32]) -> bool {
 /// The six-digit code both sides show ("123 456"), over the exact DER bytes
 /// of both certificates and both nonces, length-prefixed per part.
 pub fn verification_code(
-    phone: &CertDer,
-    desktop: &CertDer,
+    phone: &[u8],
+    desktop: &[u8],
     phone_nonce: &[u8; 32],
     desktop_nonce: &[u8; 32],
 ) -> String {
     let mut hash = Sha256::new().chain_update(b"omamic pairing code");
     for part in [
-        phone.as_bytes(),
-        desktop.as_bytes(),
+        phone,
+        desktop,
         phone_nonce.as_slice(),
         desktop_nonce.as_slice(),
     ] {
@@ -62,6 +67,7 @@ pub fn verification_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::CertDer;
     use proptest::prelude::*;
 
     fn cert(bytes: &[u8]) -> CertDer {
@@ -72,23 +78,28 @@ mod tests {
     fn code_depends_on_every_input() {
         let phone = cert(&[1, 2, 3]);
         let desktop = cert(&[4, 5, 6]);
-        let code = verification_code(&phone, &desktop, &[1; 32], &[2; 32]);
+        let code = verification_code(phone.as_bytes(), desktop.as_bytes(), &[1; 32], &[2; 32]);
         assert_eq!(code.len(), 7);
         assert_eq!(
             code,
-            verification_code(&phone, &desktop, &[1; 32], &[2; 32])
+            verification_code(phone.as_bytes(), desktop.as_bytes(), &[1; 32], &[2; 32])
         );
         assert_ne!(
             code,
-            verification_code(&cert(&[9]), &desktop, &[1; 32], &[2; 32])
+            verification_code(
+                cert(&[9]).as_bytes(),
+                desktop.as_bytes(),
+                &[1; 32],
+                &[2; 32]
+            )
         );
         assert_ne!(
             code,
-            verification_code(&phone, &desktop, &[1; 32], &[3; 32])
+            verification_code(phone.as_bytes(), desktop.as_bytes(), &[1; 32], &[3; 32])
         );
         assert_ne!(
             code,
-            verification_code(&phone, &desktop, &[2; 32], &[2; 32])
+            verification_code(phone.as_bytes(), desktop.as_bytes(), &[2; 32], &[2; 32])
         );
     }
 
@@ -112,9 +123,11 @@ mod tests {
             phone_nonce in any::<[u8; 32]>(),
             desktop_nonce in any::<[u8; 32]>()
         ) {
+            let phone_cert = cert(&phone);
+            let desktop_cert = cert(&desktop);
             let code = verification_code(
-                &cert(&phone),
-                &cert(&desktop),
+                phone_cert.as_bytes(),
+                desktop_cert.as_bytes(),
                 &phone_nonce,
                 &desktop_nonce,
             );

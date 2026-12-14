@@ -5,17 +5,18 @@
 use omamic_state::desktop::{
     DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PeerSourceId,
 };
+use omamic_state::pairing_uri::PairingToken;
 use omamic_state::phone::{
-    AudioIntent, AudioRouteConfig, DirectionView, HardwareAudioState, PairingView, PhoneCore,
-    PhoneEffect, PhoneEvent,
+    ActiveDirections, AudioIntent, AudioRouteConfig, DirectionView, HardwareAudioState, PairTrust,
+    PairingView, PhoneCore, PhoneEffect, PhoneEvent,
 };
 use omamic_state::registry::{PhoneRegistry, SavedDesktop};
 use omamic_state::trust::TrustStore;
 use omamic_state::types::{
     CertDer, CloseCode, Code, ConnId, DeviceId, DisplayName, Endpoint, EndpointList, EndpointText,
-    Fingerprint, GainDb, Generation, MonoMs, OpId, PairToken, PersistedSettings, PlatformText,
-    ReqId, Revision, Route, Stream, Suppression, SuppressionList, UnixSecs, VoiceRuntime,
-    VoiceSettings,
+    Failure, Fingerprint, GainDb, Generation, MonoMs, OpId, PairToken, PersistedSettings,
+    PlatformText, ReqId, Revision, Route, Stream, Suppression, SuppressionList, UnixSecs,
+    VoiceRuntime, VoiceSettings,
 };
 use omamic_state::wire::{
     ClientMessage, ClientRecord, PairFinalOutcome, ServerPush, ServerRecord, ServerReply,
@@ -196,6 +197,12 @@ struct Sim {
     handled: Vec<bool>,
     last_snap_version: Vec<u64>,
     last_generation: u64,
+    close_codes_seen: BTreeSet<u32>,
+    saw_audio_fault: bool,
+    saw_settings_persist_err: bool,
+    saw_trust_persist_err: bool,
+    saw_handover_timeout: bool,
+    saw_pairing_abort: bool,
 }
 
 impl Sim {
@@ -241,7 +248,11 @@ impl Sim {
                     label: endpoint_text("Out"),
                 }])
                 .unwrap(),
-                suppression_algorithms: SuppressionList::new(vec![Suppression::Rnnoise]).unwrap(),
+                suppression_algorithms: SuppressionList::new(vec![
+                    Suppression::Rnnoise,
+                    Suppression::DeepFilterNet,
+                ])
+                .unwrap(),
                 persisted: persisted.clone(),
             },
             trust,
@@ -263,7 +274,7 @@ impl Sim {
                         )
                         .unwrap();
                 }
-                PhoneCore::new(0, registry)
+                PhoneCore::new(0, registry, index as u64)
             })
             .collect();
         Self {
@@ -326,6 +337,12 @@ impl Sim {
             handled: vec![false; phone_count],
             last_snap_version: vec![0; phone_count],
             last_generation: 0,
+            close_codes_seen: BTreeSet::new(),
+            saw_audio_fault: false,
+            saw_settings_persist_err: false,
+            saw_trust_persist_err: false,
+            saw_handover_timeout: false,
+            saw_pairing_abort: false,
         }
     }
 
@@ -350,6 +367,7 @@ impl Sim {
     }
 
     fn close_conn_both_sides(&mut self, conn: ConnId, code: CloseCode) {
+        self.close_codes_seen.insert(code.wire_value());
         if let Some(phone) = self.conn_phone.remove(&conn) {
             self.queue
                 .push_back(Delivery::ToDesktop(DesktopEvent::Disconnected { conn }));
@@ -402,6 +420,7 @@ impl Sim {
                 DesktopEffect::PersistTrust { op, .. } => {
                     let result = if self.fault_next_trust {
                         self.fault_next_trust = false;
+                        self.saw_trust_persist_err = true;
                         Err(Code::Busy)
                     } else {
                         Ok(())
@@ -412,10 +431,18 @@ impl Sim {
                             result,
                         }));
                 }
+                DesktopEffect::OpenRoute { op, .. } => {
+                    self.queue
+                        .push_back(Delivery::ToDesktop(DesktopEvent::RouteOpened {
+                            op,
+                            result: Ok(()),
+                        }));
+                }
                 DesktopEffect::PersistSettings { op, settings } => {
                     self.pending_persists.insert(op, settings);
                     let result = if self.fault_next_settings {
                         self.fault_next_settings = false;
+                        self.saw_settings_persist_err = true;
                         Err(Code::Busy)
                     } else {
                         Ok(())
@@ -473,6 +500,7 @@ impl Sim {
                         }));
                 }
                 DesktopEffect::ForceResetAudioHardware { session_op } => {
+                    self.saw_handover_timeout = true;
                     if self.hw_owner_session == Some(session_op) {
                         self.hw_owner_session = None;
                         self.hw_owner_phone = None;
@@ -734,6 +762,7 @@ impl Sim {
                     .or_default()
                     .insert(self.desktop_endpoint);
             } else {
+                self.saw_pairing_abort = true;
                 self.last_pairing_failure[phone] = Some(outcome);
             }
         }
@@ -954,7 +983,13 @@ impl Sim {
                 let mut nonce = [0u8; 32];
                 nonce[0] = phone as u8 + 1;
                 nonce[1..9].copy_from_slice(&self.pair_counter.to_be_bytes());
-                let token = self.pair_tokens[phone].clone();
+                let trust = match &self.pair_tokens[phone] {
+                    Some(token) => PairTrust::CameraQr {
+                        token: PairingToken::parse_hex(token.as_str())
+                            .expect("simulator QR token is canonical hex"),
+                    },
+                    None => PairTrust::RequireUserConfirm,
+                };
                 let now = self.now();
                 let fx = self.phones[phone].handle(
                     now,
@@ -962,9 +997,9 @@ impl Sim {
                         endpoint: self.desktop_endpoint,
                         id: DeviceId([phone as u8 + 1; 16]),
                         name: display(&format!("Phone {phone}")),
-                        token,
+                        expected: self.desktop_cert.fingerprint(),
+                        trust,
                         phone_nonce: nonce,
-                        from_camera_qr: self.pair_tokens[phone].is_some(),
                     },
                 );
                 self.process_phone_effects(phone, fx);
@@ -976,6 +1011,7 @@ impl Sim {
                 self.process_phone_effects(phone, fx);
             }
             Action::AudioFault { phone, mic } => {
+                self.saw_audio_fault = true;
                 self.handled[phone] = true;
                 let now = self.now();
                 let fx = self.phones[phone].handle(
@@ -1248,7 +1284,12 @@ impl Sim {
                 }
             }
             match &snap.intent {
-                AudioIntent::Active { muted: true, .. } => {
+                AudioIntent::Active {
+                    directions:
+                        ActiveDirections::MicOnly { muted: true }
+                        | ActiveDirections::Duplex { muted: true },
+                    ..
+                } => {
                     if self.queue.is_empty() {
                         assert!(
                             !matches!(
@@ -2052,7 +2093,7 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
         phone_index().prop_map(|phone| FuzzAction::Stop { phone }),
         phone_index().prop_map(|phone| FuzzAction::Select { phone }),
         phone_index().prop_map(|phone| FuzzAction::ForgetDesktop { phone }),
-        (phone_index(), 0u8..1).prop_map(|(phone, which)| FuzzAction::Discover { phone, which }),
+        (phone_index(), 0u8..2).prop_map(|(phone, which)| FuzzAction::Discover { phone, which }),
         (phone_index(), any::<bool>())
             .prop_map(|(phone, deep)| FuzzAction::ApplyVoice { phone, deep }),
         phone_index().prop_map(|phone| FuzzAction::ApplyRoute { phone }),
@@ -2235,11 +2276,12 @@ fn reveal_timeout_terminates_both_sides_immediately() {
     sim.act(Action::Advance { ms: 10_001 });
     sim.deliver_all();
     assert_eq!(sim.phones[2].snapshot().pairing, PairingView::Idle);
+    // Both 10 s deadlines (desktop reveal window, phone nonce timeout)
+    // fire in the same advance; the phone's local timeout may win the
+    // race, but both sides must terminate with nothing trusted or saved.
     assert_eq!(
         sim.phones[2].snapshot().error,
-        Some(omamic_state::types::Failure::PairingFailed {
-            outcome: PairFinalOutcome::Expired,
-        })
+        Some(omamic_state::types::Failure::PairingTimedOut)
     );
     assert!(
         !sim.desktop.snapshot().pairing_active,
@@ -2357,10 +2399,10 @@ fn handover_timeout_recovers_via_next_deadline() {
     });
     assert_eq!(
         sim.desktop.next_deadline(),
-        Some(MonoMs(sim.now_ms + 5_000)),
+        Some(MonoMs(sim.now_ms + 3_000)),
         "next_deadline must surface the handover deadline"
     );
-    sim.act(Action::Advance { ms: 5_001 });
+    sim.act(Action::Advance { ms: 3_001 });
     sim.deliver_all();
     assert_eq!(
         sim.phones[1].snapshot().error,
@@ -2832,4 +2874,462 @@ fn apply_route_conflicts_while_playback_running_then_succeeds_after_stop() {
         }
     );
     assert_eq!(sim.desktop.snapshot().revision.0, before.revision.0 + 1);
+}
+fn rng_fuzz_action(sim: &mut Sim) -> FuzzAction {
+    let phone = (sim.rng_next() % 3) as usize;
+    match sim.rng_next() % 34 {
+        0 => FuzzAction::Start { phone },
+        1 => FuzzAction::Stop { phone },
+        2 => FuzzAction::Select { phone },
+        3 => FuzzAction::ForgetDesktop { phone },
+        4 => FuzzAction::Discover {
+            phone,
+            which: (sim.rng_next() % 2) as u8,
+        },
+        5 => FuzzAction::ApplyVoice {
+            phone,
+            deep: sim.rng_next().is_multiple_of(2),
+        },
+        6 => FuzzAction::ApplyRoute { phone },
+        7 => FuzzAction::Refresh { phone },
+        8 => FuzzAction::Advance {
+            ms: [0, 500, 6_000, 61_000][(sim.rng_next() % 4) as usize],
+        },
+        9 => FuzzAction::Disconnect { phone },
+        10 => FuzzAction::DesktopForget {
+            which: (sim.rng_next() % 3) as u8,
+        },
+        11 => FuzzAction::Pair { phone: 2 },
+        12 => FuzzAction::PairConfirm {
+            phone: 2,
+            accepted: sim.rng_next().is_multiple_of(2),
+        },
+        13 => FuzzAction::AudioFault {
+            phone,
+            mic: sim.rng_next().is_multiple_of(2),
+        },
+        14 => FuzzAction::DeviceChanged { phone },
+        15 => FuzzAction::ConnFail { phone },
+        16 => FuzzAction::HandoffFail { phone },
+        17 => FuzzAction::DisconnectCode {
+            phone,
+            kind: (sim.rng_next() % 5) as u8,
+        },
+        18 => FuzzAction::StorageFail,
+        19 => FuzzAction::ForgetAll,
+        20 => FuzzAction::QrClear,
+        21 => FuzzAction::Rtt { phone },
+        22 => FuzzAction::Outputs,
+        23 => FuzzAction::MicAvail {
+            available: sim.rng_next().is_multiple_of(2),
+        },
+        24 => FuzzAction::VoiceRuntime,
+        25 => FuzzAction::CaptureFault,
+        26 => FuzzAction::PowerSuspend,
+        27 => FuzzAction::PowerResume,
+        28 => FuzzAction::FaultSettings,
+        29 => FuzzAction::FaultTrust,
+        30 => FuzzAction::FaultWorker,
+        31 => FuzzAction::DropOpened,
+        32 => FuzzAction::DropClosed,
+        _ => FuzzAction::PairDeclineToggle,
+    }
+}
+
+#[test]
+fn coverage_counters_fire_across_seeded_runs() {
+    let mut seen_codes = BTreeSet::new();
+    let mut audio_fault = false;
+    let mut settings_err = false;
+    let mut trust_err = false;
+    let mut handover_timeout = false;
+    let mut pairing_abort = false;
+    for seed in 1..=128u64 {
+        let mut sim = Sim::new(3, &[true, true, false], 0);
+        sim.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        sim.pair_tokens[2] = Some(PairToken::new("0123456789abcdef0123456789abcdef").unwrap());
+        sim.start_phone(0);
+        sim.act(Action::DisconnectCode {
+            phone: 0,
+            kind: (seed % 5) as u8,
+        });
+        sim.deliver_all();
+        sim.act(Action::AudioFault {
+            phone: 0,
+            mic: true,
+        });
+        sim.deliver_all();
+        sim.act(Action::UserStart {
+            phone: 0,
+            takeover: None,
+            mic: true,
+            muted: false,
+            playback: false,
+        });
+        sim.deliver_all();
+        sim.fault_next_settings = true;
+        sim.act(Action::ApplyVoice {
+            phone: 0,
+            voice: VoiceSettings {
+                suppression: Suppression::DeepFilterNet,
+                ..Default::default()
+            },
+        });
+        sim.deliver_all();
+        sim.fault_next_trust = true;
+        sim.act(Action::PairStart { phone: 2 });
+        sim.deliver_all();
+        sim.act(Action::UserStart {
+            phone: 0,
+            takeover: None,
+            mic: true,
+            muted: false,
+            playback: false,
+        });
+        sim.deliver_all();
+        let generation = sim.desktop.snapshot().generation;
+        sim.act(Action::UserStart {
+            phone: 1,
+            takeover: Some(generation),
+            mic: true,
+            muted: false,
+            playback: false,
+        });
+        sim.deliver_except(|d| {
+            matches!(
+                d,
+                Delivery::ToDesktop(DesktopEvent::AudioHardwareReleased { .. })
+            )
+        });
+        sim.act(Action::Advance { ms: 3_001 });
+        sim.deliver_all();
+        for _ in 0..16 {
+            let action = rng_fuzz_action(&mut sim);
+            run_fuzz_action(&mut sim, action);
+            for _ in 0..3 {
+                if !sim.deliver_random_one() {
+                    break;
+                }
+            }
+        }
+        sim.deliver_all();
+        sim.quiescence_oracle();
+        seen_codes.extend(sim.close_codes_seen.iter().copied());
+        audio_fault |= sim.saw_audio_fault;
+        settings_err |= sim.saw_settings_persist_err;
+        trust_err |= sim.saw_trust_persist_err;
+        handover_timeout |= sim.saw_handover_timeout;
+        pairing_abort |= sim.saw_pairing_abort;
+    }
+    for code in [
+        CloseCode::Moved,
+        CloseCode::Forgotten,
+        CloseCode::Storage,
+        CloseCode::Failed,
+    ] {
+        assert!(
+            seen_codes.contains(&code.wire_value()),
+            "coverage: close code {code:?} never fired in 128 seeded runs"
+        );
+    }
+    assert!(audio_fault, "coverage: AudioFault never fired");
+    assert!(settings_err, "coverage: PersistSettings(Err) never fired");
+    assert!(trust_err, "coverage: PersistTrust(Err) never fired");
+    assert!(handover_timeout, "coverage: handover timeout never fired");
+    assert!(pairing_abort, "coverage: pairing abort never fired");
+}
+
+fn manual_pair_request(
+    trust: PairTrust,
+    expected: Fingerprint,
+    verified_cert: CertDer,
+) -> Vec<PhoneEffect> {
+    let registry = PhoneRegistry::new(cert(&[100]), vec![9]).unwrap();
+    let mut phone = PhoneCore::new(0, registry, 0);
+    let fx = phone.handle(
+        MonoMs(0),
+        PhoneEvent::UserPair {
+            endpoint: addr(DESKTOP_ADDR),
+            id: DeviceId([9; 16]),
+            name: display("Phone 2"),
+            expected,
+            trust,
+            phone_nonce: [7u8; 32],
+        },
+    );
+    let op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenConnection { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("pairing opens a connection");
+    phone.handle(
+        MonoMs(1),
+        PhoneEvent::Connected {
+            conn: ConnId(1),
+            op,
+            verified_cert,
+            endpoint: addr(DESKTOP_ADDR),
+        },
+    )
+}
+
+#[test]
+fn mitm_fingerprint_mismatch_rejected_before_pair_request() {
+    let expected = cert(&[77]).fingerprint();
+    let token_value = PairingToken::parse_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let fx = manual_pair_request(
+        PairTrust::CameraQr { token: token_value },
+        expected,
+        cert(&[99]),
+    );
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, PhoneEffect::CloseConnection { .. })),
+        "mismatched fingerprint must close immediately, got {fx:?}"
+    );
+    assert!(
+        !fx.iter().any(|effect| matches!(
+            effect,
+            PhoneEffect::SendWire {
+                record: ClientRecord {
+                    message: ClientMessage::PairRequest { .. },
+                    ..
+                },
+                ..
+            }
+        )),
+        "PairRequest must never be sent to an unverified peer, got {fx:?}"
+    );
+}
+
+#[test]
+fn deep_link_without_camera_qr_never_forwards_token() {
+    let expected = cert(&[77]).fingerprint();
+    let token = |trust: PairTrust| {
+        let fx = manual_pair_request(trust, expected, cert(&[77]));
+        fx.iter().find_map(|effect| match effect {
+            PhoneEffect::SendWire { record, .. } => match &record.message {
+                ClientMessage::PairRequest { token: sent, .. } => Some(sent.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    assert_eq!(
+        token(PairTrust::RequireUserConfirm).flatten(),
+        None,
+        "deep-link pairing must not forward any token"
+    );
+    assert_eq!(
+        token(PairTrust::UserTrustedMode).flatten(),
+        None,
+        "trusted-mode pairing must not forward any token"
+    );
+    assert_eq!(
+        token(PairTrust::CameraQr {
+            token: PairingToken::parse_hex("0123456789abcdef0123456789abcdef").unwrap(),
+        })
+        .flatten()
+        .map(|sent| sent.as_str().to_string()),
+        Some("0123456789abcdef0123456789abcdef".to_string()),
+        "only a camera QR forwards its token"
+    );
+}
+
+#[test]
+fn epoch_max_exhaustion_does_not_deadlock() {
+    // The true u32::MAX boundary is covered by the phone.rs unit test
+    // (private counters); here repeated fault/restart cycles at the
+    // reachable scale must keep epochs advancing with no wedge.
+    let mut sim = sim2();
+    sim.start_phone(0);
+    let mut last_epoch = 0u32;
+    for _ in 0..40 {
+        sim.act(Action::AudioFault {
+            phone: 0,
+            mic: true,
+        });
+        sim.deliver_all();
+        sim.act(Action::UserStart {
+            phone: 0,
+            takeover: None,
+            mic: true,
+            muted: false,
+            playback: false,
+        });
+        sim.deliver_all();
+        let epoch = sim
+            .desktop
+            .snapshot()
+            .running
+            .mic
+            .expect("mic running after restart")
+            .get()
+            .get();
+        assert!(epoch > last_epoch, "epoch must advance after fault restart");
+        last_epoch = epoch;
+        assert_ne!(
+            sim.phones[0].snapshot().error,
+            Some(Failure::EpochExhausted),
+            "reachable-scale restarts must not exhaust"
+        );
+    }
+    sim.quiescence_oracle();
+}
+
+#[test]
+fn desktop_revision_rewind_across_reconnect_allows_apply_route() {
+    let mut sim = sim2();
+    sim.start_phone(0);
+    sim.act(Action::ApplyRoute { phone: 0 });
+    sim.deliver_all();
+    sim.act(Action::ApplyRoute { phone: 0 });
+    sim.deliver_all();
+    assert_eq!(sim.desktop.snapshot().revision, Revision(2));
+    sim.act(Action::DisconnectCode { phone: 0, kind: 0 });
+    sim.deliver_all();
+    sim.act(Action::Advance { ms: 2_000 });
+    sim.deliver_except(|d| {
+        matches!(
+            d,
+            Delivery::ToPhone(
+                0,
+                PhoneEvent::RpcReply {
+                    record: ServerRecord::Reply {
+                        message: ServerReply::Status { .. },
+                        ..
+                    },
+                    ..
+                }
+            )
+        )
+    });
+    let wire_before = sim.wire_log.len();
+    sim.act(Action::ApplyRoute { phone: 0 });
+    let expected_rewind = sim.wire_log[wire_before..].iter().any(|(owner, message)| {
+        *owner == 0
+            && matches!(
+                message,
+                ClientMessage::ApplyRoute {
+                    expected_revision: Revision(0),
+                    ..
+                }
+            )
+    });
+    assert!(
+        expected_rewind,
+        "fresh Connected must reset desktop-scoped revision to 0"
+    );
+    sim.deliver_all();
+    sim.act(Action::ApplyRoute { phone: 0 });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(
+        sim.desktop.snapshot().revision,
+        Revision(3),
+        "apply after reconnect must succeed, not RevisionConflict forever"
+    );
+}
+
+#[test]
+fn stale_generation_after_release_cannot_reacquire() {
+    let mut sim = sim2();
+    sim.start_phone(0);
+    let generation_at_acquire = sim.desktop.snapshot().generation;
+    sim.act(Action::UserStop { phone: 0 });
+    sim.deliver_all();
+    assert_eq!(
+        sim.desktop.snapshot().generation.0,
+        generation_at_acquire.0 + 1,
+        "Release must bump the lease generation"
+    );
+    assert!(sim.desktop.snapshot().lease_owner.is_none());
+    sim.act(Action::UserStart {
+        phone: 1,
+        takeover: Some(generation_at_acquire),
+        mic: true,
+        muted: false,
+        playback: false,
+    });
+    sim.deliver_all();
+    assert!(
+        sim.desktop.snapshot().lease_owner.is_none(),
+        "stale generation must not reacquire the lease"
+    );
+    assert!(
+        !sim.phones[1]
+            .snapshot()
+            .ownership
+            .as_ref()
+            .is_some_and(|ownership| ownership.owned_by_self()),
+        "stale-generation phone must not own the lease"
+    );
+    let current = sim.desktop.snapshot().generation;
+    sim.act(Action::UserStart {
+        phone: 1,
+        takeover: Some(current),
+        mic: true,
+        muted: false,
+        playback: false,
+    });
+    sim.deliver_all();
+    assert!(
+        sim.phones[1]
+            .snapshot()
+            .ownership
+            .as_ref()
+            .is_some_and(|ownership| ownership.owned_by_self()),
+        "current generation must acquire cleanly"
+    );
+}
+
+#[test]
+fn same_cert_reconnect_replaces_stale_self_cleanly() {
+    let mut sim = sim2();
+    sim.start_phone(0);
+    let old_conn = sim
+        .conn_phone
+        .iter()
+        .find(|(_, owner)| **owner == 0)
+        .map(|(conn, _)| *conn)
+        .expect("phone 0 connection");
+    let generation_before = sim.desktop.snapshot().generation;
+    let new_conn = sim.alloc_conn();
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionOpened {
+            conn: new_conn,
+            cert: sim.phone_certs[0].clone(),
+            source: PeerSourceId(99),
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionAuthenticated {
+            conn: new_conn,
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn: new_conn,
+            record: ClientRecord::new(
+                ReqId::new(4242).unwrap(),
+                ClientMessage::Acquire {
+                    expected_generation: None,
+                },
+            ),
+        }));
+    sim.deliver_all();
+    assert!(
+        !sim.conn_phone.contains_key(&old_conn),
+        "stale self connection must be deposed"
+    );
+    assert_eq!(
+        sim.desktop.snapshot().lease_owner,
+        Some(new_conn),
+        "same-cert reconnect must take over cleanly"
+    );
+    assert!(
+        sim.desktop.snapshot().generation.0 > generation_before.0,
+        "takeover must bump the lease generation"
+    );
+    sim.quiescence_oracle();
 }

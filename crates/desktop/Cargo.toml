@@ -11,6 +11,7 @@ test-tone = []
 
 [dependencies]
 omamic-core = { path = "../core" }
+omamic-state = { path = "../state" }
 quinn.workspace = true
 tokio.workspace = true
 serde.workspace = true

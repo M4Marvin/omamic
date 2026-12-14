@@ -68,6 +68,50 @@ impl TrustStore {
         }
         Ok(Self { phones })
     }
+    /// Migrates a legacy v2 trust file (`{"phones":[...]}` with raw cert
+    /// bytes and free-form names): entries with invalid/empty certificates
+    /// are skipped, names are sanitized to `DisplayName` rules, duplicates
+    /// collapse by fingerprint keeping the most recent `last_seen`, and an
+    /// over-cap store keeps the 16 most recent by `(last_seen, fingerprint)`.
+    pub fn from_v2_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct V2Trust {
+            #[serde(default)]
+            phones: Vec<V2Peer>,
+        }
+        #[derive(Deserialize)]
+        struct V2Peer {
+            certificate: Vec<u8>,
+            name: String,
+            #[serde(default)]
+            last_seen: u64,
+        }
+        let v2: V2Trust = serde_json::from_slice(bytes)?;
+        let mut by_fingerprint: std::collections::BTreeMap<Fingerprint, SavedPeer> =
+            std::collections::BTreeMap::new();
+        for peer in v2.phones {
+            let Some(certificate) = CertDer::new(peer.certificate) else {
+                continue;
+            };
+            let name = crate::types::sanitize_display_name(&peer.name)
+                .unwrap_or_else(DisplayName::phone_fallback);
+            let candidate = SavedPeer::new(certificate, name, UnixSecs(peer.last_seen));
+            let fingerprint = candidate.fingerprint();
+            match by_fingerprint.get(&fingerprint) {
+                Some(existing) if existing.last_seen() >= candidate.last_seen() => {}
+                _ => {
+                    by_fingerprint.insert(fingerprint, candidate);
+                }
+            }
+        }
+        let mut phones: Vec<SavedPeer> = by_fingerprint.into_values().collect();
+        if phones.len() > MAX_TRUSTED_PHONES {
+            phones.sort_by_key(|peer| (peer.last_seen(), peer.fingerprint()));
+            let excess = phones.len() - MAX_TRUSTED_PHONES;
+            phones.drain(..excess);
+        }
+        Self::from_persisted(phones).map_err(<serde_json::Error as serde::de::Error>::custom)
+    }
     pub fn phones(&self) -> &[SavedPeer] {
         &self.phones
     }
@@ -401,5 +445,46 @@ mod tests {
             let wire = serde_json::to_vec(&store).unwrap();
             prop_assert_eq!(serde_json::from_slice::<TrustStore>(&wire).unwrap(), store);
         }
+    }
+
+    #[test]
+    fn v2_trust_migration_dedupes_sanitizes_and_keeps_most_recent() {
+        let mut phones: Vec<_> = (1..=18u8)
+            .map(|byte| {
+                serde_json::json!({
+                    "certificate": [byte],
+                    "name": if byte == 5 {
+                        "bad\nname".to_string()
+                    } else {
+                        format!("Phone {byte}")
+                    },
+                    "last_seen": byte,
+                })
+            })
+            .collect();
+        // An older duplicate of cert 18 (loses the dedupe) and an invalid
+        // empty-certificate entry (skipped).
+        phones.push(serde_json::json!({"certificate": [18], "name": "Dup", "last_seen": 1}));
+        phones.push(serde_json::json!({"certificate": [], "name": "Ghost", "last_seen": 99}));
+        let payload = serde_json::json!({ "phones": phones }).to_string();
+        let store = TrustStore::from_v2_json(payload.as_bytes()).unwrap();
+        assert_eq!(store.len(), MAX_TRUSTED_PHONES);
+        assert!(store.contains(&cert(18)), "most recent kept");
+        assert!(store.contains(&cert(3)), "third most recent kept");
+        assert!(!store.contains(&cert(1)), "least recent evicted");
+        assert!(!store.contains(&cert(2)), "second least recent evicted");
+        let five = store
+            .phones()
+            .iter()
+            .find(|peer| peer.certificate() == &cert(5))
+            .unwrap();
+        assert_eq!(five.name().as_str(), "badname", "control char sanitized");
+        let eighteen = store
+            .phones()
+            .iter()
+            .find(|peer| peer.certificate() == &cert(18))
+            .unwrap();
+        assert_eq!(eighteen.name().as_str(), "Phone 18", "newer duplicate wins");
+        assert_eq!(eighteen.last_seen(), UnixSecs(18));
     }
 }

@@ -1,45 +1,18 @@
 use crate::protocol::{Code, Config, Fingerprint, Stream};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
 
+pub use omamic_state::sas::{commitment, constant_time_eq, verification_code};
+
+/// Delegates to `omamic_state::sas::fingerprint`; the core `Fingerprint`
+/// type is retained for the v2 wire/registry, with identical bytes.
 pub fn fingerprint(bytes: &[u8]) -> Fingerprint {
-    Fingerprint(Sha256::digest(bytes).into())
+    Fingerprint(omamic_state::sas::fingerprint(bytes).0)
 }
 
-pub fn commitment(nonce: &[u8; 32]) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(b"omamic pairing commitment")
-        .chain_update(nonce)
-        .finalize()
-        .into()
-}
-
-pub fn verification_code(
-    phone: &[u8],
-    desktop: &[u8],
-    phone_nonce: &[u8; 32],
-    desktop_nonce: &[u8; 32],
-) -> String {
-    let mut hash = Sha256::new().chain_update(b"omamic pairing code");
-    for part in [phone, desktop, phone_nonce, desktop_nonce] {
-        hash.update((part.len() as u32).to_be_bytes());
-        hash.update(part);
-    }
-    // Stretched so a MITM cannot offline-grind the ~20-bit code space
-    // inside the 10 s reveal window: 65,536 extra SHA-256 rounds.
-    let mut digest = hash.finalize();
-    for _ in 0..65_536 {
-        digest = Sha256::digest(digest);
-    }
-    let value = u32::from_be_bytes(digest[..4].try_into().expect("four bytes")) % 1_000_000;
-    format!("{:03} {:03}", value / 1000, value % 1000)
-}
-
-pub const MAX_PHONES: usize = 16;
+pub const MAX_PHONES: usize = omamic_state::trust::MAX_TRUSTED_PHONES;
 /// Recording every connection would rewrite the registry constantly.
-const TOUCH_INTERVAL: u64 = 24 * 60 * 60;
-
+const TOUCH_INTERVAL: u64 = omamic_state::trust::TOUCH_INTERVAL_SECS;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trust {
@@ -242,5 +215,44 @@ mod pairing_tests {
         session.stop(Stream::Mic);
         assert_eq!(session.start(mic(9)), Err(Code::Invalid));
         session.start(mic(11)).unwrap();
+    }
+
+    #[test]
+    fn sas_primitives_match_state_crate_exactly_on_golden_vectors() {
+        let phone = b"phone-cert-bytes";
+        let desktop = b"desktop-cert-bytes";
+        let phone_nonce = [1u8; 32];
+        let desktop_nonce = [2u8; 32];
+        let core_fingerprint = fingerprint(phone);
+        let state_fingerprint = omamic_state::sas::fingerprint(phone);
+        assert_eq!(core_fingerprint.0, state_fingerprint.0);
+        assert_eq!(core_fingerprint.to_string(), state_fingerprint.to_string());
+        assert_eq!(
+            core_fingerprint.to_string(),
+            "2e2b1e2b32af90c247acab2602a63efd7064e9c535b1b8efa96bc08a0ec90b07"
+        );
+        assert_eq!(
+            commitment(&phone_nonce),
+            omamic_state::sas::commitment(&phone_nonce)
+        );
+        assert_eq!(
+            hex_bytes(&commitment(&phone_nonce)),
+            "c7d8345bd9609449d3e1355c3440ade6e95ed933f19dfdeced5678d2474e52e3"
+        );
+        let core_code = verification_code(phone, desktop, &phone_nonce, &desktop_nonce);
+        assert_eq!(
+            core_code,
+            omamic_state::sas::verification_code(phone, desktop, &phone_nonce, &desktop_nonce)
+        );
+        assert_eq!(core_code, "445 857");
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert_eq!(MAX_PHONES, omamic_state::trust::MAX_TRUSTED_PHONES);
+        assert_eq!(TOUCH_INTERVAL, omamic_state::trust::TOUCH_INTERVAL_SECS);
+    }
+
+    fn hex_bytes(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }

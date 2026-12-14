@@ -6,12 +6,13 @@ pub use types::*;
 
 pub const VERSION: u8 = 2;
 pub const ALPN: &[u8] = b"omamic/2";
-pub const PORT: u16 = 47165;
-pub const HEADER: usize = 20;
-pub const MAX_DATAGRAM: usize = 1100;
-pub const MAX_CONTROL: usize = 65536;
-pub const FRAME: usize = 480;
-pub const APPROVAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+pub const PORT: u16 = omamic_state::wire::DEFAULT_PORT;
+pub const HEADER: usize = omamic_state::wire::HEADER;
+pub const MAX_DATAGRAM: usize = omamic_state::wire::MAX_DATAGRAM;
+pub const MAX_CONTROL: usize = omamic_state::wire::MAX_CONTROL;
+pub const FRAME: usize = omamic_state::wire::FRAME;
+pub const APPROVAL_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(omamic_state::wire::APPROVAL_WINDOW_MS);
 
 /// The mDNS host name a computer answers to. `id` is its certificate
 /// fingerprint in hex; `None` when it is too short to be one.

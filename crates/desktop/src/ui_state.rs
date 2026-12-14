@@ -3,6 +3,7 @@
 // compiled for both and only enforce dead-code on the platform that uses it.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,10 +15,7 @@ struct QrToken {
     expires_at: Instant,
 }
 
-/// Compares secrets without an early exit, so timing reveals nothing.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
+use omamic_core::session::constant_time_eq;
 
 #[allow(dead_code)] // Only the Windows pairing window drives activation.
 const QR_TOKEN_TTL: Duration = Duration::from_secs(300);
@@ -28,12 +26,28 @@ pub enum PowerEvent {
     Resume,
 }
 
+/// Commands the Windows/Linux shell sends to the desktop coordinator.
+/// When a coordinator is bound these are the single writer path; unbound
+/// `UiState` keeps its legacy local behaviour (until the Phase 2B cutover).
+pub enum UiCommand {
+    ActivateQr(tokio::sync::oneshot::Sender<std::io::Result<String>>),
+    DeactivateQr,
+    ToggleMute,
+    Power(PowerEvent),
+}
+
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Synthetic connection id for the legacy single-phone `set_connected`
+/// API. Real coordinator connection ids start at 1, so a live phone always
+/// wins over this placeholder in `connected_phone()`.
+const LEGACY_CONN_ID: u64 = 0;
+
 pub struct UiState {
-    connected_phone: Mutex<Option<String>>,
+    connected_phones: Mutex<BTreeMap<u64, String>>,
+    command_tx: Mutex<Option<mpsc::UnboundedSender<UiCommand>>>,
     rtt_ms: AtomicU32,
     muted: AtomicBool,
     mic_level_bits: AtomicU32,
@@ -56,7 +70,8 @@ impl UiState {
     pub fn new(mic_available: bool) -> Arc<Self> {
         let (power_tx, power_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
-            connected_phone: Mutex::new(None),
+            connected_phones: Mutex::new(BTreeMap::new()),
+            command_tx: Mutex::new(None),
             rtt_ms: AtomicU32::new(u32::MAX),
             muted: AtomicBool::new(false),
             mic_level_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -73,6 +88,22 @@ impl UiState {
             power_rx: Mutex::new(Some(power_rx)),
             refresh_cb: Mutex::new(None),
         })
+    }
+
+    /// Binds the coordinator command channel and returns its receiver for
+    /// the coordinator event loop to own.
+    pub fn bind_coordinator(&self) -> mpsc::UnboundedReceiver<UiCommand> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *lock_unpoisoned(&self.command_tx) = Some(tx);
+        rx
+    }
+
+    pub fn set_command_tx(&self, tx: mpsc::UnboundedSender<UiCommand>) {
+        *lock_unpoisoned(&self.command_tx) = Some(tx);
+    }
+
+    fn command_tx(&self) -> Option<mpsc::UnboundedSender<UiCommand>> {
+        lock_unpoisoned(&self.command_tx).clone()
     }
 
     pub fn set_refresh_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
@@ -98,11 +129,41 @@ impl UiState {
             PowerEvent::Resume => self.suspended.store(false, Ordering::Release),
         }
         let _ = self.power_tx.send(event);
+        if let Some(tx) = self.command_tx() {
+            let _ = tx.send(UiCommand::Power(event));
+        }
     }
 
+    /// Legacy single-phone API kept for the pre-cutover server.
     pub fn set_connected(&self, phone: Option<String>) {
-        *lock_unpoisoned(&self.connected_phone) = phone;
-        if lock_unpoisoned(&self.connected_phone).is_none() {
+        match phone {
+            Some(name) => {
+                lock_unpoisoned(&self.connected_phones).insert(LEGACY_CONN_ID, name);
+            }
+            None => {
+                lock_unpoisoned(&self.connected_phones).clear();
+                self.rtt_ms.store(u32::MAX, Ordering::Release);
+                self.mic_level_bits
+                    .store(0.0f32.to_bits(), Ordering::Release);
+            }
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_connected_conn(&self, conn_id: u64, name: String) {
+        lock_unpoisoned(&self.connected_phones).insert(conn_id, name);
+        self.notify_ui();
+    }
+
+    /// Removes only `conn_id`; RTT/mic level reset only when the last phone
+    /// goes away, so one phone leaving never blanks another's display.
+    pub fn clear_connected_conn(&self, conn_id: u64) {
+        let empty = {
+            let mut phones = lock_unpoisoned(&self.connected_phones);
+            phones.remove(&conn_id);
+            phones.is_empty()
+        };
+        if empty {
             self.rtt_ms.store(u32::MAX, Ordering::Release);
             self.mic_level_bits
                 .store(0.0f32.to_bits(), Ordering::Release);
@@ -110,8 +171,12 @@ impl UiState {
         self.notify_ui();
     }
 
+    /// The active phone name: the highest connection id wins.
     pub fn connected_phone(&self) -> Option<String> {
-        lock_unpoisoned(&self.connected_phone).clone()
+        lock_unpoisoned(&self.connected_phones)
+            .values()
+            .next_back()
+            .cloned()
     }
 
     pub fn set_rtt_ms(&self, rtt: Option<u32>) {
@@ -129,7 +194,27 @@ impl UiState {
         self.muted.load(Ordering::Acquire)
     }
 
+    /// Coordinator-side projection: sets the displayed mute state without
+    /// re-forwarding a command (the coordinator is the single writer).
+    pub fn set_muted(&self, muted: bool) {
+        if self.muted.swap(muted, Ordering::AcqRel) == muted {
+            return;
+        }
+        if muted {
+            self.mic_level_bits
+                .store(0.0f32.to_bits(), Ordering::Release);
+        }
+        self.notify_ui();
+    }
+
     pub fn toggle_muted(&self) -> bool {
+        if let Some(tx) = self.command_tx()
+            && tx.send(UiCommand::ToggleMute).is_ok()
+        {
+            // The coordinator flips its authoritative state and syncs it
+            // back through `set_muted`.
+            return !self.is_muted();
+        }
         let next = !self.muted.fetch_xor(true, Ordering::AcqRel);
         if next {
             self.mic_level_bits
@@ -172,7 +257,28 @@ impl UiState {
 
     /// Starts a QR window with a fresh single-use token and publishes the
     /// URI carrying it. Returns the token for the window to show.
+    /// Stores a coordinator-issued QR token and publishes the URI.
+    pub fn apply_qr_token(&self, token: String) {
+        *lock_unpoisoned(&self.qr_token) = Some(QrToken {
+            token: token.clone(),
+            expires_at: Instant::now() + QR_TOKEN_TTL,
+        });
+        if let Some(base) = lock_unpoisoned(&self.pairing_base).as_ref() {
+            *lock_unpoisoned(&self.pairing_uri) = Some(format!("{base}&t={token}"));
+        }
+        self.notify_ui();
+    }
+
     pub fn activate_qr_pairing(&self) -> std::io::Result<String> {
+        if let Some(tx) = self.command_tx() {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            if tx.send(UiCommand::ActivateQr(reply)).is_ok()
+                && let Ok(result) = rx.blocking_recv()
+            {
+                return result;
+            }
+            // Coordinator gone: fall through to the legacy local token.
+        }
         let mut bytes = [0u8; 16];
         if let Err(error) = getrandom::fill(&mut bytes) {
             // Never mint an all-zero token: without entropy there is no
@@ -182,14 +288,7 @@ impl UiState {
             return Err(std::io::Error::other(error.to_string()));
         }
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        *lock_unpoisoned(&self.qr_token) = Some(QrToken {
-            token: token.clone(),
-            expires_at: Instant::now() + QR_TOKEN_TTL,
-        });
-        if let Some(base) = lock_unpoisoned(&self.pairing_base).as_ref() {
-            *lock_unpoisoned(&self.pairing_uri) = Some(format!("{base}&t={token}"));
-        }
-        self.notify_ui();
+        self.apply_qr_token(token.clone());
         Ok(token)
     }
 
@@ -197,6 +296,9 @@ impl UiState {
         *lock_unpoisoned(&self.qr_token) = None;
         *lock_unpoisoned(&self.pairing_uri) = lock_unpoisoned(&self.pairing_base).clone();
         self.notify_ui();
+        if let Some(tx) = self.command_tx() {
+            let _ = tx.send(UiCommand::DeactivateQr);
+        }
     }
 
     /// Whether the token matches and is unexpired, without consuming it: the
@@ -319,5 +421,23 @@ mod tests {
             Instant::now() - Duration::from_secs(1);
         assert!(!ui.matches_qr_token(&fresh));
         assert!(!ui.consume_qr_token(&fresh));
+    }
+
+    #[test]
+    fn disconnecting_first_phone_does_not_clear_second_phone() {
+        let ui = UiState::new(true);
+        ui.set_connected_conn(1, "Phone A".into());
+        ui.set_connected_conn(2, "Phone B".into());
+        ui.set_rtt_ms(Some(42));
+        ui.set_mic_level(0.5);
+        assert_eq!(ui.connected_phone().as_deref(), Some("Phone B"));
+        ui.clear_connected_conn(1);
+        assert_eq!(ui.connected_phone().as_deref(), Some("Phone B"));
+        assert_eq!(ui.rtt_ms(), Some(42), "second phone keeps its RTT");
+        assert_eq!(ui.mic_level(), 0.5, "second phone keeps its mic level");
+        ui.clear_connected_conn(2);
+        assert_eq!(ui.connected_phone(), None);
+        assert_eq!(ui.rtt_ms(), None);
+        assert_eq!(ui.mic_level(), 0.0);
     }
 }

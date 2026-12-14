@@ -23,17 +23,21 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerSourceId(pub u64);
 
+// Admission bounds, in one place: connected phones, the global pairing
+// rate limit, and the bounded per-source rate table.
+pub const MAX_CONNECTIONS: usize = 16;
 pub const PAIRING_GLOBAL_LIMIT: usize = 5;
 pub const PAIRING_GLOBAL_WINDOW_MS: u64 = 30_000;
 pub const PAIRING_SOURCE_LIMIT: usize = 3;
 pub const PAIRING_SOURCE_WINDOW_MS: u64 = 60_000;
-pub const MAX_CONNECTED_PHONES: usize = 16;
-/// PairReveal must arrive within this window after PairRequest.
-pub const REVEAL_WINDOW_MS: u64 = 10_000;
-/// Hardware release ack deadline for lease handovers.
-pub const HANDOVER_TIMEOUT_MS: u64 = 5_000;
 /// Cap on per-source pairing rate buckets retained.
 pub const MAX_RATE_SOURCES: usize = 256;
+/// PairReveal must arrive within this window after PairNonce is sent.
+pub const REVEAL_WINDOW_MS: u64 = 10_000;
+/// Hardware release ack deadline for lease handovers. Strictly less than
+/// the phone RPC timeout (5_000 ms) so a waiting Acquire gets Busy
+/// cleanly before the phone's RPC deadline fires.
+pub const HANDOVER_TIMEOUT_MS: u64 = 3_000;
 
 #[derive(Clone)]
 pub struct DesktopConfig {
@@ -103,6 +107,16 @@ pub enum PlaybackSessionState {
         epoch: Epoch,
     },
 }
+/// Voice-commit progress: the worker-ready and settings-persisted
+/// completions arrive in either order; BothReady is the only state that
+/// may commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistCommitPhase {
+    WaitingWorker,
+    WaitingPersist,
+    BothReady,
+}
+
 #[derive(Clone, Debug)]
 pub enum PendingSettingsOp {
     PreparingVoice {
@@ -117,7 +131,7 @@ pub enum PendingSettingsOp {
         expected: Revision,
         voice: VoiceSettings,
         next_rev: Revision,
-        worker_ready: bool,
+        phase: PersistCommitPhase,
     },
     ApplyingRoute {
         op: OpId,
@@ -125,6 +139,16 @@ pub enum PendingSettingsOp {
         expected: Revision,
         route: crate::types::Route,
         next_rev: Revision,
+    },
+    OpeningRoute {
+        op: OpId,
+        req: ReqId,
+        route: crate::types::Route,
+        next_rev: Revision,
+    },
+    RollingBackRoute {
+        op: OpId,
+        req: ReqId,
     },
 }
 
@@ -163,7 +187,6 @@ pub struct PairingPending {
     pub cert: CertDer,
     pub commitment: [u8; 32],
     pub server_nonce: [u8; 32],
-    pub qr_bound: bool,
     pub deadline: MonoMs,
     pub op: OpId,
 }
@@ -197,7 +220,11 @@ pub enum PairingSlot {
         pending: PairingPending,
         code: String,
         reveal_req: ReqId,
-        human_approved: bool,
+    },
+    AwaitingConfirmHuman {
+        pending: PairingPending,
+        code: String,
+        reveal_req: ReqId,
     },
     PersistingTrust {
         pending: PairingPending,
@@ -244,6 +271,10 @@ pub enum DesktopEvent {
         op: OpId,
         result: Result<(), Code>,
     },
+    RouteOpened {
+        op: OpId,
+        result: Result<(), Code>,
+    },
     TrustPersisted {
         op: OpId,
         result: Result<(), Code>,
@@ -281,6 +312,13 @@ pub enum DesktopEvent {
         expires_at: MonoMs,
     },
     QrTokenCleared,
+    ActivateQr {
+        token: PairToken,
+        expires_at: MonoMs,
+    },
+    DeactivateQr,
+    SetMuted(bool),
+    ToggleMute,
     RttUpdated {
         conn: ConnId,
         rtt_ms: u32,
@@ -315,6 +353,10 @@ pub enum DesktopEffect {
     PersistSettings {
         op: OpId,
         settings: PersistedSettings,
+    },
+    OpenRoute {
+        op: OpId,
+        route: crate::types::Route,
     },
     SpawnVoiceWorker {
         op: OpId,
@@ -357,6 +399,8 @@ pub struct DesktopSnapshot {
     pub failed: bool,
     pub pairing_active: bool,
     pub trusted_fingerprints: Vec<Fingerprint>,
+    pub muted: bool,
+    pub qr_token: Option<PairToken>,
 }
 
 struct ConnInfo {
@@ -381,18 +425,13 @@ pub struct DesktopCore {
     peers: BTreeMap<ConnId, ConnectedPhone>,
     lease: LeaseState,
     generation: Generation,
-    revision: Revision,
-    live_route: crate::types::Route,
-    live_label: Option<EndpointText>,
-    live_voice: VoiceSettings,
-    saved_trusted: bool,
-    check_updates: bool,
+    settings: PersistedSettings,
     qr: Option<QrSession>,
+    muted: bool,
     slot: PairingSlot,
     rate_global: VecDeque<MonoMs>,
     rate_by_source: BTreeMap<PeerSourceId, VecDeque<MonoMs>>,
     pending_touch: Option<PendingTouch>,
-    settings_persisted_ok: Option<OpId>,
     next_op: u64,
 }
 
@@ -423,12 +462,7 @@ impl DesktopCore {
             name: config.name,
             endpoints: config.endpoints,
             suppression_algorithms: config.suppression_algorithms,
-            revision: config.persisted.revision,
-            live_route: config.persisted.route,
-            live_label: config.persisted.label,
-            live_voice: config.persisted.voice,
-            saved_trusted: config.persisted.saved_trusted,
-            check_updates: config.persisted.check_updates,
+            settings: config.persisted,
             trust,
             failed: false,
             connections: BTreeMap::new(),
@@ -436,11 +470,11 @@ impl DesktopCore {
             lease: LeaseState::Free,
             generation: Generation(0),
             qr: None,
+            muted: false,
             slot: PairingSlot::Idle,
             rate_global: VecDeque::new(),
             rate_by_source: BTreeMap::new(),
             pending_touch: None,
-            settings_persisted_ok: None,
             next_op: 0,
         }
     }
@@ -456,7 +490,7 @@ impl DesktopCore {
         match event {
             DesktopEvent::DeadlineReached => {}
             DesktopEvent::ConnectionOpened { conn, cert, source } => {
-                if !self.failed && self.connections.len() < 64 {
+                if !self.failed && self.connections.len() < MAX_CONNECTIONS {
                     self.connections.insert(conn, ConnInfo { cert, source });
                 }
             }
@@ -473,11 +507,12 @@ impl DesktopCore {
             DesktopEvent::SettingsPersisted { op, result } => {
                 self.settings_persisted(op, result, &mut fx)
             }
+            DesktopEvent::RouteOpened { op, result } => self.route_opened(op, result, &mut fx),
             DesktopEvent::TrustPersisted { op, result } => {
                 self.trust_persisted(op, result, &mut fx)
             }
             DesktopEvent::ServerNonceGenerated { op, nonce } => {
-                self.server_nonce_generated(op, nonce, &mut fx)
+                self.server_nonce_generated(now, op, nonce, &mut fx)
             }
             DesktopEvent::TrustTouchPersisted {
                 op,
@@ -494,7 +529,7 @@ impl DesktopCore {
             }
             DesktopEvent::MicAvailabilityChanged(available) => {
                 self.mic_available = available;
-                self.push_routes(&mut fx);
+                self.push_routes_all(&mut fx);
             }
             DesktopEvent::VoiceRuntimeChanged(runtime) => {
                 self.voice_runtime = runtime;
@@ -502,7 +537,10 @@ impl DesktopCore {
             }
             DesktopEvent::CaptureFaulted => self.capture_faulted(&mut fx),
             DesktopEvent::PowerSuspended => self.power_suspended(&mut fx),
-            DesktopEvent::PowerResumed => {}
+            DesktopEvent::PowerResumed => {
+                self.push_routes(&mut fx);
+                self.push_status(&mut fx);
+            }
             DesktopEvent::HumanApproved { op } => self.human_approved(now, op, &mut fx),
             DesktopEvent::HumanDeclined { op } => self.human_declined(op, &mut fx),
             DesktopEvent::ForgetPhone { cert } => self.revoke_cert(now, &cert, &mut fx),
@@ -514,7 +552,16 @@ impl DesktopCore {
                     bound_to: None,
                 });
             }
-            DesktopEvent::QrTokenCleared => self.qr = None,
+            DesktopEvent::QrTokenCleared | DesktopEvent::DeactivateQr => self.qr = None,
+            DesktopEvent::ActivateQr { token, expires_at } => {
+                self.qr = Some(QrSession {
+                    token,
+                    expires_at,
+                    bound_to: None,
+                });
+            }
+            DesktopEvent::SetMuted(muted) => self.muted = muted,
+            DesktopEvent::ToggleMute => self.muted = !self.muted,
             DesktopEvent::RttUpdated { conn, rtt_ms } => {
                 if let Some(peer) = self.peers.get_mut(&conn) {
                     peer.rtt_ms = rtt_ms;
@@ -539,12 +586,14 @@ impl DesktopCore {
             lease_owner,
             generation: self.generation,
             running,
-            revision: self.revision,
-            voice: self.live_voice,
-            route: self.live_route.clone(),
+            revision: self.revision(),
+            voice: self.settings.voice,
+            route: self.settings.route.clone(),
             persisted: self.persisted(),
             failed: self.failed,
             pairing_active: !matches!(self.slot, PairingSlot::Idle),
+            muted: self.muted,
+            qr_token: self.qr.as_ref().map(|session| session.token.clone()),
             trusted_fingerprints: self
                 .trust
                 .phones()
@@ -560,7 +609,8 @@ impl DesktopCore {
             PairingSlot::AwaitingNonceGeneration { pending, .. }
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
-            | PairingSlot::AwaitingConfirm { pending, .. } => Some(pending.deadline),
+            | PairingSlot::AwaitingConfirm { pending, .. }
+            | PairingSlot::AwaitingConfirmHuman { pending, .. } => Some(pending.deadline),
         };
         let handover_deadline = match &self.lease {
             LeaseState::HandingOver { deadline, .. } => Some(*deadline),
@@ -574,14 +624,21 @@ impl DesktopCore {
     }
 
     fn persisted(&self) -> PersistedSettings {
-        PersistedSettings {
-            revision: self.revision,
-            route: self.live_route.clone(),
-            label: self.live_label.clone(),
-            voice: self.live_voice,
-            saved_trusted: self.saved_trusted,
-            check_updates: self.check_updates,
+        self.settings.clone()
+    }
+
+    /// The current revision: the owning session's CAS revision while a
+    /// lease is held, otherwise the persisted settings revision. Commits
+    /// update both together, so the two never diverge observably.
+    fn revision(&self) -> Revision {
+        match &self.lease {
+            LeaseState::Owned(session) => session.session.revision(),
+            _ => self.settings.revision,
         }
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = Generation(self.generation.0.saturating_add(1));
     }
 
     fn next_op(&mut self) -> OpId {
@@ -594,14 +651,14 @@ impl DesktopCore {
             && now.0 >= qr.expires_at.0
         {
             self.qr = None;
-            self.set_slot_qr_bound(false);
         }
         let expired = match &self.slot {
             PairingSlot::Idle | PairingSlot::PersistingTrust { .. } => false,
             PairingSlot::AwaitingNonceGeneration { pending, .. }
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
-            | PairingSlot::AwaitingConfirm { pending, .. } => now.0 >= pending.deadline.0,
+            | PairingSlot::AwaitingConfirm { pending, .. }
+            | PairingSlot::AwaitingConfirmHuman { pending, .. } => now.0 >= pending.deadline.0,
         };
         if expired {
             self.abort_pairing(fx, Some(PairFinalOutcome::Expired));
@@ -628,17 +685,6 @@ impl DesktopCore {
         }
     }
 
-    fn set_slot_qr_bound(&mut self, bound: bool) {
-        match &mut self.slot {
-            PairingSlot::AwaitingNonceGeneration { pending, .. }
-            | PairingSlot::AwaitingReveal { pending, .. }
-            | PairingSlot::AwaitingApproval { pending, .. }
-            | PairingSlot::AwaitingConfirm { pending, .. }
-            | PairingSlot::PersistingTrust { pending, .. } => pending.qr_bound = bound,
-            PairingSlot::Idle => {}
-        }
-    }
-
     fn slot_pending(&self) -> Option<&PairingPending> {
         match &self.slot {
             PairingSlot::Idle => None,
@@ -646,6 +692,7 @@ impl DesktopCore {
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
             | PairingSlot::AwaitingConfirm { pending, .. }
+            | PairingSlot::AwaitingConfirmHuman { pending, .. }
             | PairingSlot::PersistingTrust { pending, .. } => Some(pending),
         }
     }
@@ -667,7 +714,8 @@ impl DesktopCore {
                 reveal_req,
                 ..
             } => (pending, Some(reveal_req), true),
-            PairingSlot::AwaitingConfirm { pending, .. } => (pending, None, false),
+            PairingSlot::AwaitingConfirm { pending, .. }
+            | PairingSlot::AwaitingConfirmHuman { pending, .. } => (pending, None, false),
             PairingSlot::PersistingTrust {
                 pending,
                 confirm_req,
@@ -712,6 +760,20 @@ impl DesktopCore {
         }
     }
 
+    fn push_status(&self, fx: &mut Vec<DesktopEffect>) {
+        if let LeaseState::Owned(session) = &self.lease {
+            fx.push(DesktopEffect::Send {
+                conn: session.conn,
+                record: ServerRecord::Push {
+                    message: ServerPush::Status {
+                        revision: self.revision(),
+                        running: session.session.running(),
+                    },
+                },
+            });
+        }
+    }
+
     fn push_routes(&self, fx: &mut Vec<DesktopEffect>) {
         if let LeaseState::Owned(session) = &self.lease {
             let routes = self.routes_snapshot();
@@ -719,6 +781,26 @@ impl DesktopCore {
                 conn: session.conn,
                 record: ServerRecord::Push {
                     message: ServerPush::DesktopRoutes(routes),
+                },
+            });
+        }
+    }
+    /// Routes pushes go to every authenticated peer, not only the lease
+    /// owner, so a second phone learns e.g. that the mic vanished.
+    fn push_routes_all(&self, fx: &mut Vec<DesktopEffect>) {
+        let mut targets: std::collections::BTreeSet<ConnId> = self.peers.keys().copied().collect();
+        if let LeaseState::Owned(session) = &self.lease {
+            targets.insert(session.conn);
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let routes = self.routes_snapshot();
+        for conn in targets {
+            fx.push(DesktopEffect::Send {
+                conn,
+                record: ServerRecord::Push {
+                    message: ServerPush::DesktopRoutes(routes.clone()),
                 },
             });
         }
@@ -757,7 +839,7 @@ impl DesktopCore {
             _ => RunningStreams::default(),
         };
         ServerReply::Status {
-            revision: self.revision,
+            revision: self.revision(),
             running,
         }
     }
@@ -768,10 +850,10 @@ impl DesktopCore {
             platform: self.platform.clone(),
             name: self.name.clone(),
             endpoints: self.endpoints.clone(),
-            effective: Some(self.live_route.clone()),
+            effective: Some(self.settings.route.clone()),
             resolved: self.resolved_output.clone(),
-            revision: self.revision,
-            voice: self.live_voice,
+            revision: self.revision(),
+            voice: self.settings.voice,
             suppression_algorithms: self.suppression_algorithms.clone(),
         }
     }
@@ -785,7 +867,7 @@ impl DesktopCore {
         };
         let cert = info.cert.clone();
         if !self.trust.contains(&cert)
-            || self.peers.len() >= MAX_CONNECTED_PHONES && !self.peers.contains_key(&conn)
+            || self.peers.len() >= MAX_CONNECTIONS && !self.peers.contains_key(&conn)
         {
             return;
         }
@@ -928,7 +1010,7 @@ impl DesktopCore {
                     .map(|peer| peer.name().clone())
                     .unwrap_or_else(DisplayName::phone_fallback)
             });
-        self.generation = Generation(self.generation.0.saturating_add(1));
+        self.bump_generation();
         let session_op = self.next_op();
         self.lease = LeaseState::Owned(ActiveSession {
             conn,
@@ -936,7 +1018,7 @@ impl DesktopCore {
             fingerprint: cert.fingerprint(),
             name,
             session_op,
-            session: StreamSession::new(self.revision),
+            session: StreamSession::new(self.revision()),
             mic: MicSessionState::Stopped,
             mic_worker: None,
             playback: PlaybackSessionState::Stopped,
@@ -962,6 +1044,7 @@ impl DesktopCore {
                 conn: ConnId,
                 op: OpId,
                 name: DisplayName,
+                fingerprint: Fingerprint,
                 workers: Vec<OpId>,
             },
             HandingOver,
@@ -973,6 +1056,7 @@ impl DesktopCore {
                 conn: session.conn,
                 op: session.session_op,
                 name: session.name.clone(),
+                fingerprint: session.fingerprint,
                 workers: {
                     let mut workers = Vec::new();
                     if let Some(op) = session.mic_worker {
@@ -1007,9 +1091,19 @@ impl DesktopCore {
                 conn: departing,
                 op: departing_op,
                 name: owner_name,
+                fingerprint: owner_fingerprint,
                 workers: departing_workers,
-            } => match expected_generation {
-                Some(generation) if generation == self.generation => {
+            } => {
+                // Same certificate on a different connection is a stale
+                // self (the old connection died silently): depose it with
+                // a clean handover instead of OwnedByOther{self}.
+                let same_self = self
+                    .connections
+                    .get(&conn)
+                    .is_some_and(|info| info.cert.fingerprint() == owner_fingerprint);
+                let takeover =
+                    same_self || matches!(expected_generation, Some(g) if g == self.generation);
+                if takeover {
                     let Some(info) = self.connections.get(&conn) else {
                         return;
                     };
@@ -1026,7 +1120,7 @@ impl DesktopCore {
                                 .map(|peer| peer.name().clone())
                                 .unwrap_or_else(DisplayName::phone_fallback)
                         });
-                    self.generation = Generation(self.generation.0.saturating_add(1));
+                    self.bump_generation();
                     self.lease = LeaseState::HandingOver {
                         departing,
                         departing_op,
@@ -1050,15 +1144,14 @@ impl DesktopCore {
                     for worker in departing_workers {
                         fx.push(DesktopEffect::RetireVoiceWorker { op: worker });
                     }
-                }
-                _ => {
+                } else {
                     let ownership = Ownership {
                         generation: self.generation,
                         state: OwnershipState::OwnedByOther { owner: owner_name },
                     };
                     self.reply(fx, conn, req, ServerReply::Ownership(ownership));
                 }
-            },
+            }
         }
     }
 
@@ -1067,6 +1160,7 @@ impl DesktopCore {
         if is_owner
             && let LeaseState::Owned(session) = std::mem::replace(&mut self.lease, LeaseState::Free)
         {
+            self.bump_generation();
             let op = session.session_op;
             retire_session_workers(&session, fx);
             self.lease = LeaseState::HandingOver {
@@ -1116,7 +1210,7 @@ impl DesktopCore {
                 fingerprint: grant.fingerprint,
                 name: grant.name.clone(),
                 session_op: new_op,
-                session: StreamSession::new(self.revision),
+                session: StreamSession::new(self.revision()),
                 mic: MicSessionState::Stopped,
                 mic_worker: None,
                 playback: PlaybackSessionState::Stopped,
@@ -1139,6 +1233,7 @@ impl DesktopCore {
         }
         match &mut self.lease {
             LeaseState::Owned(session) if session.conn == conn => {
+                self.generation = Generation(self.generation.0.saturating_add(1));
                 let op = session.session_op;
                 let name = session.name.clone();
                 retire_session_workers(session, fx);
@@ -1176,6 +1271,7 @@ impl DesktopCore {
             fx.push(DesktopEffect::RetireVoiceWorker { op });
         }
         self.push_routes(fx);
+        self.push_status(fx);
     }
 
     fn power_suspended(&mut self, fx: &mut Vec<DesktopEffect>) {
@@ -1194,6 +1290,7 @@ impl DesktopCore {
             }
         }
         self.push_routes(fx);
+        self.push_status(fx);
     }
     fn revoke_cert(&mut self, now: MonoMs, cert: &CertDer, fx: &mut Vec<DesktopEffect>) {
         self.trust_gen = self.trust_gen.saturating_add(1);
@@ -1368,7 +1465,6 @@ impl DesktopCore {
             cert,
             commitment,
             server_nonce: [0; 32],
-            qr_bound,
             deadline: MonoMs(now.0.saturating_add(REVEAL_WINDOW_MS)),
             op,
         };
@@ -1376,7 +1472,13 @@ impl DesktopCore {
         fx.push(DesktopEffect::GenerateServerNonce { op });
     }
 
-    fn server_nonce_generated(&mut self, op: OpId, nonce: [u8; 32], fx: &mut Vec<DesktopEffect>) {
+    fn server_nonce_generated(
+        &mut self,
+        now: MonoMs,
+        op: OpId,
+        nonce: [u8; 32],
+        fx: &mut Vec<DesktopEffect>,
+    ) {
         let matches_op = matches!(
             &self.slot,
             PairingSlot::AwaitingNonceGeneration { pending, .. } if pending.op == op
@@ -1395,6 +1497,7 @@ impl DesktopCore {
             return;
         }
         pending.server_nonce = nonce;
+        pending.deadline = MonoMs(now.0.saturating_add(REVEAL_WINDOW_MS));
         let conn = pending.conn;
         self.slot = PairingSlot::AwaitingReveal { pending, req };
         self.reply(fx, conn, req, ServerReply::PairNonce { nonce });
@@ -1429,19 +1532,18 @@ impl DesktopCore {
             return;
         };
         let code = sas::verification_code(
-            &pending.cert,
-            &self.desktop_cert,
+            pending.cert.as_bytes(),
+            self.desktop_cert.as_bytes(),
             &nonce,
             &pending.server_nonce,
         );
         pending.deadline = MonoMs(now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS));
-        if self.trusted_mode || pending.qr_bound {
+        if self.trusted_mode || self.qr_valid_now(pending.conn) {
             let id = pending.id;
             self.slot = PairingSlot::AwaitingConfirm {
                 pending,
                 code,
                 reveal_req: req,
-                human_approved: false,
             };
             self.reply(fx, conn, req, ServerReply::PairAwaitingConfirm { id });
         } else {
@@ -1481,11 +1583,10 @@ impl DesktopCore {
         };
         let (conn, id) = (pending.conn, pending.id);
         pending.deadline = MonoMs(now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS));
-        self.slot = PairingSlot::AwaitingConfirm {
+        self.slot = PairingSlot::AwaitingConfirmHuman {
             pending,
             code,
             reveal_req,
-            human_approved: true,
         };
         self.reply(
             fx,
@@ -1525,15 +1626,13 @@ impl DesktopCore {
         wall: UnixSecs,
         fx: &mut Vec<DesktopEffect>,
     ) {
-        let PairingSlot::AwaitingConfirm {
-            pending,
-            code: _,
-            reveal_req: _,
-            human_approved,
-        } = &self.slot
-        else {
-            self.err(fx, conn, req, Code::Invalid);
-            return;
+        let (pending, human) = match &self.slot {
+            PairingSlot::AwaitingConfirm { pending, .. } => (pending, false),
+            PairingSlot::AwaitingConfirmHuman { pending, .. } => (pending, true),
+            _ => {
+                self.err(fx, conn, req, Code::Invalid);
+                return;
+            }
         };
         if pending.conn != conn || pending.id != id {
             self.err(fx, conn, req, Code::Invalid);
@@ -1543,19 +1642,26 @@ impl DesktopCore {
             self.abort_pairing(fx, Some(PairFinalOutcome::Declined));
             return;
         }
-        let auto = self.trusted_mode || (pending.qr_bound && self.qr_valid_now(conn));
-        if !*human_approved && !auto {
+        let auto = self.trusted_mode || self.qr_valid_now(conn);
+        if !human && !auto {
             // The QR binding lapsed (expired) before commit: fall back to a
             // human prompt instead of committing on a stale binding.
-            let PairingSlot::AwaitingConfirm {
-                mut pending,
-                code,
-                reveal_req,
-                ..
-            } = std::mem::replace(&mut self.slot, PairingSlot::Idle)
-            else {
-                return;
-            };
+            let (mut pending, code, reveal_req) =
+                match std::mem::replace(&mut self.slot, PairingSlot::Idle) {
+                    PairingSlot::AwaitingConfirm {
+                        pending,
+                        code,
+                        reveal_req,
+                        ..
+                    }
+                    | PairingSlot::AwaitingConfirmHuman {
+                        pending,
+                        code,
+                        reveal_req,
+                        ..
+                    } => (pending, code, reveal_req),
+                    _ => return,
+                };
             let replaces = if self.trust.len() >= crate::trust::MAX_TRUSTED_PHONES {
                 self.trust.least_recent().map(|peer| peer.fingerprint())
             } else {
@@ -1585,7 +1691,8 @@ impl DesktopCore {
             );
             return;
         }
-        let PairingSlot::AwaitingConfirm { pending, .. } =
+        let (PairingSlot::AwaitingConfirm { pending, .. }
+        | PairingSlot::AwaitingConfirmHuman { pending, .. }) =
             std::mem::replace(&mut self.slot, PairingSlot::Idle)
         else {
             return;
@@ -1605,6 +1712,13 @@ impl DesktopCore {
         {
             Ok(next_trust) => {
                 let op = pending.op;
+                // Spend the QR token at commit decision: a failed disk
+                // save must never leave it replayable.
+                if let Some(qr) = &self.qr
+                    && qr.bound_to == Some(pending.conn)
+                {
+                    self.qr = None;
+                }
                 fx.push(DesktopEffect::PersistTrust {
                     op,
                     trust: next_trust.clone(),
@@ -1655,11 +1769,6 @@ impl DesktopCore {
                 // Trust changed underneath this commit (e.g. a forget ran
                 // while the disk write was in flight): reject cleanly
                 // instead of resurrecting the stale snapshot.
-                if let Some(qr) = &mut self.qr
-                    && qr.bound_to == Some(pending.conn)
-                {
-                    qr.bound_to = None;
-                }
                 self.reply(
                     fx,
                     pending.conn,
@@ -1675,11 +1784,6 @@ impl DesktopCore {
                 Ok(()) => {
                     self.trust = next_trust;
                     self.trust_gen = self.trust_gen.saturating_add(1);
-                    if let Some(qr) = &mut self.qr
-                        && qr.bound_to == Some(pending.conn)
-                    {
-                        self.qr = None; // consumed only on durable commit
-                    }
                     self.peers.insert(
                         pending.conn,
                         ConnectedPhone {
@@ -1699,13 +1803,7 @@ impl DesktopCore {
                     );
                 }
                 Err(_) => {
-                    // Unbind without consuming: the token stays usable
-                    // until it expires.
-                    if let Some(qr) = &mut self.qr
-                        && qr.bound_to == Some(pending.conn)
-                    {
-                        qr.bound_to = None;
-                    }
+                    // The QR token was already spent at commit decision.
                     self.reply(
                         fx,
                         pending.conn,
@@ -1794,8 +1892,12 @@ impl DesktopCore {
                     self.err(fx, conn, req, code);
                     return;
                 }
+                if !self.mic_available {
+                    self.err(fx, conn, req, Code::RouteConflict);
+                    return;
+                }
                 let op = self.next_op();
-                let snapshot = self.live_voice;
+                let snapshot = self.settings.voice;
                 let LeaseState::Owned(session) = &mut self.lease else {
                     return;
                 };
@@ -1945,9 +2047,6 @@ impl DesktopCore {
             }) if *pending_op == op => {
                 let req = *req;
                 session.settings_op = None;
-                if self.settings_persisted_ok == Some(op) {
-                    self.settings_persisted_ok = None;
-                }
                 let conn = session.conn;
                 self.err(fx, conn, req, Code::Busy);
             }
@@ -1974,10 +2073,10 @@ impl DesktopCore {
             },
             Stale,
         }
-        let live_route = self.live_route.clone();
-        let live_label = self.live_label.clone();
-        let saved_trusted = self.saved_trusted;
-        let check_updates = self.check_updates;
+        let live_route = self.settings.route.clone();
+        let live_label = self.settings.label.clone();
+        let saved_trusted = self.settings.saved_trusted;
+        let check_updates = self.settings.check_updates;
         let action = {
             let LeaseState::Owned(session) = &mut self.lease else {
                 fx.push(DesktopEffect::RetireVoiceWorker { op });
@@ -2019,7 +2118,7 @@ impl DesktopCore {
                             expected,
                             voice,
                             next_rev,
-                            worker_ready: true,
+                            phase: PersistCommitPhase::WaitingPersist,
                         });
                         Action::VoiceReady {
                             conn: session.conn,
@@ -2035,15 +2134,18 @@ impl DesktopCore {
                     }
                     Some(PendingSettingsOp::PersistingVoice {
                         op: pending_op,
-                        worker_ready,
+                        phase,
                         ..
-                    }) if *pending_op == op && !*worker_ready => {
-                        if let Some(PendingSettingsOp::PersistingVoice {
-                            worker_ready: ready,
-                            ..
-                        }) = &mut session.settings_op
+                    }) if *pending_op == op
+                        && matches!(
+                            *phase,
+                            PersistCommitPhase::WaitingPersist | PersistCommitPhase::WaitingWorker
+                        ) =>
+                    {
+                        if let Some(PendingSettingsOp::PersistingVoice { phase: current, .. }) =
+                            &mut session.settings_op
                         {
-                            *ready = true;
+                            *current = PersistCommitPhase::BothReady;
                         }
                         Action::VoicePersistingReady { conn: session.conn }
                     }
@@ -2074,10 +2176,7 @@ impl DesktopCore {
         PersistedSettings {
             revision,
             route,
-            label: self.live_label.clone(),
-            voice: self.live_voice,
-            saved_trusted: self.saved_trusted,
-            check_updates: self.check_updates,
+            ..self.settings.clone()
         }
     }
 
@@ -2089,17 +2188,17 @@ impl DesktopCore {
                     req,
                     voice,
                     next_rev,
-                    worker_ready,
+                    phase,
                     ..
-                }) => Some((*op, *req, *voice, *next_rev, *worker_ready)),
+                }) => Some((*op, *req, *voice, *next_rev, *phase)),
                 _ => None,
             },
             _ => None,
         };
-        let Some((op, req, voice, next_rev, worker_ready)) = snapshot else {
+        let Some((op, req, voice, next_rev, phase)) = snapshot else {
             return;
         };
-        if !worker_ready || self.settings_persisted_ok != Some(op) {
+        if phase != PersistCommitPhase::BothReady {
             return;
         }
         let mic_running = {
@@ -2114,9 +2213,8 @@ impl DesktopCore {
             }
             running
         };
-        self.settings_persisted_ok = None;
-        self.live_voice = voice;
-        self.revision = next_rev;
+        self.settings.voice = voice;
+        self.settings.revision = next_rev;
         let status = self.status_message();
         self.reply(fx, conn, req, status);
         let routes = self.routes_snapshot();
@@ -2143,6 +2241,10 @@ impl DesktopCore {
         if !self.owner_check(conn, req, fx) {
             return;
         }
+        if expected != self.revision() {
+            self.err(fx, conn, req, Code::RevisionConflict);
+            return;
+        }
         let LeaseState::Owned(session) = &self.lease else {
             return;
         };
@@ -2151,8 +2253,12 @@ impl DesktopCore {
             self.err(fx, conn, req, Code::Busy);
             return;
         }
-        if expected != self.revision {
-            self.err(fx, conn, req, Code::RevisionConflict);
+        if !self
+            .suppression_algorithms
+            .as_slice()
+            .contains(&voice.suppression)
+        {
+            self.err(fx, conn, req, Code::Unsupported);
             return;
         }
         let op = self.next_op();
@@ -2193,7 +2299,7 @@ impl DesktopCore {
             self.err(fx, conn, req, Code::RouteConflict);
             return;
         }
-        if expected != self.revision {
+        if expected != self.revision() {
             self.err(fx, conn, req, Code::RevisionConflict);
             return;
         }
@@ -2225,9 +2331,12 @@ impl DesktopCore {
                 route: crate::types::Route,
                 next_rev: Revision,
             },
+            RollingBack {
+                req: ReqId,
+            },
             Voice {
                 req: ReqId,
-                ready: bool,
+                phase: PersistCommitPhase,
             },
             Preparing,
             None,
@@ -2248,12 +2357,16 @@ impl DesktopCore {
                 Some(PendingSettingsOp::PersistingVoice {
                     op: pending_op,
                     req,
-                    worker_ready,
+                    phase,
                     ..
                 }) if *pending_op == op => Snapshot::Voice {
                     req: *req,
-                    ready: *worker_ready,
+                    phase: *phase,
                 },
+                Some(PendingSettingsOp::RollingBackRoute {
+                    op: pending_op,
+                    req,
+                }) if *pending_op == op => Snapshot::RollingBack { req: *req },
                 Some(PendingSettingsOp::PreparingVoice { op: pending_op, .. })
                     if *pending_op == op =>
                 {
@@ -2272,41 +2385,22 @@ impl DesktopCore {
                 req,
                 route,
                 next_rev,
-            } => {
-                {
-                    let LeaseState::Owned(session) = &mut self.lease else {
-                        return;
-                    };
-                    session.settings_op = None;
-                    if result.is_ok() {
-                        session.session.adopt_revision(next_rev);
-                    }
-                }
-                match result {
-                    Ok(()) => {
-                        self.live_route = route;
-                        self.revision = next_rev;
-                        self.complete_playback_reopen(fx);
-                        let status = self.status_message();
-                        self.reply(fx, conn, req, status);
-                        let routes = self.routes_snapshot();
-                        fx.push(DesktopEffect::Send {
-                            conn,
-                            record: ServerRecord::Push {
-                                message: ServerPush::DesktopRoutes(routes),
-                            },
+            } => match result {
+                Ok(()) => {
+                    // Persisted: now open the route. Live route/revision
+                    // adopt only on RouteOpened(Ok).
+                    {
+                        let LeaseState::Owned(session) = &mut self.lease else {
+                            return;
+                        };
+                        session.settings_op = Some(PendingSettingsOp::OpeningRoute {
+                            op,
+                            req,
+                            route: route.clone(),
+                            next_rev,
                         });
                     }
-                    Err(_) => {
-                        self.fail_playback_reopen(fx);
-                        self.err(fx, conn, req, Code::Busy);
-                    }
-                }
-            }
-            Snapshot::Voice { req, ready } => match result {
-                Ok(()) => {
-                    self.settings_persisted_ok = Some(op);
-                    self.try_commit_settings(conn, fx);
+                    fx.push(DesktopEffect::OpenRoute { op, route });
                 }
                 Err(_) => {
                     {
@@ -2315,11 +2409,51 @@ impl DesktopCore {
                         };
                         session.settings_op = None;
                     }
-                    self.settings_persisted_ok = None;
+                    self.fail_playback_reopen(fx);
+                    self.err(fx, conn, req, Code::Invalid);
+                }
+            },
+            Snapshot::RollingBack { req } => {
+                {
+                    let LeaseState::Owned(session) = &mut self.lease else {
+                        return;
+                    };
+                    session.settings_op = None;
+                }
+                self.err(fx, conn, req, Code::RouteConflict);
+            }
+            Snapshot::Voice { req, phase } => match result {
+                Ok(()) => {
+                    let mut ready = phase == PersistCommitPhase::BothReady;
+                    let next_phase = match phase {
+                        PersistCommitPhase::WaitingPersist | PersistCommitPhase::WaitingWorker => {
+                            ready = true;
+                            Some(PersistCommitPhase::BothReady)
+                        }
+                        PersistCommitPhase::BothReady => None,
+                    };
+                    if let Some(next) = next_phase
+                        && let LeaseState::Owned(session) = &mut self.lease
+                        && let Some(PendingSettingsOp::PersistingVoice { phase: current, .. }) =
+                            &mut session.settings_op
+                    {
+                        *current = next;
+                    }
                     if ready {
+                        self.try_commit_settings(conn, fx);
+                    }
+                }
+                Err(_) => {
+                    {
+                        let LeaseState::Owned(session) = &mut self.lease else {
+                            return;
+                        };
+                        session.settings_op = None;
+                    }
+                    if phase != PersistCommitPhase::WaitingWorker {
                         fx.push(DesktopEffect::RetireVoiceWorker { op });
                     }
-                    self.err(fx, conn, req, Code::Busy);
+                    self.err(fx, conn, req, Code::Invalid);
                 }
             },
             Snapshot::Preparing => {
@@ -2327,6 +2461,82 @@ impl DesktopCore {
                 // persisting phase, never while PreparingVoice.
             }
             Snapshot::None => {}
+        }
+    }
+    fn route_opened(&mut self, op: OpId, result: Result<(), Code>, fx: &mut Vec<DesktopEffect>) {
+        enum Snapshot {
+            Opened {
+                req: ReqId,
+                route: crate::types::Route,
+                next_rev: Revision,
+            },
+            None,
+        }
+        let snapshot = match &self.lease {
+            LeaseState::Owned(session) => match &session.settings_op {
+                Some(PendingSettingsOp::OpeningRoute {
+                    op: pending_op,
+                    req,
+                    route,
+                    next_rev,
+                }) if *pending_op == op => Snapshot::Opened {
+                    req: *req,
+                    route: route.clone(),
+                    next_rev: *next_rev,
+                },
+                _ => Snapshot::None,
+            },
+            _ => return,
+        };
+        let Snapshot::Opened {
+            req,
+            route,
+            next_rev,
+        } = snapshot
+        else {
+            return;
+        };
+        let conn = match &self.lease {
+            LeaseState::Owned(session) => session.conn,
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                {
+                    let LeaseState::Owned(session) = &mut self.lease else {
+                        return;
+                    };
+                    session.settings_op = None;
+                    session.session.adopt_revision(next_rev);
+                }
+                self.settings.route = route;
+                self.settings.revision = next_rev;
+                self.complete_playback_reopen(fx);
+                let status = self.status_message();
+                self.reply(fx, conn, req, status);
+                let routes = self.routes_snapshot();
+                fx.push(DesktopEffect::Send {
+                    conn,
+                    record: ServerRecord::Push {
+                        message: ServerPush::DesktopRoutes(routes),
+                    },
+                });
+            }
+            Err(_) => {
+                // Roll back the persisted settings to the pre-apply route
+                // and revision, then answer RouteConflict.
+                let previous_route = self.settings.route.clone();
+                let previous_revision = self.settings.revision;
+                {
+                    let LeaseState::Owned(session) = &mut self.lease else {
+                        return;
+                    };
+                    session.settings_op = Some(PendingSettingsOp::RollingBackRoute { op, req });
+                }
+                self.fail_playback_reopen(fx);
+                let settings = self.persisted_with_route(previous_route, previous_revision);
+                fx.push(DesktopEffect::PersistSettings { op, settings });
+            }
         }
     }
     fn complete_playback_reopen(&mut self, fx: &mut Vec<DesktopEffect>) {
@@ -2395,5 +2605,100 @@ impl DesktopCore {
         if let Some((conn, req)) = superseded {
             self.err(fx, conn, req, Code::Busy);
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{EndpointList, Suppression, SuppressionList};
+
+    fn cert(bytes: &[u8]) -> CertDer {
+        CertDer::new(bytes.to_vec()).expect("test cert")
+    }
+
+    #[test]
+    fn mic_availability_change_pushes_updated_routes() {
+        let desktop_cert = cert(&[9]);
+        let phone_a = cert(&[1]);
+        let phone_b = cert(&[2]);
+        let mut trust = TrustStore::new();
+        for (phone_cert, name) in [(&phone_a, "Phone A"), (&phone_b, "Phone B")] {
+            trust = trust
+                .approve(
+                    phone_cert,
+                    &DisplayName::new(name).expect("test name"),
+                    UnixSecs(0),
+                    None,
+                )
+                .expect("approve test phone");
+        }
+        let config = DesktopConfig {
+            desktop_cert,
+            trusted_mode: false,
+            mic_available: true,
+            voice_runtime: VoiceRuntime::Off,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: EndpointText::new("Test PC").expect("name"),
+            endpoints: EndpointList::new(Vec::new()).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression list"),
+            persisted: PersistedSettings::default(),
+        };
+        let mut core = DesktopCore::new(config, trust);
+        let now = MonoMs(0);
+        let wall = UnixSecs(0);
+        let (conn_a, conn_b) = (ConnId(1), ConnId(2));
+        for (conn, phone_cert) in [(conn_a, &phone_a), (conn_b, &phone_b)] {
+            let fx = core.handle(
+                now,
+                wall,
+                DesktopEvent::ConnectionOpened {
+                    conn,
+                    cert: phone_cert.clone(),
+                    source: PeerSourceId(1),
+                },
+            );
+            assert!(fx.is_empty());
+            core.handle(now, wall, DesktopEvent::ConnectionAuthenticated { conn });
+        }
+        // Phone A takes the lease so routes pushes have an owner too.
+        let fx = core.handle(
+            now,
+            wall,
+            DesktopEvent::WireIn {
+                conn: conn_a,
+                record: ClientRecord::new(
+                    ReqId::new(1).expect("req id"),
+                    ClientMessage::Acquire {
+                        expected_generation: None,
+                    },
+                ),
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::AcquireAudioHardware { .. })),
+            "phone A owns the lease: {fx:?}"
+        );
+
+        let fx = core.handle(now, wall, DesktopEvent::MicAvailabilityChanged(false));
+        let pushed: Vec<ConnId> = fx
+            .iter()
+            .filter_map(|effect| match effect {
+                DesktopEffect::Send {
+                    conn,
+                    record:
+                        ServerRecord::Push {
+                            message: ServerPush::DesktopRoutes(routes),
+                        },
+                } if routes.mic_available == Some(false) => Some(*conn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pushed,
+            vec![conn_a, conn_b],
+            "every connected phone is pushed"
+        );
     }
 }

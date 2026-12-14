@@ -1,6 +1,7 @@
 mod approval;
 mod audio;
 mod cli;
+mod coordinator;
 mod devices;
 mod discovery;
 mod doctor;
@@ -9,6 +10,7 @@ mod log;
 #[cfg(target_os = "linux")]
 mod notification;
 mod pairing;
+mod persistence;
 mod platform;
 mod server;
 mod settings;

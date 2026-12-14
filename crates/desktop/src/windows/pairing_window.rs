@@ -75,7 +75,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     }
 
     ui.set_just_paired_phone(None);
-    let _ = ui.activate_qr_pairing();
+    ui.activate_qr_pairing();
 
     let class_name = wide("omamicPairingWindow");
     let title = wide("omamic — Pair Phone");

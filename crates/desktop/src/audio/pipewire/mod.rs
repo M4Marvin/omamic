@@ -2,7 +2,7 @@ mod capture;
 
 use super::mic::{Backoff, Control, render};
 use crate::log::{debug, error, warning};
-use crate::server::{CaptureCommand, CaptureOperation, Demand, Ports};
+use crate::server::{AudioHardware, CaptureCommand, CaptureOperation, Demand};
 use omamic_core::pcm::{self, PcmConsumer};
 use omamic_core::protocol::Route;
 use omamic_core::wake::Wake;
@@ -75,12 +75,12 @@ fn serve(
     route: Option<&Route>,
     trusted: Option<bool>,
 ) -> Result<()> {
-    let saved = crate::settings::load()?;
+    let saved = crate::server::load_startup_settings(claim);
+    let trusted_override = trusted;
     let route = route
-        .or(saved.route.as_ref())
         .cloned()
-        .unwrap_or(Route::Mirror { name: None });
-    let trusted = trusted.unwrap_or(saved.trusted);
+        .unwrap_or_else(|| crate::server::core_route(&saved.route));
+    let route_state = crate::server::state_route(&route);
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_rc(None)?;
     let _core_listener = watch_core(&core, mainloop);
@@ -98,21 +98,21 @@ fn serve(
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let (demand, demands) = rtrb::RingBuffer::new(8);
-    let ports = Ports {
-        mic: producer,
+    let hardware = AudioHardware {
+        rig: crate::media_pump::SessionAudioRig {
+            mic: producer,
+            demand: demands,
+            wake: wake.clone(),
+            reset: control.reset.clone(),
+            capture: opened,
+        },
         mic_available: Arc::new(AtomicBool::new(true)),
-        capture: opened,
-        demand: demands,
-        wake: wake.clone(),
-        reset: control.reset.clone(),
-        label: saved.label_of(&route),
-        route,
+        route: route_state.clone(),
+        label: crate::server::saved_label(&saved, &route_state),
         outputs: graph.changes(),
-        revision: saved.revision,
-        voice: saved.voice,
         commands: crate::audio::CommandSender::PipeWire(commands),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-        trusted,
+        trusted_override,
         ui: crate::ui_state::UiState::new(true),
     };
     let (failed, failure) = pw::channel::channel::<()>();
@@ -130,7 +130,7 @@ fn serve(
         network,
         fixture: _fixture,
         on_streaming,
-    } = start(claim, ports, failed, tone)?;
+    } = start(claim, hardware, failed, tone)?;
     let microphone = Microphone::open(
         &core,
         mainloop,
@@ -175,13 +175,13 @@ struct Started {
 /// Starts serving phones, or with `tone` only the tone fixture.
 fn start(
     claim: &crate::server::Claim,
-    ports: Ports,
+    hardware: AudioHardware,
     failed: impl FnOnce() + Send + 'static,
     tone: bool,
 ) -> Result<Started> {
     #[cfg(feature = "test-tone")]
     if tone {
-        let fixture = super::tone::Fixture::new(ports.mic, true);
+        let fixture = super::tone::Fixture::new(hardware.rig.mic, true);
         let control = fixture.control();
         return Ok(Started {
             network: None,
@@ -191,7 +191,7 @@ fn start(
     }
     let _ = tone;
     Ok(Started {
-        network: Some(crate::server::start(claim, ports, failed)?),
+        network: Some(crate::server::start(claim, hardware, failed)?),
         fixture: Fixture::default(),
         on_streaming: Box::new(|_| {}),
     })

@@ -2,7 +2,7 @@ mod capture;
 
 use crate::audio::backoff::Backoff;
 use crate::log::{error, warning};
-use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Ports};
+use crate::server::{AudioHardware, CaptureCommand, CaptureOperation, CaptureRoute, Demand};
 use capture::{Capture, Result};
 use omamic_core::wake::Wake;
 use omamic_core::{
@@ -514,11 +514,10 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     wasapi::initialize_mta().ok()?;
     let _com = Com;
     crate::platform::pro_audio_thread();
-    let saved = crate::settings::load()?;
-    let route = route.unwrap_or(match &saved.route {
-        Some(route @ Route::Mirror { .. }) => route.clone(),
-        _ => Route::Mirror { name: None },
-    });
+    let saved = crate::server::load_startup_settings(claim);
+    let trusted_override = trusted;
+    let route = route.unwrap_or_else(|| crate::server::core_route(&saved.route));
+    let route_state = crate::server::state_route(&route);
     let mut render = MicSink::open()
         .inspect_err(|error| warning!("virtual microphone unavailable: {error}"))
         .ok();
@@ -554,21 +553,21 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     let ui = crate::ui_state::UiState::new(render.is_some());
     let network = crate::server::start(
         claim,
-        Ports {
-            mic,
+        AudioHardware {
+            rig: crate::media_pump::SessionAudioRig {
+                mic,
+                demand: requests,
+                wake: wake.clone(),
+                reset: reset.clone(),
+                capture: opened,
+            },
             mic_available: mic_available.clone(),
-            capture: opened,
-            demand: requests,
-            wake: wake.clone(),
-            reset: reset.clone(),
-            label: saved.label_of(&route),
-            route: route.clone(),
+            route: route_state.clone(),
+            label: crate::server::saved_label(&saved, &route_state),
             outputs,
-            revision: saved.revision,
-            voice: saved.voice,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            trusted: trusted.unwrap_or(saved.trusted),
+            trusted_override,
             ui: ui.clone(),
         },
         stop,

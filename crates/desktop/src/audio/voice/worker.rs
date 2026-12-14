@@ -444,12 +444,14 @@ impl InlinePipeline {
 struct Job {
     settings: VoiceSettings,
     generation: u64,
+    seq: u64,
     at: Instant,
     samples: [f32; FRAME],
 }
 #[derive(Clone)]
 struct Reply {
     generation: u64,
+    seq: u64,
     result: Result<([f32; FRAME], Level)>,
 }
 
@@ -544,6 +546,10 @@ pub struct Worker {
     applied_generation: u64,
     /// Generation of the last background reply; drives the reset grace.
     last_reply_generation: u64,
+    /// Monotonic per-job sequence; a reply is only ever accepted for the
+    /// exact (generation, seq) that was submitted, so a timed-out frame's
+    /// late reply can never be misattributed to the next frame.
+    next_seq: u64,
     disabled: bool,
     retry_at: Instant,
     retry_attempt: u32,
@@ -587,20 +593,6 @@ impl Worker {
         self.last_output = Some(samples[FRAME - 1]);
         self.transition = false;
     }
-    pub fn can_configure(&self, settings: VoiceSettings) -> bool {
-        !self.disabled && settings.suppression == self.settings.suppression
-    }
-    pub fn configure(&mut self, settings: VoiceSettings) {
-        if self.settings.enabled() != settings.enabled() {
-            self.advance_generation();
-            self.level = None;
-            self.transition = true;
-        }
-        self.settings = settings;
-    }
-    pub fn history(&self) -> VecDeque<[f32; FRAME]> {
-        self.history.clone()
-    }
     pub fn level(&self) -> Option<(f32, f32)> {
         self.level.map(|level| (level.gain_db, level.limiter))
     }
@@ -629,6 +621,7 @@ impl Worker {
             generation: 0,
             applied_generation: 0,
             last_reply_generation: 0,
+            next_seq: 0,
             disabled: false,
             retry_at: Instant::now(),
             retry_attempt: 0,
@@ -704,6 +697,7 @@ impl Worker {
                             let result = voice.answer(&mut job).map(|level| (job.samples, level));
                             let reply = Reply {
                                 generation: job.generation,
+                                seq: job.seq,
                                 result,
                             };
                             if output_tx.push(reply.clone()).is_err() {
@@ -738,6 +732,7 @@ impl Worker {
             generation: 0,
             applied_generation: 0,
             last_reply_generation: 0,
+            next_seq: 0,
             disabled: false,
             retry_at: Instant::now(),
             retry_attempt: 0,
@@ -883,6 +878,8 @@ impl Worker {
                 Some(WakeListener::try_new(wake).map_err(|error| error.to_string())?);
         }
         let generation = self.generation;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let expected_seq = self.next_seq;
         let settings = self.settings;
         let (processed, level) = {
             let Engine::Background(background) = &mut self.engine else {
@@ -893,6 +890,7 @@ impl Worker {
                 .push(Job {
                     settings,
                     generation,
+                    seq: expected_seq,
                     at,
                     samples: *samples,
                 })
@@ -911,12 +909,19 @@ impl Worker {
             };
             let deadline = tokio::time::Instant::now() + allowance;
             loop {
-                if let Ok(reply) = background.output.pop()
-                    && reply.generation == generation
-                {
-                    let (processed, level) = reply.result?;
-                    self.last_reply_generation = generation;
-                    break (processed, level);
+                match background.output.pop() {
+                    Ok(reply) if reply.generation == generation && reply.seq == expected_seq => {
+                        let (processed, level) = reply.result?;
+                        self.last_reply_generation = generation;
+                        break (processed, level);
+                    }
+                    // Stale reply from a timed-out frame or an old
+                    // generation: discard it instead of returning it
+                    // as this frame's processed audio.
+                    Ok(reply) if reply.generation != generation || reply.seq < expected_seq => {
+                        continue;
+                    }
+                    _ => {}
                 }
                 if !background.alive() {
                     return Err("Voice worker stopped".into());
@@ -1120,24 +1125,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_eq_does_not_recreate_denoiser_or_reset_epoch() {
+    async fn worker_history_accumulates_and_clears_on_reset() {
         let settings = VoiceSettings {
             suppression: omamic_core::protocol::Suppression::Rnnoise,
             ..Default::default()
         };
         let mut worker = Worker::try_new(settings).unwrap();
         worker.process(&mut [0.1; FRAME]).await.unwrap();
-        let next = VoiceSettings {
-            eq_db: [1, 0, 0],
-            ..settings
-        };
-        assert!(worker.can_configure(next));
-        worker.configure(next);
         worker.process(&mut [0.1; FRAME]).await.unwrap();
         assert_eq!(worker.generation, 0);
-        assert_eq!(worker.history().len(), 2);
+        assert_eq!(worker.history.len(), 2);
         worker.reset().unwrap();
-        assert!(worker.history().is_empty());
+        assert!(worker.history.is_empty());
     }
     #[tokio::test]
     async fn replacement_warms_from_history_without_gating_the_stream() {
@@ -1156,7 +1155,7 @@ mod tests {
             });
             old.process(&mut voice).await.unwrap();
         }
-        assert_eq!(old.history().len(), 20);
+        assert_eq!(old.history.len(), 20);
         let previous_level = old.level().unwrap();
         assert!(previous_level.0 > 0.0);
         let settings = VoiceSettings {
@@ -1166,7 +1165,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut next = Worker::warm(settings, old.history(), old.level()).unwrap();
+        let mut next = Worker::warm(settings, old.history.clone(), old.level()).unwrap();
         assert_eq!(next.level().unwrap(), previous_level);
         tokio::task::spawn_blocking(move || drop(old));
         let mut frame = [0.1; FRAME];
@@ -1261,35 +1260,7 @@ mod tests {
             assert_eq!(frame, [n as f32 / 100.0; FRAME]);
         }
         assert!(!worker.disabled);
-        assert_eq!(worker.history().len(), 20);
-    }
-    #[tokio::test]
-    async fn enabling_effects_after_bypass_resets_worker_state() {
-        let settings = VoiceSettings {
-            voice_chain: VoiceChainConfig {
-                auto_leveling: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut worker = Worker::try_new(settings).unwrap();
-        worker.process(&mut [0.02; FRAME]).await.unwrap();
-        assert!(worker.level().is_some());
-        worker.configure(VoiceSettings {
-            voice_chain: VoiceChainConfig {
-                high_pass: false,
-                voice_gate_expander: false,
-                auto_leveling: false,
-            },
-            ..Default::default()
-        });
-        assert!(worker.level().is_none());
-        let generation = worker.generation;
-        worker.process(&mut [0.02; FRAME]).await.unwrap();
-        worker.configure(settings);
-        assert_eq!(worker.generation, generation + 1);
-        worker.process(&mut [0.02; FRAME]).await.unwrap();
-        assert!(worker.level().is_some());
+        assert_eq!(worker.history.len(), 20);
     }
     #[test]
     fn automatic_level_is_bounded_slow_and_does_not_raise_silence() {
@@ -1483,6 +1454,7 @@ mod tests {
             generation: 0,
             applied_generation: 0,
             last_reply_generation: 0,
+            next_seq: 0,
             disabled: true,
             retry_at: Instant::now() + Duration::from_secs(10),
             retry_attempt: 0,
@@ -1497,6 +1469,82 @@ mod tests {
         worker.process(&mut frame).await.unwrap();
         assert_eq!(frame, [0.5; FRAME]);
         assert!(worker.disabled);
-        assert!(!worker.can_configure(settings));
+    }
+
+    #[tokio::test]
+    async fn stale_reply_from_timed_out_frame_is_discarded_not_shifted() {
+        // Distinct sentinels: frame 1's late reply carries 0.25, frame 2's
+        // own reply carries 0.75, and both inputs are dry 0.1. Frame 2
+        // must return exactly its own (generation, seq) reply.
+        let settings = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (input_tx, _input_rx) = rtrb::RingBuffer::<Job>::new(VOICE_RING);
+        let (mut output_tx, output_rx) = rtrb::RingBuffer::<Reply>::new(VOICE_RING);
+        let wake = Wake::try_new().expect("wake");
+        let mut worker = Worker {
+            settings,
+            history: VecDeque::new(),
+            engine: Engine::Background(Background {
+                input: input_tx,
+                output: output_rx,
+                thread: None,
+                wake,
+                desired_generation: Arc::new(AtomicU64::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+            }),
+            generation: 0,
+            applied_generation: 0,
+            last_reply_generation: 0,
+            next_seq: 0,
+            disabled: false,
+            retry_at: Instant::now(),
+            retry_attempt: 0,
+            restarting: None,
+            level: None,
+            last_output: None,
+            transition: false,
+            warmed_at: None,
+            wake_listener: None,
+        };
+
+        // Frame 1: no worker thread answers, so it misses its deadline
+        // and dry-bypasses with backoff, exactly like a timed-out frame.
+        let mut frame1 = [0.1; FRAME];
+        worker.process(&mut frame1).await.unwrap();
+        assert_eq!(frame1, [0.1; FRAME], "frame 1 dry-bypasses");
+        assert_eq!(worker.next_seq, 1);
+        assert!(worker.disabled, "frame 1 timeout disables with backoff");
+
+        // Frame 1's reply lands late, ahead of frame 2's own reply.
+        worker.disabled = false;
+        worker.retry_at = Instant::now();
+        let generation = worker.generation;
+        output_tx
+            .push(Reply {
+                generation,
+                seq: 1,
+                result: Ok(([0.25; FRAME], Level::new(true))),
+            })
+            .expect("stale reply queued");
+        output_tx
+            .push(Reply {
+                generation,
+                seq: 2,
+                result: Ok(([0.75; FRAME], Level::new(true))),
+            })
+            .expect("fresh reply queued");
+
+        let mut frame2 = [0.1; FRAME];
+        worker.process(&mut frame2).await.unwrap();
+        assert_eq!(
+            frame2, [0.75; FRAME],
+            "frame 2 must return its own reply, never frame 1 stale 0.25"
+        );
+        assert_eq!(worker.next_seq, 2);
     }
 }

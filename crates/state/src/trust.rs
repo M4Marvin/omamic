@@ -76,7 +76,6 @@ impl TrustStore {
     pub fn from_v2_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         struct V2Trust {
-            #[serde(default)]
             phones: Vec<V2Peer>,
         }
         #[derive(Deserialize)]
@@ -486,5 +485,20 @@ mod tests {
             .unwrap();
         assert_eq!(eighteen.name().as_str(), "Phone 18", "newer duplicate wins");
         assert_eq!(eighteen.last_seen(), UnixSecs(18));
+    }
+
+    #[test]
+    fn v2_trust_rejects_full_identity_json_without_top_level_phones() {
+        // A full legacy Identity object nests phones under "trust"; it has
+        // no top-level "phones" key and must not decode as an empty store.
+        let identity = serde_json::json!({
+            "registry_version": 1,
+            "certificate": [1],
+            "private_key": [2],
+            "trust": {"phones": []},
+            "bind": "127.0.0.1:47165",
+        })
+        .to_string();
+        assert!(TrustStore::from_v2_json(identity.as_bytes()).is_err());
     }
 }

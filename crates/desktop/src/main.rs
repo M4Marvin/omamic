@@ -10,14 +10,11 @@ mod log;
 mod media_pump;
 #[cfg(target_os = "linux")]
 mod notification;
-mod pairing;
 mod persistence;
 mod platform;
 #[cfg(target_os = "linux")]
 mod power;
 mod server;
-mod settings;
-mod stream;
 mod ui_state;
 mod update_check;
 #[cfg(target_os = "windows")]

@@ -1,13 +1,10 @@
 use crate::coordinator::CoordinatorHandle;
 use crate::identity;
 use crate::log::warning;
-use crate::pairing::Hub;
-use omamic_core::session::{SavedPeer as LegacySavedPeer, Trust};
+use crate::persistence::DesktopStore;
 use omamic_state::trust::{SavedPeer as StateSavedPeer, TrustStore};
-use omamic_state::types::{CertDer, DisplayName, UnixSecs};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -35,34 +32,16 @@ struct Device {
     last_seen: u64,
 }
 
-impl From<&LegacySavedPeer> for Device {
-    fn from(phone: &LegacySavedPeer) -> Self {
-        Self {
-            id: crate::pairing::phone_id(&phone.certificate),
-            name: phone.name.clone(),
-            last_seen: phone.last_seen,
-        }
-    }
-}
-
-/// `query` is a phone's name or the ID printed by `omamic devices`.
-fn find<'a>(trust: &'a Trust, query: &str) -> std::result::Result<&'a LegacySavedPeer, String> {
-    let matches: Vec<_> = trust
-        .phones
-        .iter()
-        .filter(|phone| phone.name == query || Device::from(*phone).id == query)
-        .collect();
-    match matches.as_slice() {
-        [] => Err(format!("no paired phone matches \u{201c}{query}\u{201d}")),
-        [phone] => Ok(phone),
-        _ => Err("several phones have that name; use the ID from `omamic devices`".into()),
-    }
+/// The short ID `omamic devices` prints for a phone: the first eight
+/// hex chars of its certificate fingerprint.
+fn phone_id(cert: &[u8]) -> String {
+    omamic_core::session::fingerprint(cert).to_string()[..8].to_owned()
 }
 
 impl From<&StateSavedPeer> for Device {
     fn from(phone: &StateSavedPeer) -> Self {
         Self {
-            id: crate::pairing::phone_id(phone.certificate().as_bytes()),
+            id: phone_id(phone.certificate().as_bytes()),
             name: phone.name().to_string(),
             last_seen: phone.last_seen().0,
         }
@@ -155,41 +134,26 @@ pub fn daemon_running() -> bool {
     connect().is_ok_and(|stream| stream.is_some())
 }
 
-/// Loads the offline trust store: the v3 file through
-/// `persistence::load_trust` (which migrates a top-level v2 phones list),
-/// falling back to the legacy Identity file, whose phones nest under
-/// "trust" where load_trust's migration cannot see them. The fallback
-/// only supplies phones when the v3 load found none, so a v3 file always
-/// wins on machines the new daemon has already written.
-fn load_saved_trust(path: &std::path::Path) -> Result<TrustStore> {
-    let trust: TrustStore = crate::persistence::load_trust(path)?;
-    if !trust.is_empty() || !path.exists() {
-        return Ok(trust);
-    }
-    let Ok(identity) = identity::load_or_create(path) else {
-        return Ok(trust);
-    };
-    let phones: Vec<StateSavedPeer> = identity
-        .trust
-        .phones
-        .iter()
-        .filter_map(|phone| {
-            let cert = CertDer::new(phone.certificate.clone())?;
-            let name = DisplayName::new(phone.name.clone())
-                .unwrap_or_else(|| DisplayName::new("Phone").expect("valid fallback name"));
-            Some(StateSavedPeer::new(cert, name, UnixSecs(phone.last_seen)))
-        })
-        .collect();
-    Ok(TrustStore::from_persisted(phones).unwrap_or_default())
+/// Loads the offline trust store exclusively through DesktopStore:
+/// trust.json (v3, then v2 migration) wins, otherwise the phones
+/// nested in identity.json migrate read-only. Any failure other than
+/// NotFound propagates; there is no fail-open empty fallback.
+fn saved_at(dir: &std::path::Path) -> Result<TrustStore> {
+    DesktopStore::open(dir.to_path_buf())
+        .load_trust()
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
 }
 
 fn saved() -> Result<TrustStore> {
-    let path = identity::directory()?.join("identity.json");
-    load_saved_trust(&path)
+    saved_at(&identity::directory()?)
 }
 
 fn forget_saved(query: &str) -> Result<String> {
-    change_saved(|trust| {
+    forget_saved_at(&identity::directory()?, query)
+}
+
+fn forget_saved_at(dir: &std::path::Path, query: &str) -> Result<String> {
+    change_saved_at(dir, |trust| {
         let phone = find_state(trust, query)
             .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
         let (certificate, name) = (phone.certificate().clone(), phone.name().to_string());
@@ -199,7 +163,11 @@ fn forget_saved(query: &str) -> Result<String> {
 }
 
 fn forget_all_saved() -> Result<Vec<String>> {
-    change_saved(|trust| {
+    forget_all_saved_at(&identity::directory()?)
+}
+
+fn forget_all_saved_at(dir: &std::path::Path) -> Result<Vec<String>> {
+    change_saved_at(dir, |trust| {
         let names: Vec<String> = trust
             .phones()
             .iter()
@@ -211,21 +179,23 @@ fn forget_all_saved() -> Result<Vec<String>> {
 }
 
 /// Only safe when no daemon answered: the daemon keeps the registry in memory.
-/// Without saved phones, `change` sees an empty registry and nothing is written.
-/// Loads the v3 trust store (migrating a legacy v2 file) and saves it back
-/// atomically, mirroring the persistence actor's single-writer file shape.
-fn change_saved<T>(change: impl FnOnce(&mut TrustStore) -> Result<T>) -> Result<T> {
-    let directory = identity::directory()?;
-    let path = directory.join("identity.json");
-    if !path.exists() {
-        return change(&mut TrustStore::new());
-    }
-    let _lock = identity::agent_lock(&directory)?.ok_or("omamic is starting; try again shortly")?;
-    let mut trust = load_saved_trust(&path)?;
+/// Loads through DesktopStore and saves back ONLY via write_trust, which
+/// writes trust.json and can never touch identity.json. Load and write
+/// errors propagate cleanly (fail closed) instead of being swallowed.
+fn change_saved_at<T>(
+    directory: &std::path::Path,
+    change: impl FnOnce(&mut TrustStore) -> Result<T>,
+) -> Result<T> {
+    crate::platform::create_directory(directory)?;
+    let _lock = identity::agent_lock(directory)?.ok_or("omamic is starting; try again shortly")?;
+    let store = DesktopStore::open(directory.to_path_buf());
+    let mut trust = store
+        .load_trust()
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
     let changed = change(&mut trust)?;
-    let bytes = serde_json::to_vec(&trust)?;
-    crate::platform::write_atomic(&path, &bytes)?;
-    crate::platform::sync_parent(path.parent().unwrap_or(path.as_path()))?;
+    store
+        .write_trust(&trust)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
     Ok(changed)
 }
 
@@ -240,45 +210,6 @@ fn ask(request: &Request) -> Result<Option<Response>> {
     let mut line = String::new();
     io::BufReader::new(&stream).read_line(&mut line)?;
     Ok(Some(serde_json::from_str(&line)?))
-}
-
-async fn handle<S: AsyncRead + AsyncWrite>(stream: S, hub: &Arc<Hub>) -> io::Result<()> {
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut line = String::new();
-    tokio::io::BufReader::new(reader.take(4096))
-        .read_line(&mut line)
-        .await?;
-    let response = match serde_json::from_str(&line) {
-        Ok(Request::Devices) => {
-            Response::Devices(hub.trust().phones.iter().map(Device::from).collect())
-        }
-        Ok(Request::Forget(query)) => {
-            let found = find(&hub.trust(), &query).map(|p| (p.certificate.clone(), p.name.clone()));
-            match found {
-                Ok((certificate, name)) => match hub.forget(&certificate).await {
-                    Ok(()) => Response::Forgot(name),
-                    Err(error) => Response::Error(error.to_string()),
-                },
-                Err(error) => Response::Error(error),
-            }
-        }
-        Ok(Request::ForgetAll) => match hub.forget_all().await {
-            Ok(names) => Response::ForgotAll(names),
-            Err(error) => Response::Error(error.to_string()),
-        },
-        Err(_) => Response::Error("invalid request".into()),
-    };
-    let mut bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.shutdown().await
-}
-
-fn spawn_handler<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, hub: &Arc<Hub>) {
-    let hub = hub.clone();
-    tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle(stream, &hub)).await;
-    });
 }
 
 async fn handle_coordinator<S: AsyncRead + AsyncWrite>(
@@ -355,32 +286,9 @@ fn connect() -> Result<Option<std::os::unix::net::UnixStream>> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn serve(hub: Arc<Hub>) -> Result<()> {
+pub async fn serve(coordinator: CoordinatorHandle) -> Result<()> {
     let path = socket_path()?;
-    crate::platform::create_directory(path.parent().ok_or("socket directory")?)?;
-    // The agent lock is held, so a socket left here belongs to a dead daemon.
-    let _ = std::fs::remove_file(&path);
-    let listener = tokio::net::UnixListener::bind(&path)?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let user = unsafe { libc::getuid() };
-    loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(error) => {
-                warning!("devices socket: {error}");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        if stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
-            spawn_handler(stream, &hub);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub async fn serve_with_coordinator(coordinator: CoordinatorHandle) -> Result<()> {
-    serve_coordinator_at(socket_path()?, coordinator).await
+    serve_coordinator_at(path, coordinator).await
 }
 
 #[cfg(target_os = "linux")]
@@ -602,30 +510,8 @@ impl Drop for Descriptor {
     }
 }
 
-/// Creating the first instance fails if another process already holds the
-/// name, so nobody can stand in for the daemon.
 #[cfg(windows)]
-pub async fn serve(hub: Arc<Hub>) -> Result<()> {
-    let user = User::current()?;
-    let descriptor = Descriptor::private_to(&user)?;
-    let name = user.pipe();
-    let mut server = descriptor.create(&name, true)?;
-    loop {
-        let connected = server.connect().await;
-        let next = descriptor.create(&name, false)?;
-        let client = std::mem::replace(&mut server, next);
-        match connected {
-            Ok(()) => spawn_handler(client, &hub),
-            Err(error) => {
-                warning!("devices pipe: {error}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-pub async fn serve_with_coordinator(coordinator: CoordinatorHandle) -> Result<()> {
+pub async fn serve(coordinator: CoordinatorHandle) -> Result<()> {
     let user = User::current()?;
     let descriptor = Descriptor::private_to(&user)?;
     let name = user.pipe();
@@ -675,10 +561,11 @@ mod tests {
     use crate::ui_state::UiState;
     use omamic_state::desktop::{DesktopConfig, DesktopEvent};
     use omamic_state::types::{
-        CertDer, ConnId, DisplayName, EndpointList, EndpointText, Fingerprint, OpId, PlatformText,
-        Route, Suppression, SuppressionList, UnixSecs, VoiceRuntime, VoiceSettings,
+        CertDer, ConnId, DisplayName, EndpointList, EndpointText, OpId, PlatformText, Route,
+        Suppression, SuppressionList, UnixSecs, VoiceRuntime, VoiceSettings,
     };
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc;
 
@@ -692,6 +579,7 @@ mod tests {
             tx: &mpsc::UnboundedSender<CoordinatorInput>,
             op: OpId,
             _voice: VoiceSettings,
+            _epoch: omamic_state::types::Epoch,
         ) {
             let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerReady {
                 op,
@@ -727,6 +615,7 @@ mod tests {
 
         fn attach_session_hardware(
             &self,
+            _tx: &mpsc::UnboundedSender<CoordinatorInput>,
             _conn: ConnId,
             _session_op: OpId,
             _quinn_conn: quinn::Connection,
@@ -750,7 +639,7 @@ mod tests {
             op: OpId,
             _code: String,
             _name: DisplayName,
-            _replaces: Option<Fingerprint>,
+            _replaces: Option<(String, u64)>,
         ) {
             let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::HumanApproved {
                 op,
@@ -770,6 +659,8 @@ mod tests {
         }
 
         fn refresh_discovery(&self, _pairing_uri: Option<String>) {}
+
+        fn on_power_resume(&self) {}
     }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -823,14 +714,12 @@ mod tests {
             persisted: Default::default(),
         };
         let trust = TrustStore::from_persisted(phones).expect("trust store");
-        let settings_path = dir.join("settings.json");
-        let trust_path = dir.join("identity.json");
         let runtime: Arc<dyn CoordinatorRuntime> = Arc::new(NullRuntime);
         spawn_coordinator(
             config,
             trust,
             UiState::new(true),
-            |tx| PersistenceHandle::spawn(settings_path, trust_path, tx),
+            |tx| PersistenceHandle::spawn(DesktopStore::open(dir.to_path_buf()), tx),
             runtime,
         )
     }
@@ -862,6 +751,7 @@ mod tests {
         let phone_b = peer("Phone");
         let tablet = peer("Tablet");
         let phone_a_id = Device::from(&phone_a).id;
+        let phone_b_id = Device::from(&phone_b).id;
         let (handle, task) = test_coordinator(&dir, vec![phone_a, phone_b, tablet]);
         let socket = dir.join("omamic.sock");
         let serve_task = tokio::spawn({
@@ -916,7 +806,14 @@ mod tests {
             _ => panic!("expected Forgot(Phone) by ID"),
         }
         match ask_at(&socket, &Request::Devices).await {
-            Response::Devices(devices) => assert_eq!(devices.len(), 1),
+            Response::Devices(devices) => {
+                assert_eq!(devices.len(), 1);
+                assert_eq!(
+                    devices[0].id, phone_b_id,
+                    "the other duplicate-named phone must survive"
+                );
+                assert_eq!(devices[0].name, "Phone");
+            }
             _ => panic!("expected one remaining device"),
         }
         match ask_at(&socket, &Request::ForgetAll).await {
@@ -939,7 +836,7 @@ mod tests {
         let (cert_a, _) = identity();
         let (cert_b, _) = identity();
         let (cert_c, _) = identity();
-        let path = dir.join("identity.json");
+        let path = dir.join("trust.json");
         let v2 = serde_json::json!({
             "phones": [
                 {"certificate": cert_a, "name": "Phone", "last_seen": 5},
@@ -948,8 +845,9 @@ mod tests {
             ]
         });
         std::fs::write(&path, serde_json::to_vec(&v2).expect("v2 json")).expect("write v2 trust");
-        // load_trust migrates the legacy v2 shape into the v3 store.
-        let trust = crate::persistence::load_trust(&path).expect("v2 trust migrates to v3 store");
+        // DesktopStore migrates the legacy v2 shape into the v3 store.
+        let store = DesktopStore::open(dir.clone());
+        let trust = store.load_trust().expect("v2 trust migrates to v3 store");
         assert_eq!(trust.phones().len(), 3);
         let ambiguous = find_state(&trust, "Phone").expect_err("ambiguous name must fail");
         assert!(ambiguous.contains("several"), "{ambiguous}");
@@ -968,12 +866,59 @@ mod tests {
                 .certificate(),
             first.certificate()
         );
-        // Saving through write_atomic persists the v3 store for the next load.
+        // Saving through DesktopStore persists the v3 store for the next load.
         let next = trust.forget(first.certificate());
-        let bytes = serde_json::to_vec(&next).expect("v3 json");
-        crate::platform::write_atomic(&path, &bytes).expect("atomic save");
-        let reloaded = crate::persistence::load_trust(&path).expect("v3 trust loads");
+        store.write_trust(&next).expect("v3 save");
+        let reloaded = store.load_trust().expect("v3 trust loads");
         assert_eq!(reloaded.phones().len(), 2);
+        assert!(!reloaded.contains(first.certificate()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_forget_preserves_legacy_identity_json_keypair_and_writes_trust_json() {
+        let dir = scratch("offline-identity");
+        let (cert_a, _) = identity();
+        let (cert_b, _) = identity();
+        let mut legacy = omamic_core::session::Trust::default();
+        legacy = legacy
+            .approve(&cert_a, "Kitchen", 5, None)
+            .expect("seed kitchen phone");
+        legacy = legacy
+            .approve(&cert_b, "Desk", 6, None)
+            .expect("seed desk phone");
+        let identity = crate::identity::Identity {
+            registry_version: 1,
+            certificate: vec![1],
+            private_key: vec![2],
+            bind: "127.0.0.1:47165".parse().expect("bind"),
+            trust: legacy,
+        };
+        let identity_path = dir.join("identity.json");
+        crate::identity::save(&identity_path, &identity).expect("seed identity");
+        let before = std::fs::read(&identity_path).expect("read identity");
+
+        let forgotten = forget_saved_at(&dir, "Kitchen").expect("offline forget by name");
+        assert_eq!(forgotten, "Kitchen");
+
+        let after = std::fs::read(&identity_path).expect("re-read identity");
+        assert_eq!(after, before, "identity.json bytes must be unchanged");
+        let plain = crate::platform::unprotect(&after).expect("unprotect identity");
+        let parsed: crate::identity::Identity =
+            serde_json::from_slice(&plain).expect("identity still parses as Identity");
+        assert_eq!(parsed.certificate, vec![1], "keypair preserved");
+        assert_eq!(parsed.private_key, vec![2], "keypair preserved");
+        assert!(parsed.trust.contains(&cert_b), "identity trust untouched");
+        assert!(parsed.trust.contains(&cert_a), "identity trust untouched");
+
+        let store = DesktopStore::open(dir.clone());
+        let trust = store.load_trust().expect("trust.json loads");
+        assert_eq!(trust.len(), 1, "only the remaining peer is persisted");
+        assert_eq!(
+            trust.phones()[0].certificate().as_bytes(),
+            cert_b.as_slice()
+        );
+        assert_eq!(trust.phones()[0].name().as_str(), "Desk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

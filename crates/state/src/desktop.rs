@@ -38,6 +38,10 @@ pub const REVEAL_WINDOW_MS: u64 = 10_000;
 /// the phone RPC timeout (5_000 ms) so a waiting Acquire gets Busy
 /// cleanly before the phone's RPC deadline fires.
 pub const HANDOVER_TIMEOUT_MS: u64 = 3_000;
+/// Trust persistence deadline: on expiry the rename may still land, so
+/// the core fails closed (storage-durability-uncertain) instead of
+/// rolling `PersistingTrust` back to `Idle`.
+pub const PERSIST_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Clone)]
 pub struct DesktopConfig {
@@ -231,6 +235,7 @@ pub enum PairingSlot {
         confirm_req: ReqId,
         next_trust: TrustStore,
         trust_gen: u64,
+        deadline: MonoMs,
     },
 }
 
@@ -384,6 +389,7 @@ pub enum DesktopEffect {
     ReleaseAudioHardware {
         session_op: OpId,
     },
+    ResumeNetworkAndAudio,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -432,6 +438,7 @@ pub struct DesktopCore {
     rate_global: VecDeque<MonoMs>,
     rate_by_source: BTreeMap<PeerSourceId, VecDeque<MonoMs>>,
     pending_touch: Option<PendingTouch>,
+    pending_revoke_ops: VecDeque<OpId>,
     next_op: u64,
 }
 
@@ -475,6 +482,7 @@ impl DesktopCore {
             rate_global: VecDeque::new(),
             rate_by_source: BTreeMap::new(),
             pending_touch: None,
+            pending_revoke_ops: VecDeque::new(),
             next_op: 0,
         }
     }
@@ -490,7 +498,14 @@ impl DesktopCore {
         match event {
             DesktopEvent::DeadlineReached => {}
             DesktopEvent::ConnectionOpened { conn, cert, source } => {
-                if !self.failed && self.connections.len() < MAX_CONNECTIONS {
+                if self.connections.len() >= MAX_CONNECTIONS
+                    && !self.connections.contains_key(&conn)
+                {
+                    fx.push(DesktopEffect::CloseConnection {
+                        conn,
+                        code: CloseCode::Ended,
+                    });
+                } else if !self.failed {
                     self.connections.insert(conn, ConnInfo { cert, source });
                 }
             }
@@ -540,6 +555,7 @@ impl DesktopCore {
             DesktopEvent::PowerResumed => {
                 self.push_routes(&mut fx);
                 self.push_status(&mut fx);
+                fx.push(DesktopEffect::ResumeNetworkAndAudio);
             }
             DesktopEvent::HumanApproved { op } => self.human_approved(now, op, &mut fx),
             DesktopEvent::HumanDeclined { op } => self.human_declined(op, &mut fx),
@@ -605,7 +621,8 @@ impl DesktopCore {
 
     pub fn next_deadline(&self) -> Option<MonoMs> {
         let slot_deadline = match &self.slot {
-            PairingSlot::Idle | PairingSlot::PersistingTrust { .. } => None,
+            PairingSlot::Idle => None,
+            PairingSlot::PersistingTrust { deadline, .. } => Some(*deadline),
             PairingSlot::AwaitingNonceGeneration { pending, .. }
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
@@ -651,6 +668,14 @@ impl DesktopCore {
             && now.0 >= qr.expires_at.0
         {
             self.qr = None;
+        }
+        // PersistingTrust watchdog fails closed: the disk rename may
+        // still land after the deadline, so rolling back to Idle (or
+        // telling the phone Cancelled) could resurrect/misreport trust.
+        if matches!(&self.slot, PairingSlot::PersistingTrust { deadline, .. } if now.0 >= deadline.0)
+        {
+            self.storage_failed(fx);
+            return;
         }
         let expired = match &self.slot {
             PairingSlot::Idle | PairingSlot::PersistingTrust { .. } => false,
@@ -866,9 +891,15 @@ impl DesktopCore {
             return;
         };
         let cert = info.cert.clone();
-        if !self.trust.contains(&cert)
-            || self.peers.len() >= MAX_CONNECTIONS && !self.peers.contains_key(&conn)
-        {
+        if !self.trust.contains(&cert) {
+            return;
+        }
+        if self.peers.len() >= MAX_CONNECTIONS && !self.peers.contains_key(&conn) {
+            fx.push(DesktopEffect::CloseConnection {
+                conn,
+                code: CloseCode::Ended,
+            });
+            self.connections.remove(&conn);
             return;
         }
         let name = self
@@ -926,6 +957,11 @@ impl DesktopCore {
             message => {
                 if self.failed || !self.trust.contains(&cert) {
                     self.err(fx, conn, req, Code::Unauthorized);
+                    fx.push(DesktopEffect::CloseConnection {
+                        conn,
+                        code: CloseCode::Ended,
+                    });
+                    self.disconnect(now, conn, fx);
                     return;
                 }
                 self.trusted_message(now, wall, conn, req, message, fx);
@@ -1310,6 +1346,7 @@ impl DesktopCore {
             self.disconnect(now, conn, fx);
         }
         let op = self.next_op();
+        self.pending_revoke_ops.push_back(op);
         fx.push(DesktopEffect::PersistTrust {
             op,
             trust: self.trust.clone(),
@@ -1329,6 +1366,7 @@ impl DesktopCore {
             self.disconnect(now, conn, fx);
         }
         let op = self.next_op();
+        self.pending_revoke_ops.push_back(op);
         fx.push(DesktopEffect::PersistTrust {
             op,
             trust: self.trust.clone(),
@@ -1728,6 +1766,7 @@ impl DesktopCore {
                     confirm_req: req,
                     next_trust,
                     trust_gen: self.trust_gen,
+                    deadline: MonoMs(now.0.saturating_add(PERSIST_TIMEOUT_MS)),
                 };
             }
             Err(_) => {
@@ -1750,6 +1789,15 @@ impl DesktopCore {
     }
 
     fn trust_persisted(&mut self, op: OpId, result: Result<(), Code>, fx: &mut Vec<DesktopEffect>) {
+        if self.pending_revoke_ops.contains(&op) {
+            self.pending_revoke_ops.retain(|&pending| pending != op);
+            if result.is_err() {
+                // The revoked set may not have reached disk: fail closed
+                // instead of letting revoked phones resurrect on restart.
+                self.storage_failed(fx);
+            }
+            return;
+        }
         if let PairingSlot::PersistingTrust {
             pending, trust_gen, ..
         } = &self.slot

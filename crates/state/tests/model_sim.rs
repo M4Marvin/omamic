@@ -3,7 +3,7 @@
 //! virtual clock. Every async completion can be reordered, delayed, or
 //! failed deterministically. The invariant oracle runs after EVERY step.
 use omamic_state::desktop::{
-    DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PeerSourceId,
+    DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PERSIST_TIMEOUT_MS, PeerSourceId,
 };
 use omamic_state::pairing_uri::PairingToken;
 use omamic_state::phone::{
@@ -550,6 +550,7 @@ impl Sim {
                         DesktopEvent::AudioHardwareReleased { session_op },
                     ));
                 }
+                DesktopEffect::ResumeNetworkAndAudio => {}
             }
         }
     }
@@ -2359,11 +2360,11 @@ fn slow_trust_persist_crosses_60s_and_still_commits() {
         sim.desktop.snapshot().pairing_active,
         "PersistingTrust must survive"
     );
-    sim.act(Action::Advance { ms: 2_000 });
+    sim.act(Action::Advance { ms: 1_000 });
     sim.deliver_except(|d| matches!(d, Delivery::ToDesktop(DesktopEvent::TrustPersisted { .. })));
     assert!(
         sim.desktop.snapshot().pairing_active,
-        "persisting trust must never expire on the interaction timer"
+        "persisting trust must survive until PERSIST_TIMEOUT_MS"
     );
     sim.deliver_all();
     assert_eq!(
@@ -3332,4 +3333,122 @@ fn same_cert_reconnect_replaces_stale_self_cleanly() {
         "takeover must bump the lease generation"
     );
     sim.quiescence_oracle();
+}
+
+#[test]
+fn unauthenticated_message_closes_connection_immediately() {
+    let mut sim = Sim::new(3, &[true, true, false], 0);
+    let conn = sim.alloc_conn();
+    sim.conn_phone.insert(conn, 2);
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionOpened {
+            conn,
+            cert: sim.phone_certs[2].clone(),
+            source: PeerSourceId(4242),
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionAuthenticated {
+            conn,
+        }));
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(ReqId::new(4242).unwrap(), ClientMessage::GetState {}),
+        }));
+    sim.deliver_all();
+    assert!(
+        sim.server_log.iter().any(|(phone, record)| {
+            *phone == 2
+                && matches!(
+                    record,
+                    ServerRecord::Reply {
+                        message: ServerReply::Error {
+                            code: Code::Unauthorized
+                        },
+                        ..
+                    }
+                )
+        }),
+        "unauthenticated GetState must get Unauthorized: {:?}",
+        sim.server_log
+    );
+    assert!(
+        sim.close_codes_seen
+            .contains(&CloseCode::Ended.wire_value()),
+        "unauthenticated connection must be closed with Ended"
+    );
+    assert!(
+        !sim.conn_phone.contains_key(&conn),
+        "unauthenticated connection must be dropped"
+    );
+    let replies_before = sim.server_log.len();
+    sim.queue
+        .push_back(Delivery::ToDesktop(DesktopEvent::WireIn {
+            conn,
+            record: ClientRecord::new(ReqId::new(4243).unwrap(), ClientMessage::GetState {}),
+        }));
+    sim.deliver_all();
+    assert_eq!(
+        sim.server_log.len(),
+        replies_before,
+        "dropped connection must stay silent"
+    );
+}
+
+#[test]
+fn persisting_trust_watchdog_fails_closed_via_next_deadline() {
+    let mut sim = Sim::new(3, &[true, true, false], 0);
+    sim.act(Action::PairStart { phone: 2 });
+    for _ in 0..80 {
+        if matches!(
+            sim.phones[2].snapshot().pairing,
+            PairingView::Confirming { .. }
+        ) {
+            break;
+        }
+        assert!(sim.deliver_one(), "pairing queue drained before Confirming");
+    }
+    assert!(matches!(
+        sim.phones[2].snapshot().pairing,
+        PairingView::Confirming { .. }
+    ));
+    sim.act(Action::PairConfirm {
+        phone: 2,
+        accepted: true,
+    });
+    sim.deliver_except(|d| matches!(d, Delivery::ToDesktop(DesktopEvent::TrustPersisted { .. })));
+    assert!(
+        sim.desktop.snapshot().pairing_active,
+        "PersistingTrust must be active while its ack is held"
+    );
+    assert_eq!(
+        sim.desktop.next_deadline(),
+        Some(MonoMs(sim.now_ms + PERSIST_TIMEOUT_MS)),
+        "next_deadline must surface the persist deadline"
+    );
+    sim.act(Action::Advance {
+        ms: PERSIST_TIMEOUT_MS + 1,
+    });
+    sim.deliver_except(|d| matches!(d, Delivery::ToDesktop(DesktopEvent::TrustPersisted { .. })));
+    let snap = sim.desktop.snapshot();
+    assert!(
+        snap.failed,
+        "watchdog expiry must fail closed, not return to Idle"
+    );
+    assert!(!snap.pairing_active, "pairing slot must be gone");
+    assert!(
+        snap.trusted_fingerprints.is_empty(),
+        "in-memory trust must be cleared on fail-closed"
+    );
+    assert!(
+        sim.close_codes_seen
+            .contains(&CloseCode::Storage.wire_value()),
+        "all connections must close with Storage on fail-closed"
+    );
+    sim.deliver_all();
+    assert!(
+        sim.desktop.snapshot().failed,
+        "a late persist ack must not resurrect the core"
+    );
+    assert!(sim.phones[2].snapshot().saved.is_empty());
 }

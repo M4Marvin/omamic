@@ -1,6 +1,6 @@
 use super::mic::{Backoff, Control, render};
 use crate::log::warning;
-use crate::server::{CaptureCommand, CaptureOperation, Demand, Ports};
+use crate::server::{AudioHardware, CaptureCommand, CaptureOperation, Demand};
 use libpulse_binding as pulse;
 use omamic_core::{pcm, protocol::Route, wake::Wake};
 use pulse::context::{Context, FlagSet as ContextFlags, State as ContextState};
@@ -410,12 +410,10 @@ fn serve(
     trusted: Option<bool>,
     stop_wake: &Wake,
 ) -> Result<()> {
-    let saved = crate::settings::load()?;
-    let default_route = Route::Mirror { name: None };
+    let saved = crate::server::load_startup_settings(claim);
     let route = route
-        .or(saved.route.as_ref())
-        .unwrap_or(&default_route)
-        .clone();
+        .cloned()
+        .unwrap_or_else(|| crate::server::core_route(&saved.route));
     let mut server = Server::connect()?;
     let drained = stop_wake.clone();
     let _stop_event = server.mainloop.new_io_event(
@@ -432,7 +430,7 @@ fn serve_connected(
     claim: &crate::server::Claim,
     server: &mut Server,
     route: Route,
-    saved: &crate::settings::Settings,
+    saved: &crate::persistence::LoadedSettings,
     trusted: Option<bool>,
 ) -> Result<()> {
     server.remove_stale()?;
@@ -456,27 +454,28 @@ fn serve_connected(
             let _ = drained.drain();
         }),
     );
-    let ports = Ports {
-        mic: producer,
+    let route_state = crate::server::state_route(&route);
+    let hardware = AudioHardware {
+        rig: crate::media_pump::SessionAudioRig {
+            mic: producer,
+            demand: demand_rx,
+            wake: wake.clone(),
+            reset: control.reset.clone(),
+            capture: opened,
+        },
         mic_available: Arc::new(AtomicBool::new(true)),
-        capture: opened,
-        demand: demand_rx,
-        wake: wake.clone(),
-        reset: control.reset.clone(),
-        label: saved.label_of(&route),
-        route,
+        route: route_state.clone(),
+        label: crate::server::saved_label(saved, &route_state),
         outputs,
-        revision: saved.revision,
-        voice: saved.voice,
         commands: super::CommandSender::Pulse(CommandSender {
             queue,
             wake: commands_wake,
         }),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-        trusted: trusted.unwrap_or(saved.trusted),
+        trusted_override: trusted,
         ui: crate::ui_state::UiState::new(true),
     };
-    let network = crate::server::start(claim, ports, || stop(0))?;
+    let network = crate::server::start(claim, hardware, || stop(0))?;
     let result = pump(
         server,
         &microphone,

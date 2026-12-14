@@ -50,28 +50,45 @@ fn push_mic_samples(ui: &UiState, mic: &mut PcmProducer, slice: &mut [f32]) -> u
     mic.push(slice)
 }
 
+/// Move-owned audio hardware for one leased session: the virtual mic
+/// ring producer, demand consumer, wake handle, reset flag, and capture
+/// route move by value into the pump and back out on shutdown, so two
+/// sessions can never hold the rig at once by construction.
+pub struct SessionAudioRig {
+    pub mic: PcmProducer,
+    pub demand: rtrb::Consumer<Demand>,
+    pub wake: Wake,
+    pub reset: Arc<AtomicBool>,
+    pub capture: Option<CaptureRoute>,
+}
+
 pub enum MediaPumpCmd {
-    StartMic { epoch: Epoch },
+    StartMic {
+        epoch: Epoch,
+    },
     StopMic,
-    StartPlayback { epoch: Epoch },
+    StartPlayback {
+        epoch: Epoch,
+    },
     StopPlayback,
-    InstallVoiceWorker { op: OpId, worker: Option<Worker> },
+    InstallVoiceWorker {
+        op: OpId,
+        worker: Option<Box<Worker>>,
+    },
     RetireVoiceWorker,
     SetCaptureRoute(Option<CaptureRoute>),
-    Shutdown { ack: oneshot::Sender<()> },
+    Shutdown {
+        ack: oneshot::Sender<SessionAudioRig>,
+    },
 }
 
 pub struct MediaPumpArgs {
     pub conn: quinn::Connection,
-    /// Producer end of the virtual microphone ring.
-    pub mic: PcmProducer,
-    /// Demand frames queued by the microphone render callback.
-    pub demand: rtrb::Consumer<Demand>,
-    /// Signalled by the audio callbacks when demand or capture is ready.
-    pub wake: Wake,
-    /// Read by the microphone consumer; set on stop/shutdown so stale
-    /// samples are discarded instead of played.
-    pub reset: Arc<AtomicBool>,
+    /// The session audio hardware, moved in by value.
+    pub rig: SessionAudioRig,
+    /// If the pump task aborts or panics before Shutdown, the Drop guard
+    /// returns the rig here instead of through the shutdown ack.
+    pub rig_return: mpsc::UnboundedSender<SessionAudioRig>,
     pub ui: Arc<UiState>,
     /// Receives capture-fault notifications for DesktopCore.
     pub events: mpsc::UnboundedSender<CoordinatorInput>,
@@ -86,7 +103,7 @@ impl MediaPumpHandle {
     pub fn spawn(args: MediaPumpArgs) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let wake_listener = match WakeListener::try_new(args.wake.clone()) {
+            let wake_listener = match WakeListener::try_new(args.rig.wake.clone()) {
                 Ok(listener) => Some(listener),
                 Err(error) => {
                     warning!("media pump wake listener unavailable: {error}");
@@ -122,7 +139,7 @@ impl MediaPumpHandle {
         self.send(MediaPumpCmd::StopPlayback)
     }
 
-    pub fn install_voice_worker(&self, op: OpId, worker: Option<Worker>) -> bool {
+    pub fn install_voice_worker(&self, op: OpId, worker: Option<Box<Worker>>) -> bool {
         self.send(MediaPumpCmd::InstallVoiceWorker { op, worker })
     }
 
@@ -137,14 +154,25 @@ impl MediaPumpHandle {
     /// Stops all datagram I/O, flushes the reset flag, detaches the voice
     /// worker, and resolves only after the pump task has exited, so no
     /// hardware write can land after the caller releases the session.
-    pub async fn shutdown(mut self) {
-        let (ack, rx) = oneshot::channel();
-        if self.send(MediaPumpCmd::Shutdown { ack }) {
-            let _ = rx.await;
+    /// Aborts the pump task; the Drop guard returns the rig through the
+    /// rig_return channel given at spawn.
+    pub fn abort(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
+    }
+
+    pub async fn shutdown(mut self) -> Option<SessionAudioRig> {
+        let (ack, rx) = oneshot::channel();
+        let rig = if self.send(MediaPumpCmd::Shutdown { ack }) {
+            rx.await.ok()
+        } else {
+            None
+        };
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        rig
     }
 }
 
@@ -175,11 +203,14 @@ impl MicBlock {
 
 struct Pump {
     conn: quinn::Connection,
-    mic: PcmProducer,
-    demand: rtrb::Consumer<Demand>,
-    wake: Wake,
+    // Rig parts live in Options only so Shutdown/Drop can move them out
+    // by value exactly once; while the pump runs they are always Some.
+    mic: Option<PcmProducer>,
+    demand: Option<rtrb::Consumer<Demand>>,
+    wake: Option<Wake>,
     wake_listener: Option<WakeListener>,
     reset: Arc<AtomicBool>,
+    rig_return: Option<mpsc::UnboundedSender<SessionAudioRig>>,
     ui: Arc<UiState>,
     events: mpsc::UnboundedSender<CoordinatorInput>,
     receiver: Option<Receiver>,
@@ -192,6 +223,7 @@ struct Pump {
     mic_block: MicBlock,
     captured: [f32; FRAME * 2],
     captured_frames: usize,
+    last_muted: bool,
     origin: Instant,
     last_demand_at: Option<Instant>,
     last_render_log: Option<Instant>,
@@ -207,32 +239,63 @@ impl Drop for Pump {
         if self.armed {
             self.reset.store(true, Ordering::Release);
             retire(self.voice.take());
+            // Task aborted or panicked before Shutdown: hand the rig
+            // back through the return channel so the caller reclaims
+            // audio hardware ownership instead of leaking it.
+            if let Some(rig) = self.take_rig()
+                && let Some(tx) = self.rig_return.take()
+            {
+                let _ = tx.send(rig);
+            }
             self.armed = false;
         }
     }
 }
 
 impl Pump {
+    /// Moves the rig parts out by value. Parts are present for the
+    /// pump's whole life; they are taken exactly once, by Shutdown or
+    /// by the Drop guard, never both (Shutdown disarms the guard).
+    fn take_rig(&mut self) -> Option<SessionAudioRig> {
+        Some(SessionAudioRig {
+            mic: self.mic.take()?,
+            demand: self.demand.take()?,
+            wake: self.wake.take()?,
+            reset: self.reset.clone(),
+            capture: self.capture.take(),
+        })
+    }
+
     fn new(args: MediaPumpArgs, wake_listener: Option<WakeListener>) -> Self {
+        let last_muted = args.ui.is_muted();
+        let SessionAudioRig {
+            mic,
+            demand,
+            wake,
+            reset,
+            capture,
+        } = args.rig;
         Self {
             conn: args.conn,
-            mic: args.mic,
-            demand: args.demand,
-            wake: args.wake,
+            mic: Some(mic),
+            demand: Some(demand),
+            wake: Some(wake),
             wake_listener,
-            reset: args.reset,
+            reset,
+            rig_return: Some(args.rig_return),
             ui: args.ui,
             events: args.events,
             receiver: None,
             voice: None,
             voice_op: None,
             encoder: None,
-            capture: None,
+            capture,
             sender: MediaSender::default(),
             packet: [0; MAX_DATAGRAM],
             mic_block: MicBlock::default(),
             captured: [0.0; FRAME * 2],
             captured_frames: 0,
+            last_muted,
             origin: Instant::now(),
             last_demand_at: None,
             last_render_log: None,
@@ -249,14 +312,19 @@ impl Pump {
                         Some(MediaPumpCmd::Shutdown { ack }) => {
                             self.receiver = None;
                             self.encoder = None;
-                            self.capture = None;
                             self.mic_block.clear();
                             self.captured_frames = 0;
                             retire(self.voice.take());
                             self.voice_op = None;
                             self.reset.store(true, Ordering::Release);
+                            // Move the rig out and disarm the Drop guard
+                            // before acking: receiving it back proves no
+                            // audio write can happen after the ack.
+                            let rig = self.take_rig();
                             self.armed = false;
-                            let _ = ack.send(());
+                            if let Some(rig) = rig {
+                                let _ = ack.send(rig);
+                            }
                             return;
                         }
                         Some(cmd) => self.command(cmd).await,
@@ -300,6 +368,11 @@ impl Pump {
             MediaPumpCmd::StartMic { epoch } => {
                 self.last_demand_at = None;
                 self.mic_block.clear();
+                if let Some(voice) = &mut self.voice
+                    && let Err(error) = voice.reset()
+                {
+                    warning!("voice reset on mic start failed: {error}");
+                }
                 let config = Config {
                     stream: Stream::Mic,
                     epoch: epoch.get(),
@@ -307,10 +380,12 @@ impl Pump {
                 match tokio::task::spawn_blocking(move || Receiver::try_new(config)).await {
                     Ok(Ok(receiver)) => self.receiver = Some(receiver),
                     Ok(Err(error)) => {
-                        warning!("microphone receiver setup failed: {error}")
+                        warning!("microphone receiver setup failed: {error}");
+                        self.receiver = None;
                     }
                     Err(error) => {
-                        warning!("microphone receiver task failed: {error}")
+                        warning!("microphone receiver task failed: {error}");
+                        self.receiver = None;
                     }
                 }
                 self.reset.store(true, Ordering::Release);
@@ -330,8 +405,14 @@ impl Pump {
                 // Opus allocates native encoder state off the async runtime.
                 match tokio::task::spawn_blocking(move || Encoder::try_new(config)).await {
                     Ok(Ok(encoder)) => self.encoder = Some(encoder),
-                    Ok(Err(error)) => warning!("playback encoder setup failed: {error}"),
-                    Err(error) => warning!("playback encoder task failed: {error}"),
+                    Ok(Err(error)) => {
+                        warning!("playback encoder setup failed: {error}");
+                        self.encoder = None;
+                    }
+                    Err(error) => {
+                        warning!("playback encoder task failed: {error}");
+                        self.encoder = None;
+                    }
                 }
             }
             MediaPumpCmd::StopPlayback => {
@@ -341,7 +422,7 @@ impl Pump {
             MediaPumpCmd::InstallVoiceWorker { op, worker } => {
                 retire(self.voice.take());
                 self.voice_op = worker.is_some().then_some(op);
-                self.voice = worker;
+                self.voice = worker.map(|boxed| *boxed);
             }
             MediaPumpCmd::RetireVoiceWorker => {
                 self.voice_op = None;
@@ -398,7 +479,12 @@ impl Pump {
     }
 
     async fn fill_demand(&mut self) {
-        while let Ok(demand) = self.demand.pop() {
+        while let Ok(demand) = self
+            .demand
+            .as_mut()
+            .expect("rig demand present while pump runs")
+            .pop()
+        {
             if demand.frames > 0 {
                 self.last_demand_at = Some(Instant::now());
             }
@@ -419,16 +505,9 @@ impl Pump {
                 continue;
             }
             let now = demand.at.saturating_duration_since(self.origin);
-            if tokio::time::timeout(
-                Duration::from_millis(40),
-                self.fill_mic(demand.frames, now.as_secs_f64()),
-            )
-            .await
-            .is_err()
-            {
-                warning!("fill_mic timed out; dropped demand");
-                self.mic_block.clear();
-            }
+            // No outer timeout here: Worker::process is the sole owner
+            // of DSP deadlines (20 ms normal / 60 ms first-frame grace).
+            self.fill_mic(demand.frames, now.as_secs_f64()).await;
         }
     }
 
@@ -472,50 +551,59 @@ impl Pump {
                         }
                     }
                 }
-                if let Some(voice) = &mut self.voice {
-                    if receiver.generation() != generation
+                if receiver.generation() != generation {
+                    if let Some(voice) = &mut self.voice
                         && let Err(error) = voice.reset()
                     {
                         warning!("voice reset after receiver generation change failed: {error}");
                     }
-                    let processed = tokio::time::timeout(
-                        Duration::from_millis(40),
-                        voice.process(&mut self.mic_block.samples),
-                    )
-                    .await;
-                    match processed {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            warning!("voice processing failed; dropping mic audio ({error})");
-                            self.mic_block.clear();
-                            return;
-                        }
-                        Err(_) => {
-                            warning!("voice processing timed out; dropping mic audio");
-                            self.mic_block.clear();
-                            return;
-                        }
-                    }
+                    self.mic_block.clear();
+                    // Flush pre-change samples from the virtual mic ring:
+                    // the reset flag makes the mic consumer clear its ring.
+                    self.reset.store(true, Ordering::Release);
+                }
+                if let Some(voice) = &mut self.voice
+                    && let Err(error) = voice.process(&mut self.mic_block.samples).await
+                {
+                    warning!("voice processing failed; dropping mic audio ({error})");
+                    self.mic_block.clear();
+                    return;
                 }
                 self.mic_block.offset = 0;
                 self.mic_block.len = decode;
             }
+            let muted = ui.is_muted();
+            if muted && !self.last_muted {
+                // Flush pre-mute samples so none reach the ring unmuted.
+                self.reset.store(true, Ordering::Release);
+            }
+            self.last_muted = muted;
             let take = remaining
                 .min(self.mic_block.len - self.mic_block.offset)
-                .min(self.mic.free_samples());
+                .min(
+                    self.mic
+                        .as_ref()
+                        .expect("rig mic present while pump runs")
+                        .free_samples(),
+                );
             if take == 0 {
                 break;
             }
             let offset = self.mic_block.offset;
             let slice = &mut self.mic_block.samples[offset..offset + take];
-            if push_mic_samples(&ui, &mut self.mic, slice) > 0 {
+            if push_mic_samples(
+                &ui,
+                self.mic.as_mut().expect("rig mic present while pump runs"),
+                slice,
+            ) > 0
+            {
                 pushed_any = true;
             }
             self.mic_block.offset += take;
             remaining -= take;
         }
-        if pushed_any {
-            self.wake.signal();
+        if pushed_any && let Some(wake) = &self.wake {
+            wake.signal();
         }
     }
 
@@ -664,12 +752,17 @@ mod tests {
         let (mic_producer, _mic_consumer) = pcm::channel();
         let (demand_producer, demand_consumer) = rtrb::RingBuffer::new(8);
         let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let (rig_return_tx, _rig_return_rx) = mpsc::unbounded_channel::<SessionAudioRig>();
         let handle = MediaPumpHandle::spawn(MediaPumpArgs {
             conn: server_conn,
-            mic: mic_producer,
-            demand: demand_consumer,
-            wake: Wake::try_new().expect("wake"),
-            reset: reset.clone(),
+            rig: SessionAudioRig {
+                mic: mic_producer,
+                demand: demand_consumer,
+                wake: Wake::try_new().expect("wake"),
+                reset: reset.clone(),
+                capture: None,
+            },
+            rig_return: rig_return_tx,
             ui: UiState::new(true),
             events: events_tx,
         });
@@ -683,10 +776,14 @@ mod tests {
                 .is_ok(),
             "shutdown queued"
         );
-        tokio::time::timeout(Duration::from_secs(5), ack_rx)
+        let returned_rig = tokio::time::timeout(Duration::from_secs(5), ack_rx)
             .await
             .expect("ack in time")
             .expect("ack sender alive");
+        assert!(
+            Arc::ptr_eq(&returned_rig.reset, &reset),
+            "shutdown returns the rig by value through the ack"
+        );
         // The reset flush is ordered strictly before the ack: when the
         // acknowledgement arrives the loop has already stopped I/O.
         assert!(

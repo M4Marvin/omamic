@@ -12,14 +12,14 @@ use crate::persistence::PersistenceHandle;
 use crate::ui_state::{PowerEvent, UiCommand, UiState};
 use omamic_core::transport::{self, Control};
 use omamic_state::desktop::{
-    DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PeerSourceId,
+    DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, MAX_CONNECTIONS, PeerSourceId,
 };
 use omamic_state::trust::{SavedPeer, TrustStore};
 use omamic_state::types::{
-    CertDer, CloseCode, ConnId, DisplayName, EndpointList, EndpointText, Fingerprint, MonoMs, OpId,
-    PairToken, Route, UnixSecs, VoiceRuntime, VoiceSettings,
+    CertDer, CloseCode, ConnId, DisplayName, EndpointList, EndpointText, Epoch, Fingerprint,
+    MonoMs, OpId, PairToken, Route, Stream, UnixSecs, VoiceSettings,
 };
-use omamic_state::wire::{self, ServerRecord};
+use omamic_state::wire::{self, ClientMessage, ServerRecord};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,7 +50,6 @@ pub enum CoordinatorInput {
         resolved: Option<EndpointText>,
     },
     MicAvailabilityChanged(bool),
-    VoiceRuntimeChanged(VoiceRuntime),
     CaptureFaulted,
     ListTrusted(oneshot::Sender<Vec<SavedPeer>>),
 }
@@ -67,7 +66,13 @@ pub trait CoordinatorRuntime: Send + Sync {
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         voice: VoiceSettings,
+        epoch: Epoch,
     );
+    /// The owning phone started playback with this epoch: the live
+    /// runtime forwards it to the session media pump.
+    fn playback_started(&self, _conn: ConnId, _epoch: Epoch) {}
+    /// The owning phone stopped playback.
+    fn playback_stopped(&self, _conn: ConnId) {}
     /// Prepare a replacement worker for a pending voice change; send
     /// MicWorkerReady/MicWorkerFailed for the same op.
     fn prepare_voice_worker(
@@ -86,6 +91,7 @@ pub trait CoordinatorRuntime: Send + Sync {
     /// transitions the lease to Owned for this session.
     fn attach_session_hardware(
         &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
         conn: ConnId,
         session_op: OpId,
         quinn_conn: quinn::Connection,
@@ -105,7 +111,7 @@ pub trait CoordinatorRuntime: Send + Sync {
         op: OpId,
         code: String,
         name: DisplayName,
-        replaces: Option<Fingerprint>,
+        replaces: Option<(String, u64)>,
     );
     fn cancel_human_approval(&self, op: OpId);
     /// Force-reset the audio hardware after a lost release ack; must also
@@ -126,6 +132,9 @@ pub trait CoordinatorRuntime: Send + Sync {
     }
     /// Re-advertise discovery (QR changed or the machine woke).
     fn refresh_discovery(&self, pairing_uri: Option<String>);
+    /// The machine woke: rebind network listeners, restart discovery,
+    /// and resume audio hardware through this one path.
+    fn on_power_resume(&self);
 }
 
 /// Cloneable handle to the coordinator actor.
@@ -193,16 +202,6 @@ impl CoordinatorHandle {
             .is_ok()
     }
 
-    pub fn on_voice_runtime_changed(&self, runtime: VoiceRuntime) -> bool {
-        self.input_tx
-            .send(CoordinatorInput::VoiceRuntimeChanged(runtime))
-            .is_ok()
-    }
-
-    pub fn on_capture_faulted(&self) -> bool {
-        self.input_tx.send(CoordinatorInput::CaptureFaulted).is_ok()
-    }
-
     /// Graceful teardown: the loop stops accepting, releases active
     /// session hardware, flushes persistence, and closes every QUIC
     /// connection with CloseCode::Ended.
@@ -223,6 +222,9 @@ pub fn spawn(
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let persistence = make_persistence(input_tx.clone());
     let ui_rx = ui.bind_coordinator();
+    let desktop_fingerprint = config.desktop_cert.fingerprint();
+    let desktop_name = DisplayName::new(config.name.as_str())
+        .unwrap_or_else(|| DisplayName::new("Phone").expect("static valid display name"));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handle = CoordinatorHandle {
         input_tx: input_tx.clone(),
@@ -241,6 +243,10 @@ pub fn spawn(
             synced_names: BTreeMap::new(),
             active_session: None,
             workers: BTreeSet::new(),
+            mic_epochs: BTreeMap::new(),
+            playback_epochs: BTreeMap::new(),
+            desktop_fingerprint,
+            desktop_name,
             origin: tokio::time::Instant::now(),
         },
         input_rx,
@@ -252,12 +258,22 @@ pub fn spawn(
 
 struct ConnHandle {
     quinn: quinn::Connection,
-    out_tx: mpsc::Sender<ServerRecord>,
+    out_tx: mpsc::Sender<Outbound>,
     task: JoinHandle<()>,
+}
+
+/// Ordered outbound queue for one connection. Close travels through the
+/// same queue as records so a reply queued just before a close (e.g.
+/// Unauthorized) is written to the stream before the connection closes.
+enum Outbound {
+    Record(ServerRecord),
+    Close(CloseCode),
 }
 
 struct State {
     core: DesktopCore,
+    desktop_fingerprint: Fingerprint,
+    desktop_name: DisplayName,
     trust: TrustStore,
     ui: Arc<UiState>,
     persistence: PersistenceHandle,
@@ -268,6 +284,8 @@ struct State {
     synced_names: BTreeMap<ConnId, String>,
     active_session: Option<OpId>,
     workers: BTreeSet<OpId>,
+    mic_epochs: BTreeMap<ConnId, Epoch>,
+    playback_epochs: BTreeMap<ConnId, Epoch>,
     origin: tokio::time::Instant,
 }
 
@@ -326,7 +344,7 @@ impl State {
             match effect {
                 DesktopEffect::Send { conn, record } => {
                     if let Some(handle) = self.connections.get(&conn)
-                        && handle.out_tx.try_send(record).is_err()
+                        && handle.out_tx.try_send(Outbound::Record(record)).is_err()
                     {
                         // Stalled/full outbound queue: close this one
                         // phone rather than blocking the coordinator.
@@ -341,8 +359,14 @@ impl State {
                 }
                 DesktopEffect::CloseConnection { conn, code } => {
                     if let Some(handle) = self.connections.remove(&conn) {
-                        handle.quinn.close(code.wire_value().into(), b"closed");
-                        handle.task.abort();
+                        // Queue the close behind any pending records
+                        // instead of closing the QUIC connection (or
+                        // aborting the task) before the reply queued
+                        // just ahead of it reaches the stream.
+                        if handle.out_tx.try_send(Outbound::Close(code)).is_err() {
+                            handle.quinn.close(code.wire_value().into(), b"closed");
+                            handle.task.abort();
+                        }
                     }
                 }
                 DesktopEffect::RequestHumanApproval {
@@ -351,6 +375,13 @@ impl State {
                     name,
                     replaces,
                 } => {
+                    let replaces = replaces.and_then(|fingerprint| {
+                        self.trust
+                            .phones()
+                            .iter()
+                            .find(|peer| peer.fingerprint() == fingerprint)
+                            .map(|peer| (peer.name().to_string(), peer.last_seen().0))
+                    });
                     self.runtime
                         .request_human_approval(&self.input_tx, op, code, name, replaces);
                 }
@@ -369,7 +400,11 @@ impl State {
                 }
                 DesktopEffect::SpawnVoiceWorker { op, voice } => {
                     self.workers.insert(op);
-                    self.runtime.spawn_voice_worker(&self.input_tx, op, voice);
+                    let epoch = lease_owner
+                        .and_then(|conn| self.mic_epochs.get(&conn).copied())
+                        .unwrap_or_default();
+                    self.runtime
+                        .spawn_voice_worker(&self.input_tx, op, voice, epoch);
                 }
                 DesktopEffect::PrepareVoiceWorker { op, voice } => {
                     self.workers.insert(op);
@@ -408,6 +443,7 @@ impl State {
                         && let Some(handle) = self.connections.get(&owner)
                     {
                         self.runtime.attach_session_hardware(
+                            &self.input_tx,
                             owner,
                             session_op,
                             handle.quinn.clone(),
@@ -421,21 +457,24 @@ impl State {
                     self.runtime
                         .release_session_hardware(&self.input_tx, session_op, false);
                 }
+                DesktopEffect::ResumeNetworkAndAudio => {
+                    self.runtime.on_power_resume();
+                }
             }
         }
     }
 
     fn handle_ui(&mut self, command: UiCommand) {
         match command {
-            UiCommand::ActivateQr(reply) => {
+            UiCommand::ActivateQr => {
                 let mut bytes = [0u8; 16];
                 if let Err(error) = getrandom::fill(&mut bytes) {
-                    let _ = reply.send(Err(std::io::Error::other(error.to_string())));
+                    warning!("QR token generation failed: {error}");
                     return;
                 }
                 let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                let Some(pair_token) = PairToken::new(token.clone()) else {
-                    let _ = reply.send(Err(std::io::Error::other("invalid QR token")));
+                let Some(pair_token) = PairToken::new(token) else {
+                    warning!("generated QR token was rejected");
                     return;
                 };
                 let expires_at = MonoMs(self.now().0.saturating_add(QR_TTL_MS));
@@ -443,12 +482,31 @@ impl State {
                     token: pair_token,
                     expires_at,
                 });
-                self.ui.apply_qr_token(token.clone());
+                // Project the canonical v3 pairing URI (with token) for
+                // the shell to render as a QR code.
+                let endpoint = self.ui.pairing_endpoint();
+                let uri = endpoint
+                    .as_deref()
+                    .and_then(|e| e.parse::<std::net::SocketAddr>().ok())
+                    .and_then(|addr| match addr {
+                        std::net::SocketAddr::V4(v4) => omamic_state::pairing_uri::PairingUri::new(
+                            *v4.ip(),
+                            v4.port(),
+                            self.desktop_fingerprint,
+                            self.desktop_name.clone(),
+                            Some(omamic_state::pairing_uri::PairingToken::from_bytes(bytes)),
+                        ),
+                        std::net::SocketAddr::V6(_) => None,
+                    })
+                    .map(|uri| uri.format());
+                self.ui.set_pairing_info(uri, endpoint);
+                self.ui.notify_ui();
                 self.runtime.refresh_discovery(self.ui.pairing_uri());
-                let _ = reply.send(Ok(token));
             }
             UiCommand::DeactivateQr => {
                 self.step(DesktopEvent::DeactivateQr);
+                let endpoint = self.ui.pairing_endpoint();
+                self.ui.set_pairing_info(None, endpoint);
                 self.runtime.refresh_discovery(self.ui.pairing_uri());
             }
             UiCommand::ToggleMute => {
@@ -466,8 +524,57 @@ impl State {
 
     fn handle_input(&mut self, input: CoordinatorInput) {
         match input {
-            CoordinatorInput::Desktop(event) => self.step(event),
+            CoordinatorInput::Desktop(event) => {
+                if let DesktopEvent::WireIn { conn, record } = &event {
+                    // The media pump's receiver/encoder configs must use
+                    // the exact epoch the phone announced in its Start
+                    // message (packet headers are epoch-checked), so the
+                    // coordinator records it here and threads it to the
+                    // runtime instead of inventing its own tag.
+                    match &record.message {
+                        ClientMessage::Start {
+                            stream: Stream::Mic,
+                            epoch,
+                        } => {
+                            self.mic_epochs.insert(*conn, *epoch);
+                        }
+                        ClientMessage::Start {
+                            stream: Stream::Playback,
+                            epoch,
+                        } => {
+                            self.playback_epochs.insert(*conn, *epoch);
+                            self.runtime.playback_started(*conn, *epoch);
+                        }
+                        ClientMessage::Stop {
+                            stream: Stream::Mic,
+                        } => {
+                            self.mic_epochs.remove(conn);
+                        }
+                        ClientMessage::Stop {
+                            stream: Stream::Playback,
+                        } => {
+                            self.playback_epochs.remove(conn);
+                            self.runtime.playback_stopped(*conn);
+                        }
+                        _ => {}
+                    }
+                }
+                if let DesktopEvent::Disconnected { conn } = event
+                    && let Some(handle) = self.connections.remove(&conn)
+                {
+                    handle.task.abort();
+                }
+                if let DesktopEvent::Disconnected { conn } = &event {
+                    self.mic_epochs.remove(conn);
+                    self.playback_epochs.remove(conn);
+                }
+                self.step(event);
+            }
             CoordinatorInput::NewConnection { conn, source } => {
+                if self.connections.len() >= MAX_CONNECTIONS {
+                    conn.close(CloseCode::Ended.wire_value().into(), b"max connections");
+                    return;
+                }
                 let conn_id = ConnId(self.next_conn);
                 self.next_conn = self.next_conn.saturating_add(1).max(1);
                 if let Ok(rtt) = u32::try_from(conn.rtt().as_millis()) {
@@ -536,9 +643,6 @@ impl State {
             CoordinatorInput::MicAvailabilityChanged(available) => {
                 self.step(DesktopEvent::MicAvailabilityChanged(available));
             }
-            CoordinatorInput::VoiceRuntimeChanged(runtime) => {
-                self.step(DesktopEvent::VoiceRuntimeChanged(runtime));
-            }
             CoordinatorInput::CaptureFaulted => self.step(DesktopEvent::CaptureFaulted),
             CoordinatorInput::ListTrusted(reply) => {
                 let _ = reply.send(self.trust.phones().to_vec());
@@ -555,7 +659,9 @@ impl State {
         for op in workers {
             self.runtime.retire_voice_worker(op);
         }
-        self.persistence.flush().await;
+        if let Err(error) = self.persistence.flush().await {
+            warning!("persistence flush failed during shutdown: {error}");
+        }
         for (_, handle) in std::mem::take(&mut self.connections) {
             handle
                 .quinn
@@ -609,6 +715,7 @@ async fn run(
             }
         }
     }
+    drop(ui_rx);
     state.teardown().await;
 }
 
@@ -640,7 +747,7 @@ async fn run_connection(
     conn_id: ConnId,
     conn: quinn::Connection,
     source: PeerSourceId,
-    mut out_rx: mpsc::Receiver<ServerRecord>,
+    mut out_rx: mpsc::Receiver<Outbound>,
     tx: mpsc::UnboundedSender<CoordinatorInput>,
 ) {
     let _guard = DisconnectGuard {
@@ -668,20 +775,65 @@ async fn run_connection(
     let _ = tx.send(CoordinatorInput::Desktop(
         DesktopEvent::ConnectionAuthenticated { conn: conn_id },
     ));
-    let Ok(Ok(streams)) = tokio::time::timeout(WRITE_TIMEOUT, conn.accept_bi()).await else {
+    // One total handshake budget: stream accept plus first frame must
+    // land within 5 s combined, not 5 s each.
+    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let Ok(Ok(streams)) = tokio::time::timeout_at(handshake_deadline, conn.accept_bi()).await
+    else {
         conn.close(CloseCode::Failed.wire_value().into(), b"handshake");
         return;
     };
     let mut control = Control::new(streams);
-    // First-frame handshake deadline: a peer that opens the control
-    // stream but never sends a frame is closed after WRITE_TIMEOUT.
-    let first_frame_deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
-    let mut first_frame = true;
+    let first_payload =
+        match tokio::time::timeout_at(handshake_deadline, control.read_frame()).await {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                conn.close(CloseCode::Failed.wire_value().into(), b"handshake");
+                return;
+            }
+        };
+    match wire::decode_client(&frame_payload(&first_payload)) {
+        Ok(record) => {
+            if tx
+                .send(CoordinatorInput::Desktop(DesktopEvent::WireIn {
+                    conn: conn_id,
+                    record,
+                }))
+                .is_err()
+            {
+                return;
+            }
+        }
+        Err(_) => {
+            conn.close(CloseCode::Failed.wire_value().into(), b"decode");
+            return;
+        }
+    }
     loop {
         tokio::select! {
             biased;
             record = out_rx.recv() => {
-                let Some(record) = record else { break };
+                let Some(outbound) = record else { break };
+                let record = match outbound {
+                    Outbound::Close(code) => {
+                        // quinn::Connection::close discards data the
+                        // driver has not transmitted yet, and the reply
+                        // queued ahead of this close is only buffered in
+                        // the send stream. Finish the stream and wait
+                        // (bounded) for the peer to stop it, so the queued
+                        // record is transmitted before CONNECTION_CLOSE.
+                        let _ = control.send.finish();
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            control.send.stopped(),
+                        )
+                        .await;
+                        conn.close(code.wire_value().into(), b"closed");
+                        break;
+                    }
+                    Outbound::Record(record) => record,
+                };
                 let framed = match wire::encode_server(&record) {
                     Ok(framed) => framed,
                     Err(_) => continue,
@@ -697,7 +849,6 @@ async fn run_connection(
             frame = control.read_frame() => {
                 match frame {
                     Ok(payload) => {
-                        first_frame = false;
                         match wire::decode_client(&frame_payload(&payload)) {
                             Ok(record) => {
                                 if tx.send(CoordinatorInput::Desktop(DesktopEvent::WireIn { conn: conn_id, record })).is_err() {
@@ -713,10 +864,6 @@ async fn run_connection(
                     Err(_) => break,
                 }
             }
-            _ = tokio::time::sleep_until(first_frame_deadline), if first_frame => {
-                conn.close(CloseCode::Failed.wire_value().into(), b"handshake");
-                break;
-            }
             _reason = conn.closed() => break,
         }
     }
@@ -725,11 +872,11 @@ async fn run_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::{PersistenceHandle, load_settings};
+    use crate::persistence::{DesktopStore, PersistenceHandle};
     use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
     use omamic_state::types::{
         Code, EndpointList, Epoch, PersistedSettings, PlatformText, ReqId, Revision, Stream,
-        Suppression, SuppressionList,
+        Suppression, SuppressionList, VoiceRuntime,
     };
     use omamic_state::wire::{
         ClientMessage, ClientRecord, OwnershipState, RunningStreams, ServerReply,
@@ -774,6 +921,7 @@ mod tests {
         released: Vec<OpId>,
         retired: Vec<OpId>,
         refreshes: usize,
+        resumes: usize,
     }
 
     struct FakeRuntime {
@@ -798,6 +946,7 @@ mod tests {
                 released: records.released.clone(),
                 retired: records.retired.clone(),
                 refreshes: records.refreshes,
+                resumes: records.resumes,
             }
         }
     }
@@ -808,6 +957,7 @@ mod tests {
             tx: &mpsc::UnboundedSender<CoordinatorInput>,
             op: OpId,
             _voice: VoiceSettings,
+            _epoch: Epoch,
         ) {
             lock(&self.records).spawned.push(op);
             let tx = tx.clone();
@@ -860,6 +1010,7 @@ mod tests {
 
         fn attach_session_hardware(
             &self,
+            _tx: &mpsc::UnboundedSender<CoordinatorInput>,
             _conn: ConnId,
             session_op: OpId,
             _quinn_conn: quinn::Connection,
@@ -896,7 +1047,7 @@ mod tests {
             op: OpId,
             _code: String,
             _name: DisplayName,
-            _replaces: Option<Fingerprint>,
+            _replaces: Option<(String, u64)>,
         ) {
             let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::HumanApproved {
                 op,
@@ -917,6 +1068,10 @@ mod tests {
 
         fn refresh_discovery(&self, _pairing_uri: Option<String>) {
             lock(&self.records).refreshes += 1;
+        }
+
+        fn on_power_resume(&self) {
+            lock(&self.records).resumes += 1;
         }
     }
 
@@ -993,7 +1148,7 @@ mod tests {
             .expect("server endpoint");
         let server_addr = server_ep.local_addr().expect("server addr");
         let ui = UiState::new(true);
-        ui.set_pairing_info("omamic://pair#v=1".into(), server_addr.to_string());
+        ui.set_pairing_info(None, Some(server_addr.to_string()));
         let trust = TrustStore::from_persisted(trusted_peers).expect("trust store");
         let config = DesktopConfig {
             desktop_cert: CertDer::new(desktop_cert.clone()).expect("desktop cert"),
@@ -1010,13 +1165,12 @@ mod tests {
             .expect("suppression list"),
             persisted,
         };
-        let trust_path = dir.join("identity.json");
         let dyn_runtime: Arc<dyn CoordinatorRuntime> = runtime;
         let (handle, task) = spawn(
             config,
             trust,
             ui.clone(),
-            |tx| PersistenceHandle::spawn(settings_path.clone(), trust_path, tx),
+            |tx| PersistenceHandle::spawn(DesktopStore::open(dir.clone()), tx),
             dyn_runtime,
         );
         let accept_handle = handle.clone();
@@ -1292,9 +1446,30 @@ mod tests {
             harness.ui.connected_phone().as_deref() == Some("Phone B")
         })
         .await;
+        // No wall-clock sleep: the UiState refresh callback is the
+        // deterministic signal that the coordinator projected A's
+        // disconnect (clear_connected_conn notifies refresh listeners).
+        let refreshed = Arc::new(tokio::sync::Notify::new());
+        let refreshes = Arc::new(AtomicU64::new(0));
+        harness.ui.set_refresh_callback({
+            let refreshed = refreshed.clone();
+            let refreshes = refreshes.clone();
+            move || {
+                refreshes.fetch_add(1, Ordering::SeqCst);
+                refreshed.notify_one();
+            }
+        });
+        let baseline = refreshes.load(Ordering::SeqCst);
         phone_a.close(0);
-        // Give the disconnect guard time to reach the coordinator.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while refreshes.load(Ordering::SeqCst) <= baseline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "disconnect of A was never projected to the UI"
+            );
+            let _ = tokio::time::timeout(remaining, refreshed.notified()).await;
+        }
         assert_eq!(
             harness.ui.connected_phone().as_deref(),
             Some("Phone B"),
@@ -1337,10 +1512,16 @@ mod tests {
         // A is deposed immediately (Moved), but B's grant waits on the
         // hardware release gate.
         phone_a.wait_closed(0x20).await;
+        // Deterministic gate, no negative sleep: the runtime records the
+        // hardware release for A being invoked, and an immediate poll
+        // proves B has not been granted yet (the grant waits on the
+        // closed release gate).
+        wait_until("hardware release invoked for A", || {
+            !runtime.snapshot().released.is_empty()
+        })
+        .await;
         assert_eq!(
-            phone_b
-                .try_reply(acquire_id, Duration::from_millis(400))
-                .await,
+            phone_b.try_reply(acquire_id, Duration::ZERO).await,
             None,
             "B must not be granted before hardware release"
         );
@@ -1370,7 +1551,7 @@ mod tests {
         let runtime = FakeRuntime::new(true, true);
         let harness = spawn_harness(
             vec![trusted(&cert_a, "Phone A")],
-            load_settings(&settings_path),
+            DesktopStore::open(dir.clone()).load_settings(),
             settings_path.clone(),
             runtime.clone(),
         )
@@ -1394,7 +1575,7 @@ mod tests {
             .await;
         let (revision, _running) = status_of(&record);
         assert_eq!(revision, Revision(1), "voice commit advances revision");
-        let loaded = load_settings(&settings_path);
+        let loaded = DesktopStore::open(dir.clone()).load_settings();
         assert_eq!(loaded.revision, Revision(1));
         assert_eq!(loaded.voice, voice);
         assert!(
@@ -1570,5 +1751,50 @@ mod tests {
             records.retired.contains(&worker_op),
             "worker retired: {records:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_peer_is_closed_and_pruned_from_connections_map() {
+        let (cert_trusted, key_trusted) = identity();
+        let (cert_bad, key_bad) = identity();
+        let runtime = FakeRuntime::new(true, true);
+        let dir = scratch("unauth");
+        let harness = spawn_harness(
+            vec![trusted(&cert_trusted, "Trusted")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime.clone(),
+        )
+        .await;
+        // More untrusted peers than MAX_CONNECTIONS (16): each must get
+        // Unauthorized, be closed cleanly, and free its slot so the next
+        // peer is answered rather than starved by leaked connections.
+        for _ in 0..20 {
+            let mut peer = TestPhone::connect(&harness, cert_bad.clone(), key_bad.clone()).await;
+            let record = peer.call(ClientMessage::GetState {}).await;
+            match &record {
+                ServerRecord::Reply {
+                    message:
+                        ServerReply::Error {
+                            code: Code::Unauthorized,
+                        },
+                    ..
+                } => {}
+                other => panic!("expected Unauthorized reply, got {other:?}"),
+            }
+            peer.wait_closed(0).await;
+        }
+        // A trusted phone still connects and acquires afterwards.
+        let mut trusted_phone = TestPhone::connect(&harness, cert_trusted, key_trusted).await;
+        let record = trusted_phone
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        assert!(
+            ownership_of(&record).owned_by_self(),
+            "trusted phone acquires after unauthorized flood: {record:?}"
+        );
+        harness.finish().await;
     }
 }

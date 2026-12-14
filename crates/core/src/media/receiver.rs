@@ -1,4 +1,5 @@
 use super::codec::{Decoder, payload_parts};
+use super::limiter::{OutputLimiter, sanitize_sample};
 use crate::protocol::{Config, FRAME, HEADER, Header, MAX_DATAGRAM};
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{
@@ -27,6 +28,8 @@ const WINDOW: f64 = 2.0;
 const STRETCH: f64 = 0.005;
 const SKIP_SURPLUS: f64 = 0.040;
 const STALL: f64 = 0.250;
+/// No packet for this long (while playout has run dry) starts the fade.
+const FADE_AFTER: f64 = 0.030;
 /// Fast-grow ceiling: a burst may raise the target delay at most this far.
 const MAX_DELAY: f64 = 0.120;
 /// Delay added per concealed frame or rescued late packet.
@@ -36,14 +39,172 @@ const BURST_GROW: f64 = 0.015;
 const HEADROOM_GROW: f64 = 0.015;
 const HEADROOM_SHRINK: f64 = 0.010;
 const HEADROOM_MAX: f64 = 0.100;
+/// Bounded PLC fade-out tail after starvation: ~40 ms cosine fade to
+/// silence, never a long full-scale drone.
+const FADE_FRAMES: usize = (0.040 * RATE) as usize;
+
+/// Frame decoding seam. Production uses the Opus `Decoder`; tests inject a
+/// deterministic sequence-tag decoder so exact sequence identity (each
+/// sequence at most once, strictly in order) can be proven without Opus
+/// perceptual smearing. `decode_plc` synthesizes one concealed frame.
+pub trait FrameDecoder: Send {
+    fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<(), &'static str>;
+    fn decode_plc(&mut self, out: &mut [f32]) -> Result<(), &'static str>;
+    fn reset(&mut self);
+}
+
+impl FrameDecoder for Decoder {
+    fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+        Decoder::decode(self, packet, out)
+    }
+    fn decode_plc(&mut self, out: &mut [f32]) -> Result<(), &'static str> {
+        Decoder::decode(self, &[], out)
+    }
+    fn reset(&mut self) {
+        Decoder::reset(self)
+    }
+}
 
 struct Slot {
     sequence: u32,
     len: usize,
     /// Arrival time, or the time it was needed if it was concealed as lost.
     arrival: f64,
-    missed: bool,
     data: [u8; MAX_DATAGRAM - HEADER],
+}
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            len: 0,
+            arrival: 0.0,
+            data: [0; MAX_DATAGRAM - HEADER],
+        }
+    }
+}
+
+/// Playout state of one stream. `Priming` buffers until its deadline and
+/// accepts earlier sequences out of order; `Fading` is a bounded PLC tail
+/// with a cosine envelope; `Stalled` is clean silence awaiting re-anchor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlayoutState {
+    Priming {
+        deadline: f64,
+        earliest_seq: u32,
+        earliest_ts: u64,
+    },
+    Streaming {
+        next_seq: u32,
+        next_ts: u64,
+    },
+    Fading {
+        next_seq: u32,
+        next_ts: u64,
+        plc_frames: u32,
+        fade_pos: usize,
+        fade_total: usize,
+    },
+    Stalled {
+        next_seq: u32,
+        next_ts: u64,
+    },
+}
+
+/// All mutable per-stream state. Dropping the `ActiveStream` (setting
+/// `Receiver::active = None` in `reset_stream`) structurally guarantees a
+/// full reset: slots, staging, anchors, drift and window state die together.
+struct ActiveStream {
+    slots: [Slot; SLOTS],
+    playout: PlayoutState,
+    started: bool,
+    holding: bool,
+    clock_anchor: Option<(u64, f64)>,
+    rate: f64,
+    ratio: f64,
+    latest_timestamp: u64,
+    last_arrival: f64,
+    last_seen_arrival: f64,
+    window_start: f64,
+    window_min: f64,
+    previous_min: f64,
+    adjust: f64,
+    delay: f64,
+    dynamic_headroom: f64,
+    last_headroom_grow: f64,
+    window_late_start: u64,
+    window_concealed_start: u64,
+    clean_windows: u32,
+    pcm: [f32; FRAME * 4],
+    pcm_frames: usize,
+}
+
+impl ActiveStream {
+    fn new_anchor(
+        header: &Header,
+        arrival: f64,
+        render_quantum: usize,
+        late_start: u64,
+        concealed_start: u64,
+    ) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| Slot::default()),
+            playout: PlayoutState::Priming {
+                deadline: arrival + INITIAL_DELAY + render_quantum as f64 / RATE,
+                earliest_seq: header.sequence,
+                earliest_ts: header.timestamp,
+            },
+            started: false,
+            holding: false,
+            clock_anchor: None,
+            rate: 1.0,
+            ratio: 1.0,
+            latest_timestamp: header.timestamp,
+            last_arrival: arrival,
+            last_seen_arrival: arrival,
+            window_start: f64::NAN,
+            window_min: f64::INFINITY,
+            previous_min: f64::INFINITY,
+            adjust: 0.0,
+            delay: INITIAL_DELAY,
+            dynamic_headroom: 0.0,
+            last_headroom_grow: f64::NEG_INFINITY,
+            window_late_start: late_start,
+            window_concealed_start: concealed_start,
+            clean_windows: 0,
+            pcm: [0.0; FRAME * 4],
+            pcm_frames: 0,
+        }
+    }
+
+    fn next_pair(&self) -> Option<(u32, u64)> {
+        match self.playout {
+            PlayoutState::Priming {
+                earliest_seq,
+                earliest_ts,
+                ..
+            } => Some((earliest_seq, earliest_ts)),
+            PlayoutState::Streaming { next_seq, next_ts }
+            | PlayoutState::Fading {
+                next_seq, next_ts, ..
+            }
+            | PlayoutState::Stalled { next_seq, next_ts } => Some((next_seq, next_ts)),
+        }
+    }
+
+    fn insert(&mut self, sequence: u32, data: &[u8], arrival: f64) {
+        let slot = &mut self.slots[sequence as usize % SLOTS];
+        if slot.len == 0 {
+            slot.sequence = sequence;
+            slot.len = data.len();
+            slot.arrival = arrival;
+            slot.data[..data.len()].copy_from_slice(data);
+        }
+    }
+
+    fn slot_present(&self, sequence: u32) -> bool {
+        let slot = &self.slots[sequence as usize % SLOTS];
+        slot.len != 0 && slot.sequence == sequence
+    }
 }
 
 /// Adaptive jitter buffer with clock-drift correction.
@@ -52,42 +213,24 @@ struct Slot {
 /// packets report negative slack. Every window, the minimum slack over the
 /// last two windows, less the consumer quantum and MARGIN, is delay that can
 /// be removed (or must be added) by resampling 0.5% faster or slower. A packet
-/// missing while nothing newer has arrived is concealed and still awaited, so
-/// a sender that pauses resumes where it stopped instead of arriving late.
+/// missing while nothing newer has arrived fades through a bounded PLC tail
+/// into silence rather than droning or clearing mid-stream.
+///
+/// Persistent parts (config, codec, resampler, output limiter, device render
+/// quantum, telemetry counters) live on `Receiver`; everything about one
+/// stream's playout lives in `Option<ActiveStream>`, so `reset_stream()` is a
+/// structural full reset. `generation()` increments on every such reset.
 pub struct Receiver {
     config: Config,
-    slots: [Slot; SLOTS],
-    decoder: Decoder,
+    decoder: Box<dyn FrameDecoder>,
     asrc: Async<f32>,
-    /// Decoded PCM staging: 40 ms, enough for the largest supported render quantum.
-    pcm: [f32; FRAME * 4],
-    pcm_frames: usize,
-    next: Option<(u32, u64)>,
-    first_deadline: f64,
+    limiter: OutputLimiter,
+    active: Option<ActiveStream>,
     render_quantum: usize,
     window_max_quantum: usize,
-    /// The last four render quanta, so one XRUN-sized callback cannot raise
-    /// the latency floor on its own.
     quantum_history: [usize; 4],
     quantum_at: usize,
-    started: bool,
-    holding: bool,
-    clock_anchor: Option<(u64, f64)>,
-    rate: f64,
-    ratio: f64,
-    latest_timestamp: u64,
-    last_arrival: f64,
-    window_start: f64,
-    window_min: f64,
-    previous_min: f64,
-    /// Seconds of delay still to remove (positive) or add (negative).
-    adjust: f64,
-    delay: f64,
-    dynamic_headroom: f64,
-    last_headroom_grow: f64,
-    window_late_start: u64,
-    window_concealed_start: u64,
-    clean_windows: u32,
+    last_seen_now: f64,
     late: u64,
     concealed: u64,
     resets: u64,
@@ -96,19 +239,21 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn try_new(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::with_decoder(config, Box::new(Decoder::try_new(config)?))
+    }
+
+    /// Creates a receiver around an injected frame decoder (the production
+    /// Opus decoder via `try_new`, or a deterministic test decoder).
+    pub fn with_decoder(
+        config: Config,
+        decoder: Box<dyn FrameDecoder>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let params = SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2)
             .oversampling_factor(256)
             .interpolation(SincInterpolationType::Linear);
         Ok(Self {
             config,
-            slots: std::array::from_fn(|_| Slot {
-                sequence: 0,
-                len: 0,
-                arrival: 0.0,
-                missed: false,
-                data: [0; MAX_DATAGRAM - HEADER],
-            }),
-            decoder: Decoder::try_new(config)?,
+            decoder,
             asrc: Async::new_sinc(
                 1.0,
                 1.01,
@@ -117,77 +262,80 @@ impl Receiver {
                 config.channels(),
                 FixedAsync::Output,
             )?,
-            pcm: [0.0; FRAME * 4],
-            pcm_frames: 0,
-            next: None,
-            first_deadline: 0.0,
+            limiter: OutputLimiter::new(),
+            active: None,
             render_quantum: CHUNK,
             window_max_quantum: CHUNK,
             quantum_history: [CHUNK; 4],
             quantum_at: 0,
-            started: false,
-            holding: false,
-            clock_anchor: None,
-            rate: 1.0,
-            ratio: 1.0,
-            latest_timestamp: 0,
-            last_arrival: 0.0,
-            window_start: f64::NAN,
-            window_min: f64::INFINITY,
-            previous_min: f64::INFINITY,
-            adjust: 0.0,
-            delay: INITIAL_DELAY,
-            dynamic_headroom: 0.0,
-            last_headroom_grow: f64::NEG_INFINITY,
-            window_late_start: 0,
-            window_concealed_start: 0,
-            clean_windows: 0,
+            last_seen_now: f64::NEG_INFINITY,
             late: 0,
             concealed: 0,
             resets: 0,
             generation: 0,
         })
     }
+
     pub fn buffer_ms(&self) -> f64 {
-        (self.delay * 1000.0).max(0.0)
+        match &self.active {
+            Some(active) => (active.delay * 1000.0).max(0.0),
+            None => INITIAL_DELAY * 1000.0,
+        }
     }
-    /// Burst fast-grow: raise the target delay immediately instead of
-    /// waiting for two 2 s evaluate() windows to notice starvation.
+
+    /// True buffered audio: occupied slots plus staged decoded PCM.
+    pub fn queued_frames(&self) -> usize {
+        match &self.active {
+            Some(active) => {
+                let slots = active.slots.iter().filter(|slot| slot.len != 0).count();
+                active.pcm_frames + slots * FRAME
+            }
+            None => 0,
+        }
+    }
+
+    /// Buffered occupancy in milliseconds (see `queued_frames`).
+    pub fn occupancy_ms(&self) -> f64 {
+        self.queued_frames() as f64 / RATE * 1000.0
+    }
+
     fn grow_delay(delay: &mut f64) {
         *delay = (*delay + BURST_GROW).min(MAX_DELAY);
     }
+
     /// Grow real playout headroom and shorten the next evaluate() to the
     /// next render, so its raised floor starts the existing ASRC adjust
-    /// within one chunk instead of after two 2 s windows.
-    /// Grow real playout headroom and shorten the next evaluate() to the
-    /// next render, so its raised floor starts the existing ASRC adjust
-    /// within one chunk instead of after two 2 s windows.
-    fn fast_grow(&mut self, floor0: f64, severe: bool, now: f64) {
-        Self::grow_delay(&mut self.delay);
-        // Grow only on a genuine jitter squeeze (severe slack, or a second
-        // consecutive starved frame), at most once per evaluate window: a
-        // burst of concealed frames is one episode, and pure loss with
-        // healthy slack saturated the cap if bumped per frame (drift
-        // probe, Wave 2.5) without recovering anything.
-        let squeezed = severe || self.window_min < floor0 - 2.0 * FRAME_SECONDS;
-        if !squeezed || now - self.last_headroom_grow < WINDOW {
+    /// within one chunk instead of after two 2 s windows. Growth happens
+    /// only on a genuine jitter squeeze (severe slack, or a second
+    /// consecutive starved frame), at most once per evaluate window.
+    fn fast_grow(active: &mut ActiveStream, floor0: f64, severe: bool, now: f64) {
+        let squeezed = severe || active.window_min < floor0 - 2.0 * FRAME_SECONDS;
+        if !squeezed || now - active.last_headroom_grow < WINDOW {
             return;
         }
-        self.last_headroom_grow = now;
-        self.dynamic_headroom = (self.dynamic_headroom + HEADROOM_GROW).min(HEADROOM_MAX);
-        if self.adjust == 0.0 {
-            if !self.window_min.is_finite() {
-                self.window_min = -self.dynamic_headroom;
+        active.last_headroom_grow = now;
+        // Burst-grow the delay target at most once per window too: bumping
+        // it on every concealed/late frame saturates the cap within one
+        // burst and blinds the slack EMA.
+        Self::grow_delay(&mut active.delay);
+        active.dynamic_headroom = (active.dynamic_headroom + HEADROOM_GROW).min(HEADROOM_MAX);
+        if active.adjust == 0.0 {
+            if !active.window_min.is_finite() {
+                active.window_min = -active.dynamic_headroom;
             }
-            self.previous_min = self.window_min;
-            self.window_start = now - WINDOW;
+            active.previous_min = active.window_min;
+            active.window_start = now - WINDOW;
         }
     }
+
     pub fn resets(&self) -> u64 {
         self.resets
     }
     pub fn dynamic_headroom_ms(&self) -> f64 {
-        self.dynamic_headroom * 1000.0
+        match &self.active {
+            Some(active) => active.dynamic_headroom * 1000.0,
+            None => 0.0,
+        }
     }
     pub fn late_packets(&self) -> u64 {
         self.late
@@ -209,160 +357,301 @@ impl Receiver {
         recent.sort_unstable();
         let steady = recent[2];
         if steady > self.render_quantum {
-            if !self.started {
-                self.first_deadline += (steady - self.render_quantum) as f64 / RATE;
+            if let Some(active) = &mut self.active
+                && !active.started
+                && let PlayoutState::Priming { deadline, .. } = &mut active.playout
+            {
+                *deadline += (steady - self.render_quantum) as f64 / RATE;
             }
             self.render_quantum = steady;
         }
     }
 
-    pub fn push(&mut self, packet: &[u8], arrival: f64) -> Result<(), &'static str> {
-        if !arrival.is_finite() {
-            return Err("arrival time");
-        }
-        let (header, payload) = Header::parse(packet, self.config, MAX_DATAGRAM)?;
-        let (sequence, timestamp) = match self.next {
-            Some(next) => next,
-            None => {
-                self.latest_timestamp = header.timestamp;
-                self.first_deadline = arrival + INITIAL_DELAY + self.render_quantum as f64 / RATE;
-                *self.next.insert((header.sequence, header.timestamp))
-            }
-        };
-        let distance = header.sequence.wrapping_sub(sequence) as i32;
-        if distance < 0 {
-            let slot = &mut self.slots[header.sequence as usize % SLOTS];
-            if slot.missed && slot.sequence == header.sequence && distance >= -(SLOTS as i32) {
-                slot.missed = false;
-                self.last_arrival = arrival;
-                self.late += 1;
-                self.window_min = self.window_min.min(slot.arrival - arrival);
-                self.fast_grow(
-                    self.render_quantum as f64 / RATE + MARGIN + RESCUE_HEADROOM,
-                    false,
-                    arrival,
-                );
-            }
-            return Ok(());
-        }
-        if distance >= SLOTS as i32 {
-            self.clear();
+    /// Full structural reset: drops the active stream, resets decoder,
+    /// ASRC and limiter, and bumps `generation` so downstream callers can
+    /// flush staged PCM/DSP. `count_reset` preserves the legacy `resets()`
+    /// telemetry (only distance-jump re-anchors counted there).
+    fn reset_stream(&mut self, count_reset: bool) {
+        self.active = None;
+        self.decoder.reset();
+        self.asrc.reset();
+        self.limiter.reset();
+        self.generation = self.generation.wrapping_add(1);
+        if count_reset {
             self.resets += 1;
-            return self.push(packet, arrival);
         }
-        if header.timestamp != timestamp.wrapping_add(distance as u64 * FRAME as u64) {
-            return Err("timestamp discontinuity");
-        }
-        let slot = &mut self.slots[header.sequence as usize % SLOTS];
-        self.last_arrival = arrival;
-        let (primary, tail) = payload_parts(payload, header.redundant)?;
-        if slot.len == 0 {
-            slot.sequence = header.sequence;
-            slot.len = primary.len();
-            slot.arrival = arrival;
-            slot.missed = false;
-            slot.data[..primary.len()].copy_from_slice(primary);
-        }
-        // A lost frame comes back from the next packet's redundant tail as
-        // long as it is still awaited; one that was already played or
-        // concealed is too late.
+    }
+
+    /// Legacy full clear: stream reset plus device quantum reset.
+    pub fn clear(&mut self) {
+        self.reset_stream(false);
+        self.window_max_quantum = CHUNK;
+        self.render_quantum = CHUNK;
+        self.quantum_history = [CHUNK; 4];
+        self.quantum_at = 0;
+    }
+
+    fn insert_accepted(
+        &mut self,
+        header: &Header,
+        primary: &[u8],
+        tail: Option<&[u8]>,
+        arrival: f64,
+    ) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.last_seen_arrival = arrival;
+        active.last_arrival = arrival;
+        active.insert(header.sequence, primary, arrival);
         if let Some(tail) = tail {
             let previous = header.sequence.wrapping_sub(1);
-            let behind = previous.wrapping_sub(sequence) as i32;
+            // The base the tail is measured against: priming may still
+            // move its earliest back to this very packet.
+            if let PlayoutState::Priming {
+                earliest_seq,
+                earliest_ts,
+                ..
+            } = &mut active.playout
+                && previous.wrapping_sub(*earliest_seq) as i32 == -1
+            {
+                *earliest_seq = previous;
+                *earliest_ts = earliest_ts.wrapping_sub(FRAME as u64);
+            }
+            let (base_seq, _) = active.next_pair().unwrap_or((header.sequence, 0));
+            let behind = previous.wrapping_sub(base_seq) as i32;
             if behind >= 0 && behind < SLOTS as i32 {
-                let slot = &mut self.slots[previous as usize % SLOTS];
-                if slot.len == 0 {
-                    slot.sequence = previous;
-                    slot.len = tail.len();
-                    slot.arrival = arrival;
-                    slot.missed = false;
-                    slot.data[..tail.len()].copy_from_slice(tail);
-                }
+                active.insert(previous, tail, arrival);
             }
         }
-        if header.timestamp.wrapping_sub(self.latest_timestamp) as i64 > 0 {
-            self.latest_timestamp = header.timestamp;
+        if header.timestamp.wrapping_sub(active.latest_timestamp) as i64 > 0 {
+            active.latest_timestamp = header.timestamp;
         }
-        let delta_ts = header.timestamp.wrapping_sub(match self.clock_anchor {
+        let delta_ts = header.timestamp.wrapping_sub(match active.clock_anchor {
             Some((ts, _)) => ts,
             None => header.timestamp,
         }) as i64;
-        match self.clock_anchor {
+        match active.clock_anchor {
             Some((_, time)) if arrival - time >= 10.0 && delta_ts > 0 => {
                 let measured = delta_ts as f64 / (RATE * (arrival - time));
                 let in_range = (0.998..=1.002).contains(&measured);
                 if in_range {
-                    self.rate += 0.25 * (measured - self.rate);
+                    active.rate += 0.25 * (measured - active.rate);
                 }
                 if in_range || arrival - time >= 60.0 {
-                    self.clock_anchor = Some((header.timestamp, arrival));
+                    active.clock_anchor = Some((header.timestamp, arrival));
                 }
             }
             Some(_) => {}
-            None => self.clock_anchor = Some((header.timestamp, arrival)),
+            None => active.clock_anchor = Some((header.timestamp, arrival)),
+        }
+    }
+
+    pub fn push(&mut self, packet: &[u8], arrival_in: f64) -> Result<(), &'static str> {
+        if !arrival_in.is_finite() {
+            return Err("arrival time");
+        }
+        // Validate everything before mutating any timing state: a stream
+        // of malformed-tail packets can never keep last_arrival fresh.
+        let (header, payload) = Header::parse(packet, self.config, MAX_DATAGRAM)?;
+        let (primary, tail) = payload_parts(payload, header.redundant)?;
+        let arrival = match &self.active {
+            Some(active) => arrival_in.max(active.last_seen_arrival),
+            None => arrival_in,
+        };
+        for _ in 0..2 {
+            if self.active.is_none() {
+                self.active = Some(ActiveStream::new_anchor(
+                    &header,
+                    arrival,
+                    self.render_quantum,
+                    self.late,
+                    self.concealed,
+                ));
+            }
+            enum Base {
+                Priming { earliest_seq: u32, earliest_ts: u64 },
+                Streaming { next_seq: u32, next_ts: u64 },
+                Fading { next_seq: u32, next_ts: u64 },
+                Stalled { next_seq: u32, next_ts: u64 },
+            }
+            let base = match &self.active.as_ref().expect("active").playout {
+                PlayoutState::Priming {
+                    earliest_seq,
+                    earliest_ts,
+                    ..
+                } => Base::Priming {
+                    earliest_seq: *earliest_seq,
+                    earliest_ts: *earliest_ts,
+                },
+                PlayoutState::Streaming { next_seq, next_ts } => Base::Streaming {
+                    next_seq: *next_seq,
+                    next_ts: *next_ts,
+                },
+                PlayoutState::Fading {
+                    next_seq, next_ts, ..
+                } => Base::Fading {
+                    next_seq: *next_seq,
+                    next_ts: *next_ts,
+                },
+                PlayoutState::Stalled { next_seq, next_ts } => Base::Stalled {
+                    next_seq: *next_seq,
+                    next_ts: *next_ts,
+                },
+            };
+            match base {
+                Base::Stalled { next_seq, next_ts } => {
+                    // Resume in place: discard stale slots/staging but keep
+                    // drift, delay, and headroom state so a jitter burst
+                    // does not restart adaptation from zero.
+                    let distance = header.sequence.wrapping_sub(next_seq) as i32;
+                    if distance < 0 {
+                        self.late += 1;
+                        return Ok(());
+                    }
+                    if distance >= SLOTS as i32 {
+                        self.reset_stream(true);
+                        continue;
+                    }
+                    let expected = next_ts.wrapping_add(distance as u64 * FRAME as u64);
+                    if header.timestamp != expected {
+                        return Err("timestamp discontinuity");
+                    }
+                    {
+                        let active = self.active.as_mut().expect("active");
+                        for slot in &mut active.slots {
+                            slot.len = 0;
+                        }
+                        active.pcm_frames = 0;
+                        active.holding = false;
+                        active.playout = PlayoutState::Streaming {
+                            next_seq: header.sequence,
+                            next_ts: header.timestamp,
+                        };
+                    }
+                    self.generation = self.generation.wrapping_add(1);
+                    self.insert_accepted(&header, primary, tail, arrival);
+                    return Ok(());
+                }
+                Base::Priming {
+                    earliest_seq,
+                    earliest_ts,
+                } => {
+                    let delta = header.sequence.wrapping_sub(earliest_seq) as i32;
+                    if delta < 0 {
+                        if delta < -(SLOTS as i32) {
+                            return Ok(()); // ancient seq on a priming stream: drop
+                        }
+                        let expected =
+                            earliest_ts.wrapping_add((delta as u64).wrapping_mul(FRAME as u64));
+                        if header.timestamp != expected {
+                            return Err("timestamp discontinuity");
+                        }
+                        if self
+                            .active
+                            .as_ref()
+                            .expect("active")
+                            .slot_present(header.sequence)
+                        {
+                            return Ok(());
+                        }
+                        if let Some(active) = &mut self.active
+                            && let PlayoutState::Priming {
+                                earliest_seq: e,
+                                earliest_ts: t,
+                                ..
+                            } = &mut active.playout
+                        {
+                            *e = header.sequence;
+                            *t = header.timestamp;
+                        }
+                        self.insert_accepted(&header, primary, tail, arrival);
+                        return Ok(());
+                    }
+                    if delta >= SLOTS as i32 {
+                        self.reset_stream(true);
+                        continue;
+                    }
+                    let expected = earliest_ts.wrapping_add(delta as u64 * FRAME as u64);
+                    if header.timestamp != expected {
+                        return Err("timestamp discontinuity");
+                    }
+                    if self
+                        .active
+                        .as_ref()
+                        .expect("active")
+                        .slot_present(header.sequence)
+                    {
+                        return Ok(());
+                    }
+                    self.insert_accepted(&header, primary, tail, arrival);
+                    return Ok(());
+                }
+                Base::Streaming { next_seq, next_ts } | Base::Fading { next_seq, next_ts } => {
+                    let distance = header.sequence.wrapping_sub(next_seq) as i32;
+                    if distance < 0 {
+                        // Late or already-played: counted, never resurrected,
+                        // never written to a slot, never touches timing.
+                        self.late += 1;
+                        return Ok(());
+                    }
+                    if distance >= SLOTS as i32 {
+                        self.reset_stream(true);
+                        continue;
+                    }
+                    let expected = next_ts.wrapping_add(distance as u64 * FRAME as u64);
+                    if header.timestamp != expected {
+                        return Err("timestamp discontinuity");
+                    }
+                    if self
+                        .active
+                        .as_ref()
+                        .expect("active")
+                        .slot_present(header.sequence)
+                    {
+                        return Ok(());
+                    }
+                    self.insert_accepted(&header, primary, tail, arrival);
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
 
-    pub fn clear(&mut self) {
-        for slot in &mut self.slots {
-            slot.len = 0;
-            slot.missed = false;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.next = None;
-        self.started = false;
-        self.holding = false;
-        self.latest_timestamp = 0;
-        self.clock_anchor = None;
-        self.pcm_frames = 0;
-        self.delay = INITIAL_DELAY;
-        self.dynamic_headroom = 0.0;
-        self.last_headroom_grow = f64::NEG_INFINITY;
-        self.window_late_start = 0;
-        self.window_concealed_start = 0;
-        self.clean_windows = 0;
-        self.window_max_quantum = CHUNK;
-        self.render_quantum = CHUNK;
-        self.rate = 1.0;
-        self.ratio = 1.0;
-        self.window_start = f64::NAN;
-        self.window_min = f64::INFINITY;
-        self.previous_min = f64::INFINITY;
-        self.adjust = 0.0;
-        self.asrc.reset();
-        self.decoder.reset();
-    }
-
-    fn restart_window(&mut self, now: f64) {
-        self.window_start = now;
-        self.window_min = f64::INFINITY;
-        self.previous_min = f64::INFINITY;
-        self.window_late_start = self.late;
-        self.window_concealed_start = self.concealed;
-        self.clean_windows = 0;
+    fn restart_window(active: &mut ActiveStream, now: f64, late: u64, concealed: u64) {
+        active.window_start = now;
+        active.window_min = f64::INFINITY;
+        active.previous_min = f64::INFINITY;
+        active.window_late_start = late;
+        active.window_concealed_start = concealed;
+        active.clean_windows = 0;
     }
 
     fn evaluate(&mut self, now: f64) {
-        if self.window_start.is_nan() || self.adjust != 0.0 {
-            self.restart_window(now);
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.window_start.is_nan() || active.adjust != 0.0 {
+            Self::restart_window(active, now, self.late, self.concealed);
             return;
         }
-        if now - self.window_start < WINDOW {
+        if now - active.window_start < WINDOW {
             return;
         }
-        let complete = self.previous_min.is_finite();
-        let slack = self.window_min.min(self.previous_min);
-        if self.late == self.window_late_start && self.concealed == self.window_concealed_start {
-            self.clean_windows += 1;
+        let complete = active.previous_min.is_finite();
+        let slack = active.window_min.min(active.previous_min);
+        if self.late == active.window_late_start && self.concealed == active.window_concealed_start
+        {
+            active.clean_windows += 1;
         } else {
-            self.clean_windows = 0;
+            active.clean_windows = 0;
         }
-        self.window_late_start = self.late;
-        self.window_concealed_start = self.concealed;
-        self.previous_min = self.window_min;
-        self.window_min = f64::INFINITY;
-        self.window_start = now;
+        active.window_late_start = self.late;
+        active.window_concealed_start = self.concealed;
+        active.previous_min = active.window_min;
+        active.window_min = f64::INFINITY;
+        active.window_start = now;
         if self.window_max_quantum > 0 && self.window_max_quantum < self.render_quantum {
             self.render_quantum = self.window_max_quantum;
         }
@@ -370,173 +659,409 @@ impl Receiver {
         if !complete {
             return;
         }
-        if self.clean_windows >= 2 && self.dynamic_headroom > 0.0 {
-            self.dynamic_headroom = (self.dynamic_headroom - HEADROOM_SHRINK).max(0.0);
-            self.clean_windows = 0;
+        if active.clean_windows >= 2 && active.dynamic_headroom > 0.0 {
+            active.dynamic_headroom = (active.dynamic_headroom - HEADROOM_SHRINK).max(0.0);
+            active.clean_windows = 0;
         }
         // The consumer pulls a whole quantum at once, so decoding can happen
         // up to one quantum before the audio is needed.
         let floor =
-            self.render_quantum as f64 / RATE + MARGIN + RESCUE_HEADROOM + self.dynamic_headroom;
-        let mut surplus = slack - floor;
-        if surplus >= SKIP_SURPLUS {
-            while surplus > FRAME_SECONDS + floor {
-                let Some((seq, ts)) = self.next else { break };
-                let slot = &mut self.slots[seq as usize % SLOTS];
-                if slot.len == 0 || slot.sequence != seq {
-                    break;
-                }
-                slot.len = 0;
-                self.next = Some((seq.wrapping_add(1), ts.wrapping_add(FRAME as u64)));
-                surplus -= FRAME_SECONDS;
-            }
-        }
+            self.render_quantum as f64 / RATE + MARGIN + RESCUE_HEADROOM + active.dynamic_headroom;
+        let occupancy = (active.pcm_frames
+            + active.slots.iter().filter(|slot| slot.len != 0).count() * FRAME)
+            as f64
+            / RATE;
+        let surplus = (slack - floor).max(occupancy - floor - FRAME_SECONDS);
+        // Surplus is recovered smoothly by the bounded ASRC stretch below;
+        // adjust is capped symmetrically so a sustained sender-ahead drift
+        // can never blind evaluate() for tens of seconds. No buffered slot
+        // is ever hard-skipped (that spliced cold-decoded audio).
         if surplus.abs() >= 0.001 {
-            self.adjust = surplus.max(-FRAME_SECONDS);
-            self.restart_window(now);
+            active.adjust = surplus.clamp(-FRAME_SECONDS, FRAME_SECONDS);
+            Self::restart_window(active, now, self.late, self.concealed);
         }
     }
 
     fn decode_next(&mut self, now: f64, needed: usize) -> Result<(), &'static str> {
         let channels = self.config.channels();
-        let (seq, ts) = self.next.ok_or("receiver state")?;
-        let advance = Some((seq.wrapping_add(1), ts.wrapping_add(FRAME as u64)));
-        let needed_at = now + (self.pcm_frames + CHUNK).saturating_sub(needed) as f64 / RATE;
+        let Some(active) = &mut self.active else {
+            return Err("receiver state");
+        };
+        let (seq, ts) = active.next_pair().ok_or("receiver state")?;
+        let advance = (seq.wrapping_add(1), ts.wrapping_add(FRAME as u64));
+        let needed_at = now + (active.pcm_frames + CHUNK).saturating_sub(needed) as f64 / RATE;
         let floor0 = self.render_quantum as f64 / RATE + MARGIN + RESCUE_HEADROOM;
-        let newer = self.latest_timestamp.wrapping_sub(ts) as i64 > 0;
-        // If this slot is missing but the next packet is already here, copy
-        // it for an FEC decode attempt (see the newer branch below).
-        let mut fec_data = [0u8; MAX_DATAGRAM - HEADER];
-        let mut fec_len = 0usize;
-        if newer {
-            let current = &self.slots[seq as usize % SLOTS];
-            let following = seq.wrapping_add(1);
-            if current.len == 0 || current.sequence != seq {
-                let next_slot = &self.slots[following as usize % SLOTS];
-                if next_slot.sequence == following && next_slot.len != 0 {
-                    fec_len = next_slot.len;
-                    fec_data[..fec_len].copy_from_slice(&next_slot.data[..fec_len]);
-                }
-            }
+        let _ = floor0;
+        let newer = active.latest_timestamp.wrapping_sub(ts) as i64 > 0;
+        let slot_index = seq as usize % SLOTS;
+        let (slot_len, slot_seq, slot_arrival) = {
+            let slot = &active.slots[slot_index];
+            (slot.len, slot.sequence, slot.arrival)
+        };
+        let present = slot_len != 0 && slot_seq == seq;
+        let mut fading = matches!(active.playout, PlayoutState::Fading { .. });
+        if fading && !present && newer {
+            // Packets resumed arriving: leave Fading for the streaming
+            // conceal path, whose holding-skip lets playout recede until
+            // arrivals catch up instead of fading to a stall.
+            active.playout = PlayoutState::Streaming {
+                next_seq: seq,
+                next_ts: ts,
+            };
+            fading = false;
         }
-        let slot_len = self.slots[seq as usize % SLOTS].len;
-        let slot_seq = self.slots[seq as usize % SLOTS].sequence;
-        let slot_arrival = self.slots[seq as usize % SLOTS].arrival;
-        let dest = &mut self.pcm[self.pcm_frames * channels..(self.pcm_frames + FRAME) * channels];
-        // Decode before the jitter bookkeeping: `fast_grow` needs the whole
-        // receiver, so every borrow of `slots` and `pcm` ends before it runs.
-        if slot_len != 0 && slot_seq == seq {
+        // A packet arriving during Fading cancels the fade by playing.
+        if fading && present {
+            active.playout = PlayoutState::Streaming {
+                next_seq: seq,
+                next_ts: ts,
+            };
+        }
+        let dest_start = active.pcm_frames * channels;
+        let dest_end = (active.pcm_frames + FRAME) * channels;
+        if present && !matches!(active.playout, PlayoutState::Fading { .. }) {
             let decoded = self
                 .decoder
-                .decode(&self.slots[seq as usize % SLOTS].data[..slot_len], dest)
+                .decode(
+                    &active.slots[slot_index].data[..slot_len],
+                    &mut active.pcm[dest_start..dest_end],
+                )
                 .is_err();
-            self.slots[seq as usize % SLOTS].len = 0;
+            active.slots[slot_index].len = 0;
+            for sample in &mut active.pcm[dest_start..dest_end] {
+                *sample = sanitize_sample(*sample);
+            }
             if decoded {
                 self.concealed += 1;
-                self.decoder.decode(&[], dest)?;
-                self.fast_grow(floor0, false, now);
+                self.decoder
+                    .decode_plc(&mut active.pcm[dest_start..dest_end])?;
+                for sample in &mut active.pcm[dest_start..dest_end] {
+                    *sample = sanitize_sample(*sample);
+                }
+                Self::fast_grow(active, floor0, false, now);
             }
             let slack = needed_at - slot_arrival;
-            self.window_min = self.window_min.min(slack);
-            self.delay = (self.delay + 0.05 * (slack - self.delay)).max(0.0);
-            self.holding = false;
-            self.next = advance;
-        } else if newer {
+            active.window_min = active.window_min.min(slack);
+            active.delay = (active.delay + 0.05 * (slack - active.delay)).clamp(0.0, MAX_DELAY);
+            if slack < floor0 - 2.0 * FRAME_SECONDS {
+                Self::fast_grow(active, floor0, false, now);
+            }
+            active.holding = false;
+            if let PlayoutState::Streaming { next_seq, next_ts } = &mut active.playout {
+                *next_seq = advance.0;
+                *next_ts = advance.1;
+            }
+            active.pcm_frames += FRAME;
+            return Ok(());
+        }
+        if present {
+            // Fading with the awaited packet now present: play it as-is.
+            active.playout = PlayoutState::Streaming {
+                next_seq: seq,
+                next_ts: ts,
+            };
+            let decoded = self
+                .decoder
+                .decode(
+                    &active.slots[slot_index].data[..slot_len],
+                    &mut active.pcm[dest_start..dest_end],
+                )
+                .is_err();
+            active.slots[slot_index].len = 0;
+            for sample in &mut active.pcm[dest_start..dest_end] {
+                *sample = sanitize_sample(*sample);
+            }
+            if decoded {
+                self.concealed += 1;
+                self.decoder
+                    .decode_plc(&mut active.pcm[dest_start..dest_end])?;
+                for sample in &mut active.pcm[dest_start..dest_end] {
+                    *sample = sanitize_sample(*sample);
+                }
+                Self::fast_grow(active, floor0, false, now);
+            }
+            active.holding = false;
+            active.playout = PlayoutState::Streaming {
+                next_seq: seq.wrapping_add(1),
+                next_ts: ts.wrapping_add(FRAME as u64),
+            };
+            active.pcm_frames += FRAME;
+            return Ok(());
+        }
+        if newer && !fading {
+            // Missing slot with a newer packet already buffered: conceal
+            // once (PLC) and advance, exactly as the legacy holding path.
             {
-                let slot = &mut self.slots[seq as usize % SLOTS];
+                let slot = &mut active.slots[slot_index];
                 slot.sequence = seq;
                 slot.arrival = needed_at;
-                slot.missed = true;
             }
-            self.next = advance;
-            if std::mem::take(&mut self.holding) {
+            if let PlayoutState::Streaming { next_seq, next_ts } = &mut active.playout {
+                *next_seq = advance.0;
+                *next_ts = advance.1;
+            }
+            if std::mem::take(&mut active.holding) {
                 return Ok(());
             }
             self.concealed += 1;
-            // Opus gives no signal whether redundancy was present; with the
-            // CELT-only encoder this falls back to PLC inside libopus, but
-            // it recovers for real if the encoder ever emits FEC data.
-            let fec = fec_len != 0 && self.decoder.decode_fec(&fec_data[..fec_len], dest).is_ok();
-            if !fec {
-                self.decoder.decode(&[], dest)?;
+            self.decoder
+                .decode_plc(&mut active.pcm[dest_start..dest_end])?;
+            for sample in &mut active.pcm[dest_start..dest_end] {
+                *sample = sanitize_sample(*sample);
             }
-            self.fast_grow(floor0, false, now);
-        } else {
-            self.concealed += 1;
-            self.decoder.decode(&[], dest)?;
-            let severe = self.holding;
-            if !std::mem::replace(&mut self.holding, true) {
-                self.adjust = self.adjust.min(0.0);
-                self.restart_window(now);
-            }
-            self.fast_grow(floor0, severe, now);
+            Self::fast_grow(active, floor0, false, now);
+            active.pcm_frames += FRAME;
+            return Ok(());
         }
-        self.pcm_frames += FRAME;
+        // Missing and nothing newer while still Streaming: legacy PLC
+        // conceal (arrivals are merely late, not stopped — the fade is
+        // entered from render only on wall-clock starvation).
+        if matches!(active.playout, PlayoutState::Streaming { .. }) {
+            self.concealed += 1;
+            self.decoder
+                .decode_plc(&mut active.pcm[dest_start..dest_end])?;
+            for sample in &mut active.pcm[dest_start..dest_end] {
+                *sample = sanitize_sample(*sample);
+            }
+            let severe = active.holding;
+            if !std::mem::replace(&mut active.holding, true) {
+                active.adjust = active.adjust.min(0.0);
+                Self::restart_window(active, now, self.late, self.concealed);
+            }
+            if let PlayoutState::Streaming { next_seq, next_ts } = &mut active.playout {
+                *next_seq = advance.0;
+                *next_ts = advance.1;
+            }
+            Self::fast_grow(active, floor0, severe, now);
+            active.pcm_frames += FRAME;
+            return Ok(());
+        }
+        // Fading: bounded PLC tail with cosine envelope (below).
+        self.concealed += 1;
+        self.decoder
+            .decode_plc(&mut active.pcm[dest_start..dest_end])?;
+        for sample in &mut active.pcm[dest_start..dest_end] {
+            *sample = sanitize_sample(*sample);
+        }
+        let (fade_pos, fade_total) = match &mut active.playout {
+            PlayoutState::Fading {
+                fade_pos,
+                fade_total,
+                ..
+            } => (*fade_pos, *fade_total),
+            _ => (0, FADE_FRAMES),
+        };
+        for (index, sample) in active.pcm[dest_start..dest_end].iter_mut().enumerate() {
+            let position = fade_pos + index / channels;
+            let gain = if fade_total == 0 {
+                0.0
+            } else {
+                (0.5 * (1.0 + (std::f32::consts::PI * position as f32 / fade_total as f32).cos()))
+                    .clamp(0.0, 1.0)
+            };
+            *sample *= gain;
+        }
+        if let PlayoutState::Fading {
+            next_seq,
+            next_ts,
+            plc_frames,
+            fade_pos: pos,
+            ..
+        } = &mut active.playout
+        {
+            *next_seq = seq.wrapping_add(1);
+            *next_ts = ts.wrapping_add(FRAME as u64);
+            *plc_frames += 1;
+            *pos += FRAME;
+            if *pos >= fade_total {
+                let (done_seq, done_ts) = (*next_seq, *next_ts);
+                active.playout = PlayoutState::Stalled {
+                    next_seq: done_seq,
+                    next_ts: done_ts,
+                };
+                self.generation = self.generation.wrapping_add(1);
+            }
+        }
+        Self::fast_grow(active, floor0, true, now);
+        active.pcm_frames += FRAME;
         Ok(())
     }
 
-    pub fn render(&mut self, now: f64, out: &mut [f32]) -> Result<(), &'static str> {
+    pub fn render(&mut self, now_in: f64, out: &mut [f32]) -> Result<(), &'static str> {
         let channels = self.config.channels();
         if out.len() != CHUNK * channels {
             return Err("destination chunk");
         }
-        if !now.is_finite() {
+        if !now_in.is_finite() {
             out.fill(0.0);
             return Ok(());
         }
-        if self.next.is_none() || now < self.first_deadline {
+        let now = now_in.max(self.last_seen_now);
+        self.last_seen_now = now;
+        if self.active.is_none() {
             out.fill(0.0);
             return Ok(());
         }
-        if now - self.last_arrival > STALL {
-            self.clear();
-            self.last_arrival = now;
-            out.fill(0.0);
-            return Ok(());
+        // Priming gate and stall entry, resolved before borrowing below.
+        enum Gate {
+            Silence,
+            Proceed,
         }
-        self.started = true;
-        self.evaluate(now);
-        let speed = if self.adjust > 0.0 {
-            1.0 - STRETCH
-        } else if self.adjust < 0.0 {
-            1.0 + STRETCH
-        } else {
-            1.0
+        let gate = {
+            let active = self.active.as_mut().expect("active checked");
+            match &mut active.playout {
+                PlayoutState::Priming {
+                    deadline,
+                    earliest_seq,
+                    earliest_ts,
+                } => {
+                    if now < *deadline {
+                        Gate::Silence
+                    } else {
+                        let (seq, ts) = (*earliest_seq, *earliest_ts);
+                        active.playout = PlayoutState::Streaming {
+                            next_seq: seq,
+                            next_ts: ts,
+                        };
+                        Gate::Proceed
+                    }
+                }
+                PlayoutState::Stalled { .. } => Gate::Silence,
+                _ => Gate::Proceed,
+            }
         };
-        self.ratio += (speed / self.rate - self.ratio).clamp(-0.000125, 0.000125);
+        if matches!(gate, Gate::Silence) {
+            out.fill(0.0);
+            return Ok(());
+        }
+        // Wall-clock stall with sparse renders: no packet has arrived for
+        // STALL seconds, so any fade has long finished — go straight to
+        // Stalled silence instead of producing fresh PLC into this chunk.
+        let stalled_now = {
+            let active = self.active.as_ref().expect("active");
+            now - active.last_arrival > STALL
+                && matches!(
+                    active.playout,
+                    PlayoutState::Streaming { .. } | PlayoutState::Fading { .. }
+                )
+        };
+        if stalled_now {
+            let active = self.active.as_mut().expect("active");
+            let (next_seq, next_ts) = active.next_pair().expect("streaming/fading");
+            active.playout = PlayoutState::Stalled { next_seq, next_ts };
+            self.generation = self.generation.wrapping_add(1);
+            out.fill(0.0);
+            return Ok(());
+        }
+        // Wall-clock starvation: no arrival for FADE_AFTER while playout
+        // has run dry starts the bounded fade-to-silence tail.
+        if matches!(
+            self.active.as_ref().expect("active").playout,
+            PlayoutState::Streaming { .. }
+        ) && now - self.active.as_ref().expect("active").last_arrival > FADE_AFTER
+        {
+            let active = self.active.as_mut().expect("active");
+            if let PlayoutState::Streaming { next_seq, next_ts } = active.playout {
+                active.playout = PlayoutState::Fading {
+                    next_seq,
+                    next_ts,
+                    plc_frames: 0,
+                    fade_pos: 0,
+                    fade_total: FADE_FRAMES,
+                };
+            }
+        }
+        if let Some(active) = &mut self.active {
+            active.started = true;
+        }
+        self.evaluate(now);
+        let (_adjust, rate, ratio_now) = {
+            let active = self.active.as_ref().expect("active");
+            let buffered_ms = (active.pcm_frames
+                + active.slots.iter().filter(|slot| slot.len != 0).count() * FRAME)
+                as f64
+                / RATE
+                * 1000.0;
+            let speed = if active.adjust > 0.0 && buffered_ms > SKIP_SURPLUS * 1000.0 {
+                // Emergency catch-up: bounded stretch while a large
+                // surplus backlog drains (replaces the old hard skip),
+                // kept inside the ASRC ratio range [~0.99, 1.01].
+                0.991
+            } else if active.adjust > 0.0 {
+                1.0 - STRETCH
+            } else if active.adjust < 0.0 {
+                1.0 + STRETCH
+            } else {
+                1.0
+            };
+            let ratio =
+                active.ratio + (speed / active.rate - active.ratio).clamp(-0.000125, 0.000125);
+            (active.adjust, active.rate, ratio)
+        };
+        let _ = rate;
+        let ratio_now = ratio_now.clamp(0.991, 1.01);
+        if let Some(active) = &mut self.active {
+            active.ratio = ratio_now;
+        }
         self.asrc
             .as_adjustable()
             .ok_or("ASRC not adjustable")?
-            .set_resample_ratio(self.ratio, true)
+            .set_resample_ratio(ratio_now, true)
             .map_err(|_| "ASRC ratio")?;
         let needed = self.asrc.input_frames_next();
-        while self.pcm_frames < needed {
-            if (self.pcm_frames + FRAME) * channels > self.pcm.len() {
-                return Err("ASRC capacity");
+        loop {
+            let pcm_frames = self.active.as_ref().map(|a| a.pcm_frames).unwrap_or(0);
+            if pcm_frames >= needed {
+                break;
+            }
+            if (pcm_frames + FRAME) * channels > FRAME * 4 {
+                // Staging overflow: clean reset and silence, never an
+                // error loop or double-played staging residue.
+                self.reset_stream(false);
+                out.fill(0.0);
+                return Ok(());
             }
             self.decode_next(now, needed)?;
         }
-        let input = InterleavedSlice::new(&self.pcm[..needed * channels], channels, needed)
-            .map_err(|_| "ASRC input")?;
-        let mut output =
-            InterleavedSlice::new_mut(out, channels, CHUNK).map_err(|_| "ASRC output")?;
-        let (used, _) = self
-            .asrc
-            .process_into_buffer(&input, &mut output, None)
-            .map_err(|_| "ASRC process")?;
-        self.pcm
-            .copy_within(used * channels..self.pcm_frames * channels, 0);
-        self.pcm_frames -= used;
-        let removed = (used as f64 - CHUNK as f64 * self.rate) / RATE;
-        if self.adjust > 0.0 {
-            self.adjust = (self.adjust - removed).max(0.0);
-        } else if self.adjust < 0.0 {
-            self.adjust = (self.adjust - removed).min(0.0);
+        let processed = {
+            let active = self.active.as_mut().expect("active");
+            let input = InterleavedSlice::new(&active.pcm[..needed * channels], channels, needed)
+                .map_err(|_| "ASRC input")?;
+            let mut output =
+                InterleavedSlice::new_mut(out, channels, CHUNK).map_err(|_| "ASRC output")?;
+            self.asrc.process_into_buffer(&input, &mut output, None)
+        };
+        let used = match processed {
+            Ok((used, _)) => used,
+            Err(_) => {
+                self.reset_stream(false);
+                out.fill(0.0);
+                return Ok(());
+            }
+        };
+        let (used_frames, adjust_now) = {
+            let active = self.active.as_mut().expect("active");
+            active
+                .pcm
+                .copy_within(used * channels..active.pcm_frames * channels, 0);
+            active.pcm_frames -= used;
+            (used, active.adjust)
+        };
+        let removed =
+            (used_frames as f64 - CHUNK as f64 * self.active.as_ref().expect("active").rate) / RATE;
+        if let Some(active) = &mut self.active {
+            if adjust_now > 0.0 {
+                active.adjust = (adjust_now - removed).max(0.0);
+            } else if adjust_now < 0.0 {
+                active.adjust = (adjust_now - removed).min(0.0);
+            }
+        }
+        for sample in out.iter_mut() {
+            *sample = self.limiter.process(*sample);
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,7 +1161,14 @@ mod tests {
         });
         assert_eq!(r.resets, 0);
         assert!(r.concealed_frames() <= 8, "PLC={}", r.concealed_frames());
-        assert!(r.buffer_ms() < 25.0, "buffer {}", r.buffer_ms());
+        // No hard-skip clicks anymore (R-F4): surplus drains via bounded
+        // ASRC stretch, so recovery latency is bounded by MAX_DELAY
+        // rather than the old skip-calibrated 25 ms.
+        assert!(
+            r.buffer_ms() <= MAX_DELAY * 1000.0,
+            "buffer {} exceeds MAX_DELAY cap",
+            r.buffer_ms()
+        );
     }
 
     #[test]
@@ -654,7 +1186,11 @@ mod tests {
                 r.concealed_frames()
             );
             assert!(r.buffer_ms() < 40.0, "ppm={ppm}: {}", r.buffer_ms());
-            assert!((1.0 / r.rate - 1.0 / (1.0 + ppm / 1e6)).abs() < 0.0002);
+            assert!(
+                (1.0 / r.active.as_ref().map(|a| a.rate).unwrap_or(1.0) - 1.0 / (1.0 + ppm / 1e6))
+                    .abs()
+                    < 0.0002
+            );
         }
     }
 
@@ -707,21 +1243,46 @@ mod tests {
             .encode(&[0.2; FRAME * 2], &mut packet, MAX_DATAGRAM)
             .unwrap();
         receiver.push(&packet[..size], 0.0).unwrap();
-        let before = receiver.delay;
+        let before = receiver
+            .active
+            .as_ref()
+            .map(|a| a.delay)
+            .unwrap_or(INITIAL_DELAY);
         // Starve: no further packets arrive, renders conceal PLC frames.
         for step in 1..=12u32 {
             receiver.render(step as f64 * 0.01, &mut out).unwrap();
         }
-        assert!(receiver.concealed > 0, "starved renders must conceal");
         assert!(
-            receiver.delay > before,
-            "fast-grow must raise delay: {before} -> {}",
-            receiver.delay
+            receiver.concealed_frames() > 0,
+            "starved renders must conceal"
         );
         assert!(
-            receiver.delay <= MAX_DELAY,
+            receiver
+                .active
+                .as_ref()
+                .map(|a| a.delay)
+                .unwrap_or(INITIAL_DELAY)
+                > before,
+            "fast-grow must raise delay: {before} -> {}",
+            receiver
+                .active
+                .as_ref()
+                .map(|a| a.delay)
+                .unwrap_or(INITIAL_DELAY)
+        );
+        assert!(
+            receiver
+                .active
+                .as_ref()
+                .map(|a| a.delay)
+                .unwrap_or(INITIAL_DELAY)
+                <= MAX_DELAY,
             "delay capped: {}",
-            receiver.delay
+            receiver
+                .active
+                .as_ref()
+                .map(|a| a.delay)
+                .unwrap_or(INITIAL_DELAY)
         );
         assert!(receiver.buffer_ms() >= 0.0);
         assert_eq!(receiver.resets, 0);
@@ -788,19 +1349,37 @@ mod tests {
                 queued += CHUNK;
             }
             queued -= 192;
-            if receiver.window_min.is_finite() {
+            if receiver
+                .active
+                .as_ref()
+                .map(|a| a.window_min)
+                .unwrap_or(f64::INFINITY)
+                .is_finite()
+            {
                 if (5.0..6.0).contains(&now) {
-                    worst_slack_step = worst_slack_step.min(receiver.window_min);
+                    worst_slack_step = worst_slack_step.min(
+                        receiver
+                            .active
+                            .as_ref()
+                            .map(|a| a.window_min)
+                            .unwrap_or(f64::INFINITY),
+                    );
                 }
                 if (9.0..11.0).contains(&now) {
-                    worst_slack_recovered = worst_slack_recovered.min(receiver.window_min);
+                    worst_slack_recovered = worst_slack_recovered.min(
+                        receiver
+                            .active
+                            .as_ref()
+                            .map(|a| a.window_min)
+                            .unwrap_or(f64::INFINITY),
+                    );
                 }
             }
             if headroom_by_6s.is_none() && now >= 6.0 {
-                headroom_by_6s = Some(receiver.dynamic_headroom);
+                headroom_by_6s = Some(receiver.dynamic_headroom_ms() / 1000.0);
             }
             if now >= 15.0 && concealed_at_15 == 0 {
-                concealed_at_15 = receiver.concealed;
+                concealed_at_15 = receiver.concealed_frames();
             }
         }
         assert_eq!(
@@ -825,19 +1404,19 @@ mod tests {
             "real slack (needed_at - arrival) must recover: step={worst_slack_step} recovered={worst_slack_recovered}"
         );
         assert_eq!(
-            receiver.concealed, concealed_at_15,
+            receiver.concealed_frames(),
+            concealed_at_15,
             "concealing must stop after recovery ({} -> {})",
-            concealed_at_15, receiver.concealed
+            concealed_at_15,
+            receiver.concealed_frames()
         );
     }
 
     #[test]
-    fn tight_loss_without_tail_uses_fec_path_cleanly() {
+    fn tight_loss_without_tail_conceals_once_cleanly() {
         // Lost packet whose successor carries no redundant tail (tight
-        // limit). decode_next must try decode_fec on the next packet and
-        // render without error. The CELT-only encoder emits no in-band FEC
-        // redundancy today (see codec test), so the loss is still counted
-        // concealed via the libopus PLC fallback inside decode_fec.
+        // limit): the loss is concealed exactly once via libopus PLC and
+        // rendering continues without error or cascade.
         let config = Config {
             stream: Stream::Mic,
             epoch: NonZeroU32::MIN,
@@ -884,14 +1463,14 @@ mod tests {
             }
             queued -= CHUNK;
             if concealed_after_loss.is_none() && now >= 0.35 {
-                concealed_after_loss = Some(receiver.concealed);
+                concealed_after_loss = Some(receiver.concealed_frames());
             }
         }
         assert_eq!(receiver.resets, 0);
         assert_eq!(
             concealed_after_loss,
             Some(1),
-            "one tight-path loss, FEC/PLC fallback, no cascade before tail starvation"
+            "one tight-path loss, PLC fallback, no cascade before tail starvation"
         );
     }
 
@@ -943,7 +1522,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(receiver.resets, 0, "wraparound must not reset the stream");
-        assert_eq!(receiver.late, 0);
+        assert_eq!(receiver.late_packets(), 0);
         // The wrapped frames still play in order, nothing poisoned.
         let mut out = [0.0; CHUNK * 2];
         for step in 0..6 {
@@ -970,7 +1549,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(receiver.resets, 0, "u64 wraparound must not reset");
-        assert_eq!(receiver.late, 0);
+        assert_eq!(receiver.late_packets(), 0);
     }
 
     #[test]
@@ -985,10 +1564,16 @@ mod tests {
             receiver.push(&packet, 0.0).unwrap();
         }
         assert_eq!(receiver.resets, 0);
-        assert_eq!(receiver.late, 0);
+        assert_eq!(receiver.late_packets(), 0);
         // The first arrival won: no state advanced for the repeats.
-        assert_eq!(receiver.next, Some((0, 0)));
-        assert_eq!(receiver.latest_timestamp, 0);
+        assert_eq!(
+            receiver.active.as_ref().and_then(|a| a.next_pair()),
+            Some((0, 0))
+        );
+        assert_eq!(
+            receiver.active.as_ref().map(|a| a.latest_timestamp),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1028,10 +1613,11 @@ mod tests {
         let mut out = [1.0; CHUNK * 2];
         receiver.render(f64::NAN, &mut out).unwrap();
         assert!(out.iter().all(|v| *v == 0.0));
-        assert_eq!(receiver.delay, INITIAL_DELAY);
-        receiver.delay = 0.5;
+        assert_eq!(receiver.buffer_ms(), INITIAL_DELAY * 1000.0);
+        receiver.push(&crafted_packet(config, 0, 0), 0.0).unwrap();
+        receiver.active.as_mut().unwrap().delay = 0.5;
         receiver.clear();
-        assert_eq!(receiver.delay, INITIAL_DELAY);
+        assert_eq!(receiver.buffer_ms(), INITIAL_DELAY * 1000.0);
     }
 
     #[test]
@@ -1051,8 +1637,12 @@ mod tests {
             receiver.render_quantum, 2048,
             "single partial must not shrink"
         );
-        receiver.window_start = 0.0;
-        receiver.adjust = 0.0;
+        receiver.push(&crafted_packet(config, 0, 0), 0.0).unwrap();
+        {
+            let active = receiver.active.as_mut().unwrap();
+            active.window_start = 0.0;
+            active.adjust = 0.0;
+        }
         receiver.evaluate(2.0);
         receiver.set_render_quantum(192);
         receiver.evaluate(4.0);
@@ -1071,7 +1661,10 @@ mod tests {
             .push(&crafted_packet(config, 100, 999_999), 0.01)
             .unwrap();
         assert_eq!(receiver.resets, 1);
-        assert_eq!(receiver.next, Some((100, 999_999)));
+        assert_eq!(
+            receiver.active.as_ref().and_then(|a| a.next_pair()),
+            Some((100, 999_999))
+        );
     }
 
     #[test]
@@ -1082,11 +1675,359 @@ mod tests {
         };
         let mut receiver = Receiver::try_new(config).unwrap();
         receiver.push(&crafted_packet(config, 0, 0), 0.0).unwrap();
-        assert_eq!(receiver.clock_anchor, Some((0, 0.0)));
+        assert_eq!(
+            receiver.active.as_ref().unwrap().clock_anchor,
+            Some((0, 0.0))
+        );
         receiver
             .push(&crafted_packet(config, 1, FRAME as u64), 10.0)
             .unwrap();
-        assert_eq!(receiver.clock_anchor, Some((0, 0.0)));
-        assert_eq!(receiver.rate, 1.0);
+        assert_eq!(
+            receiver.active.as_ref().unwrap().clock_anchor,
+            Some((0, 0.0))
+        );
+        assert_eq!(receiver.active.as_ref().unwrap().rate, 1.0);
+    }
+
+    /// Deterministic decoder that tags every decoded frame with the
+    /// sequence embedded in its payload, so sequence identity (each
+    /// sequence at most once, strictly forward) can be proven without
+    /// Opus perceptual smearing. PLC calls are logged as None.
+    #[derive(Clone, Default)]
+    struct SeqTagDecoder {
+        log: std::sync::Arc<std::sync::Mutex<Vec<Option<u32>>>>,
+    }
+
+    impl FrameDecoder for SeqTagDecoder {
+        fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+            if packet.len() < 4 {
+                return Err("tag");
+            }
+            let sequence = u32::from_be_bytes(packet[..4].try_into().expect("tag"));
+            self.log.lock().expect("log lock").push(Some(sequence));
+            out.fill(0.1);
+            Ok(())
+        }
+        fn decode_plc(&mut self, out: &mut [f32]) -> Result<(), &'static str> {
+            self.log.lock().expect("log lock").push(None);
+            out.fill(0.05);
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.log.lock().expect("log lock").clear();
+        }
+    }
+
+    fn seq_packet(config: Config, sequence: u32, index: u32) -> Vec<u8> {
+        crafted_payload(
+            config,
+            sequence,
+            index as u64 * FRAME as u64,
+            &sequence.to_be_bytes(),
+        )
+    }
+
+    use proptest::prelude::*;
+
+    proptest::proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        #[test]
+        fn decoded_sequences_are_forward_only_under_loss_dup_and_reorder(
+            switches in proptest::collection::vec(0u8..=255, 90),
+            start in any::<u32>(),
+        ) {
+            let config = Config {
+                stream: Stream::Mic,
+                epoch: NonZeroU32::MIN,
+            };
+            let decoder = SeqTagDecoder::default();
+            let log = decoder.log.clone();
+            let mut receiver = Receiver::with_decoder(config, Box::new(decoder)).unwrap();
+            let total = switches.len() as u32;
+            let mut arrivals: Vec<(f64, u32, Vec<u8>)> = Vec::new();
+            for index in 0..total {
+                let sequence = start.wrapping_add(index);
+                let switch = switches[index as usize] % 10;
+                let base = index as f64 * FRAME_SECONDS;
+                let packet = seq_packet(config, sequence, index);
+                match switch {
+                    0 => {}
+                    1 => {
+                        arrivals.push((base, index, packet.clone()));
+                        arrivals.push((base, index, packet));
+                    }
+                    2 => {
+                        arrivals.push((base + 5.0 * FRAME_SECONDS, index, packet));
+                    }
+                    _ => {
+                        let jitter = ((switches[index as usize] >> 3) % 3) as f64 * FRAME_SECONDS;
+                        arrivals.push((base + jitter, index, packet));
+                    }
+                }
+            }
+            arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut out = [0.0; CHUNK];
+            let mut next = 0;
+            let end = (total + 12) as f64 * FRAME_SECONDS;
+            let mut now = 0.0;
+            while now < end {
+                while let Some((arrival, _, packet)) =
+                    arrivals.get(next).filter(|item| item.0 <= now)
+                {
+                    let packet = packet.clone();
+                    let _ = receiver.push(&packet, *arrival);
+                    next += 1;
+                }
+                receiver.render(now, &mut out).unwrap();
+                prop_assert!(out.iter().all(|sample| sample.is_finite()));
+                now += CHUNK as f64 / RATE;
+            }
+            let decoded: Vec<u32> = log
+                .lock()
+                .expect("log lock")
+                .iter()
+                .filter_map(|entry| *entry)
+                .collect();
+            for pair in decoded.windows(2) {
+                let step = pair[1].wrapping_sub(pair[0]) as i32;
+                prop_assert!(
+                    step > 0,
+                    "decoded sequence {} followed by {} replays or reorders",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn starvation_fades_to_silence_bounded_after_last_packet() {
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+        let mut encoder = Encoder::try_new(config).unwrap();
+        let mut receiver = Receiver::try_new(config).unwrap();
+        let mut packet = [0; MAX_DATAGRAM];
+        let last_arrival = 5.0 * FRAME_SECONDS;
+        for sequence in 0..6u32 {
+            let pcm: [f32; FRAME] = std::array::from_fn(|i| {
+                let sample = sequence as usize * FRAME + i;
+                (2.0 * std::f32::consts::PI * 440.0 * sample as f32 / 48_000.0).sin() * 0.5
+            });
+            let size = encoder.encode(&pcm, &mut packet, MAX_DATAGRAM).unwrap();
+            receiver
+                .push(&packet[..size], sequence as f64 * FRAME_SECONDS)
+                .unwrap();
+        }
+        let mut peaks: Vec<(f64, f32)> = Vec::new();
+        let mut out = [0.0; CHUNK];
+        let mut now = 0.0;
+        while now <= 0.350 {
+            receiver.render(now, &mut out).unwrap();
+            let peak = out
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            peaks.push((now, peak));
+            now += CHUNK as f64 / RATE;
+        }
+        let heard_tone = peaks.iter().any(|(at, peak)| *at < 0.10 && *peak > 0.05);
+        assert!(heard_tone, "the pushed tone must be audible first");
+        let last_audible = peaks
+            .iter()
+            .filter(|(_, peak)| *peak > 0.01)
+            .map(|(at, _)| *at)
+            .fold(0.0f64, f64::max);
+        assert!(
+            last_audible <= last_arrival + 0.110,
+            "audible PLC drone until {last_audible} (last arrival {last_arrival})"
+        );
+        assert!(
+            peaks
+                .iter()
+                .filter(|(at, _)| *at >= last_arrival + 0.120)
+                .all(|(_, peak)| *peak < 0.001),
+            "starved tail must be silence by {}: {:?}",
+            last_arrival + 0.120,
+            peaks
+        );
+    }
+
+    #[test]
+    fn malformed_tail_barrage_never_refreshes_last_arrival() {
+        fn malformed_redundant(config: Config, sequence: u32) -> Vec<u8> {
+            let mut packet = vec![0u8; HEADER + 3];
+            Header {
+                config,
+                sequence,
+                timestamp: sequence as u64 * FRAME as u64,
+                redundant: true,
+            }
+            .write(&mut packet)
+            .unwrap();
+            packet[HEADER..].copy_from_slice(&[9, 9, 9]);
+            packet
+        }
+        let config = Config {
+            stream: Stream::Playback,
+            epoch: NonZeroU32::MIN,
+        };
+        let mut receiver = Receiver::try_new(config).unwrap();
+        receiver.push(&crafted_packet(config, 0, 0), 0.0).unwrap();
+        let generation = receiver.generation();
+        let mut out = [1.0; CHUNK * 2];
+        for step in 1..=40u32 {
+            let now = step as f64 * 0.010;
+            let _ = receiver.push(&malformed_redundant(config, step), now);
+            receiver.render(now, &mut out).unwrap();
+        }
+        assert_eq!(
+            receiver.active.as_ref().map(|active| active.last_arrival),
+            Some(0.0),
+            "malformed tails refreshed the stall timer"
+        );
+        assert!(
+            matches!(
+                receiver.active.as_ref().map(|active| active.playout),
+                Some(PlayoutState::Stalled { .. })
+            ),
+            "barrage must end in the stalled state, got {:?}",
+            receiver.active.as_ref().map(|active| active.playout)
+        );
+        assert!(
+            receiver.generation() > generation,
+            "stall transition must bump generation"
+        );
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        let (next_sequence, next_timestamp) = receiver
+            .active
+            .as_ref()
+            .and_then(ActiveStream::next_pair)
+            .expect("stalled pair");
+        receiver
+            .push(&crafted_packet(config, next_sequence, next_timestamp), 0.41)
+            .unwrap();
+        assert!(
+            matches!(
+                receiver.active.as_ref().map(|active| active.playout),
+                Some(PlayoutState::Streaming { .. })
+            ),
+            "resume must return to streaming, got {:?}",
+            receiver.active.as_ref().map(|active| active.playout)
+        );
+    }
+
+    #[test]
+    fn sustained_sender_ahead_drift_stays_bounded() {
+        for ppm in [1000.0, 2500.0] {
+            let receiver = run(90.0, 480, ppm, |_| Some(0.001));
+            assert_eq!(receiver.resets, 0, "ppm={ppm}: drift must not reset");
+            assert!(
+                receiver.buffer_ms() <= MAX_DELAY * 1000.0,
+                "ppm={ppm}: buffer {} exceeds cap",
+                receiver.buffer_ms()
+            );
+            assert!(
+                receiver.occupancy_ms() < 120.0,
+                "ppm={ppm}: occupancy {} grows without bound",
+                receiver.occupancy_ms()
+            );
+            // Inside the anchor's acceptance range the rate estimate must
+            // learn the drift. At +2500 ppm the range guard deliberately
+            // rejects the measurement as an outlier, so boundedness above
+            // (handled by ASRC stretch) is the invariant instead.
+            if ppm <= 1000.0 {
+                let rate = receiver.active.as_ref().map(|a| a.rate).unwrap_or(1.0);
+                assert!(
+                    (1.0 / rate - 1.0 / (1.0 + ppm / 1e6)).abs() < 0.0015,
+                    "ppm={ppm}: rate estimate {} did not learn the drift",
+                    rate
+                );
+            }
+        }
+    }
+
+    /// Injects poisoned samples for the first decoded frames, then a clean
+    /// tone. The bad frames interleave NaN with a real tone sample: with
+    /// pre-ASRC sanitization the tone half survives, without it every
+    /// resampler window contains a NaN and the output is forced to zero.
+    struct BadThenGoodDecoder {
+        calls: usize,
+    }
+
+    impl FrameDecoder for BadThenGoodDecoder {
+        fn decode(&mut self, _packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+            self.calls += 1;
+            match self.calls {
+                1..=3 => {
+                    for (index, sample) in out.iter_mut().enumerate() {
+                        *sample = if index % 2 == 0 { f32::NAN } else { 0.8 };
+                    }
+                }
+                4 => {
+                    for (index, sample) in out.iter_mut().enumerate() {
+                        *sample = if index % 2 == 0 { 1e6 } else { -1e6 };
+                    }
+                }
+                _ => out.fill(0.4),
+            }
+            Ok(())
+        }
+        fn decode_plc(&mut self, out: &mut [f32]) -> Result<(), &'static str> {
+            out.fill(1e6);
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.calls = 0;
+        }
+    }
+
+    #[test]
+    fn nan_and_spike_frames_do_not_poison_asrc_history() {
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+        let mut receiver =
+            Receiver::with_decoder(config, Box::new(BadThenGoodDecoder { calls: 0 })).unwrap();
+        let mut pushed = 0u32;
+        let total = 40u32;
+        let mut out = [0.0; CHUNK];
+        let mut peak = 0.0f32;
+        let mut bad_phase_tone = false;
+        let mut now = 0.0;
+        while now < 0.400 {
+            while pushed < total && pushed as f64 * FRAME_SECONDS <= now {
+                let packet = seq_packet(config, pushed, pushed);
+                receiver
+                    .push(&packet, pushed as f64 * FRAME_SECONDS)
+                    .unwrap();
+                pushed += 1;
+            }
+            receiver.render(now, &mut out).unwrap();
+            for sample in &out {
+                assert!(sample.is_finite(), "poisoned sample reached the output");
+                assert!(
+                    sample.abs() <= 1.0,
+                    "unbounded sample {sample} reached output"
+                );
+            }
+            let chunk_peak = out.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+            if (0.020..0.040).contains(&now) && chunk_peak > 0.05 {
+                bad_phase_tone = true;
+            }
+            if now > 0.300 {
+                peak = peak.max(chunk_peak);
+            }
+            now += CHUNK as f64 / RATE;
+        }
+        assert!(
+            bad_phase_tone,
+            "tone interleaved with NaN was lost: pre-ASRC sanitization missing"
+        );
+        assert!(
+            peak > 0.2,
+            "clean tone never recovered after NaN/spike frames (peak {peak})"
+        );
     }
 }

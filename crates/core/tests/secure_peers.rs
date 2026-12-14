@@ -214,6 +214,160 @@ async fn control_poisoned_after_bad_length_does_not_replay() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_byte_trickle_times_out_and_poisons_paused() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.send.write_all(&[0]).await?;
+    let mut server_control = Control::new(server_accept.await??);
+    let start = tokio::time::Instant::now();
+    let error = server_control
+        .read_with_timeout(Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        error.to_string().contains("timed out") || error.to_string().contains("elapsed"),
+        "trickle timeout must be the cause, got: {error}"
+    );
+    client.send.write_all(&[0, 0, 1, b'x']).await?;
+    let error = server_control.read().await.unwrap_err();
+    assert!(
+        error.to_string().contains("poisoned"),
+        "read after trickle timeout must stay poisoned, got: {error}"
+    );
+    let error = server_control.write_frame(b"x").await.unwrap_err();
+    assert!(
+        error.to_string().contains("poisoned"),
+        "write after trickle timeout must stay poisoned, got: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_33rd_record_is_rate_rejected_paused() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    for index in 0..33u8 {
+        client.write_frame(&[index]).await?;
+    }
+    let mut server_control = Control::new(server_accept.await??);
+    for index in 0..32u8 {
+        let payload = server_control.read_frame().await?;
+        assert_eq!(
+            payload,
+            vec![index],
+            "record {index} must pass the rate limit"
+        );
+    }
+    let error = server_control.read_frame().await.unwrap_err();
+    assert!(
+        error.to_string().contains("rate"),
+        "33rd record in one window must be rate rejected, got: {error}"
+    );
+    let error = server_control.read_frame().await.unwrap_err();
+    assert!(
+        error.to_string().contains("poisoned"),
+        "rate rejection must poison, got: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_bad_length_poisons_paused() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client
+        .send
+        .write_all(&((MAX_CONTROL as u32 + 1).to_be_bytes()))
+        .await?;
+    let mut server_control = Control::new(server_accept.await??);
+    let error = server_control.read().await.unwrap_err();
+    assert!(
+        error.to_string().contains("length"),
+        "oversize length prefix must be rejected, got: {error}"
+    );
+    let error = server_control.read().await.unwrap_err();
+    assert!(
+        error.to_string().contains("poisoned"),
+        "bad length must poison, got: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_cancel_mid_record_resumes_paused() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.send.write_all(&[0, 0, 0, 3, b'a']).await?;
+    let mut server_control = Control::new(server_accept.await??);
+    {
+        let mut read_future = Box::pin(server_control.read_frame());
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+            result = &mut read_future => panic!("partial record completed early: {result:?}"),
+        }
+        drop(read_future);
+    }
+    client.send.write_all(b"bc").await?;
+    let payload = server_control.read_frame().await?;
+    assert_eq!(
+        payload, b"abc",
+        "bytes buffered before cancellation must survive the resume"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_rate_window_anchored_at_record_start() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.send.write_all(&[0]).await?;
+    let mut server_control = Control::new(server_accept.await??);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        loop {
+            let result = server_control.read_frame().await;
+            let done = result.is_err();
+            if tx.send(result).await.is_err() || done {
+                break;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client.send.write_all(&[0, 0, 1, 1]).await?;
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("record 1 must complete")
+        .expect("reader task must report record 1")?;
+    assert_eq!(first, vec![1]);
+    for index in 2..=32u8 {
+        client.write_frame(&[index]).await?;
+        let payload = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("record must complete")
+            .expect("reader task must report")?;
+        assert_eq!(payload, vec![index]);
+    }
+    client.send.write_all(&[0]).await?;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let _ = client.send.write_all(&[0, 0, 1, 33]).await;
+    let thirty_third = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("record 33 must be decided")
+        .expect("reader task must report record 33");
+    let error = thirty_third.unwrap_err();
+    assert!(
+        error.to_string().contains("rate"),
+        "33rd record by first byte must be rejected, got: {error}"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn secure_duplex_pairing_pinning_and_busy() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), exercise()).await?

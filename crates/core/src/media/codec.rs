@@ -1,5 +1,5 @@
 use crate::protocol::{Config, FRAME, HEADER, Header, MAX_DATAGRAM, Stream};
-use opusic_c::{Application, Bitrate, Channels, InbandFec, SampleRate};
+use opusic_c::{Application, Bitrate, Channels, SampleRate};
 use std::time::{Duration, Instant};
 
 /// Decoder complexity at which libopus 1.6 uses the DNN-based packet loss
@@ -51,6 +51,11 @@ pub struct Encoder {
 }
 impl Encoder {
     pub fn try_new(config: Config) -> Result<Self, &'static str> {
+        Self::try_new_at(config, Instant::now())
+    }
+    /// Creates an encoder whose adaptation clock starts at `now`, so tests
+    /// can drive `adapt` deterministically.
+    pub fn try_new_at(config: Config, now: Instant) -> Result<Self, &'static str> {
         // CELT-only: these bitrates never select SILK, and the other
         // applications add 4 ms of encoder lookahead for mode switching.
         let bitrate = config.stream.max_bitrate();
@@ -67,27 +72,26 @@ impl Encoder {
         encoder.set_vbr_constraint(true).map_err(|_| "Opus vbr")?;
         encoder.set_dtx(false).map_err(|_| "Opus dtx")?;
         encoder.set_complexity(7).map_err(|_| "Opus complexity")?;
-        // In-band FEC + expected-loss hint: a lost frame can be recovered
-        // from the following packet. Complements the redundant tail below;
-        // decoders without FEC simply ignore the redundant bits.
-        encoder
-            .set_inband_fec(InbandFec::Mode1)
-            .map_err(|_| "Opus fec")?;
-        encoder.set_packet_loss(5).map_err(|_| "Opus packet loss")?;
+        // No in-band FEC: CELT-only frames carry no decodable FEC
+        // redundancy, so Mode1 plus a loss hint was a no-op. Loss recovery
+        // is the custom redundant tail in encode below plus libopus DNN
+        // packet-loss concealment on empty decode.
         Ok(Self {
             encoder,
             config,
             sequence: 0,
             timestamp: 0,
             bitrate,
-            adapted_at: Instant::now(),
+            adapted_at: now,
             previous: None,
         })
     }
     /// Follows congestion: a packet the transport dropped lowers the bitrate
     /// at most once a second, and ten seconds without drops raise it again.
-    pub fn adapt(&mut self, sent: bool) -> Result<(), &'static str> {
-        let since = self.adapted_at.elapsed();
+    pub fn adapt(&mut self, sent: bool, now: Instant) -> Result<(), &'static str> {
+        let since = now
+            .checked_duration_since(self.adapted_at)
+            .unwrap_or_default();
         if !sent && since > Duration::from_secs(1) {
             self.reduce_bitrate()?;
         } else if sent && since > Duration::from_secs(10) {
@@ -95,7 +99,7 @@ impl Encoder {
         } else {
             return Ok(());
         }
-        self.adapted_at = Instant::now();
+        self.adapted_at = now;
         Ok(())
     }
     fn reduce_bitrate(&mut self) -> Result<(), &'static str> {
@@ -195,18 +199,9 @@ impl Decoder {
         })
     }
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
-        self.decode_packet(packet, out, false)
+        self.decode_packet(packet, out)
     }
-    /// Decodes the previous frame from redundancy carried in the next packet.
-    pub fn decode_fec(&mut self, next_packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
-        self.decode_packet(next_packet, out, true)
-    }
-    fn decode_packet(
-        &mut self,
-        packet: &[u8],
-        out: &mut [f32],
-        fec: bool,
-    ) -> Result<(), &'static str> {
+    fn decode_packet(&mut self, packet: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
         if out.len() != FRAME * self.channels {
             return Err("decode buffer");
         }
@@ -221,7 +216,7 @@ impl Decoder {
         }
         let frames = self
             .decoder
-            .decode_float_to_slice(packet, out, fec)
+            .decode_float_to_slice(packet, out, false)
             .map_err(|_| "Opus decode")?;
         if frames != FRAME {
             return Err("Opus duration");
@@ -373,7 +368,11 @@ mod tests {
     }
 
     #[test]
-    fn fec_decode_of_next_packet_runs_cleanly_without_redundant_tail() {
+    fn plc_decode_after_history_runs_cleanly_without_fec_signaling() {
+        // CELT-only encoding emits no in-band FEC redundancy (removed as a
+        // no-op in 1C); loss recovery is the redundant tail plus libopus
+        // DNN PLC on empty decode. Pin that PLC after real history runs
+        // cleanly and is not silent.
         let config = Config {
             stream: Stream::Mic,
             epoch: NonZeroU32::MIN,
@@ -386,50 +385,95 @@ mod tests {
             })
         };
         let f0 = frame(440.0);
-        let f1 = frame(440.0);
         let l0 = encoder.encode(&f0, &mut packet, MAX_DATAGRAM).unwrap();
         let (h0, pay0) = Header::parse(&packet[..l0], config, MAX_DATAGRAM).unwrap();
         let (prim0, _) = payload_parts(pay0, h0.redundant).unwrap();
         let prim0: Vec<u8> = prim0.to_vec();
-        // Tight limit for the next packet: primary only, no redundant tail.
-        let tight = HEADER + 140;
-        let l1 = encoder.encode(&f1, &mut packet, tight).unwrap();
-        let (h1, pay1) = Header::parse(&packet[..l1], config, tight).unwrap();
-        assert!(!h1.redundant, "tight packet must ship without a tail");
-        let (prim1, tail) = payload_parts(pay1, h1.redundant).unwrap();
-        assert!(tail.is_none());
-        let prim1: Vec<u8> = prim1.to_vec();
-        // Decoder that has already played frame 0, then FEC-decodes frame 1
-        // as if frame 0 were the lost one: must run cleanly, finite, full frame.
         let mut decoder = Decoder::try_new(config).unwrap();
         let mut out = [0.0f32; FRAME];
         decoder.decode(&prim0, &mut out).unwrap();
-        let mut fec_out = [0.0f32; FRAME];
-        decoder.decode_fec(&prim1, &mut fec_out).unwrap();
-        assert!(fec_out.iter().all(|s| s.is_finite()));
-        let rms = (fec_out.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        let mut plc_out = [0.0f32; FRAME];
+        decoder.decode(&[], &mut plc_out).unwrap();
+        assert!(plc_out.iter().all(|s| s.is_finite()));
+        let rms = (plc_out.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
         assert!(
             rms > 0.01,
-            "fec/plc output must not be silent after history: {rms}"
+            "plc output must not be silent after history: {rms}"
         );
-        // Honest baseline: our encoder is CELT-only, so no in-band FEC
-        // redundancy is emitted today and decode_fec falls back to PLC
-        // inside libopus (verified by probe during Wave 2.5). Pin that
-        // equivalence so an encoder change is noticed, not silently trusted.
-        let mut plc_decoder = Decoder::try_new(config).unwrap();
-        let mut plc_out = [0.0f32; FRAME];
-        plc_decoder.decode(&prim0, &mut plc_out).unwrap();
-        let mut plc_next = [0.0f32; FRAME];
-        plc_decoder.decode(&[], &mut plc_next).unwrap();
-        let max_diff = fec_out
-            .iter()
-            .zip(&plc_next)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+    }
+    #[test]
+    fn adapt_boundaries_are_exact() {
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+        let started = Instant::now();
+        let mut encoder = Encoder::try_new_at(config, started).unwrap();
+        let ceiling = encoder.bitrate;
+        // Reduction requires strictly more than one second without a send.
+        encoder
+            .adapt(false, started + Duration::from_millis(999))
+            .unwrap();
+        assert_eq!(encoder.bitrate, ceiling);
+        encoder
+            .adapt(false, started + Duration::from_millis(1_000))
+            .unwrap();
+        assert_eq!(encoder.bitrate, ceiling);
+        let dropped_at = started + Duration::from_millis(1_001);
+        encoder.adapt(false, dropped_at).unwrap();
+        let reduced = encoder.bitrate;
+        assert!(reduced < ceiling);
+        // Recovery requires strictly more than ten clean seconds.
+        encoder
+            .adapt(true, dropped_at + Duration::from_millis(9_999))
+            .unwrap();
+        assert_eq!(encoder.bitrate, reduced);
+        encoder
+            .adapt(true, dropped_at + Duration::from_millis(10_000))
+            .unwrap();
+        assert_eq!(encoder.bitrate, reduced);
+        encoder
+            .adapt(true, dropped_at + Duration::from_millis(10_001))
+            .unwrap();
+        assert!(encoder.bitrate > reduced);
+    }
+
+    #[test]
+    fn adapt_follows_the_injected_clock() {
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+        let started = Instant::now();
+        let mut encoder = Encoder::try_new_at(config, started).unwrap();
+        let ceiling = encoder.bitrate;
+        encoder
+            .adapt(false, started + Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(encoder.bitrate, ceiling, "no drop inside one second");
+        let dropped_at = started + Duration::from_millis(1_001);
+        encoder.adapt(false, dropped_at).unwrap();
+        let reduced = encoder.bitrate;
         assert!(
-            max_diff < 1e-6,
-            "CELT-only encoder emits no FEC redundancy yet; diff {max_diff}"
+            reduced < ceiling,
+            "a drop after one second lowers the bitrate"
         );
+        encoder
+            .adapt(true, dropped_at + Duration::from_secs(9))
+            .unwrap();
+        assert_eq!(encoder.bitrate, reduced, "no recovery inside ten seconds");
+        encoder
+            .adapt(true, dropped_at + Duration::from_millis(10_001))
+            .unwrap();
+        assert!(encoder.bitrate > reduced, "ten clean seconds recover");
+        let adapted = encoder.adapted_at;
+        let recovered = encoder.bitrate;
+        encoder.adapt(false, started).unwrap();
+        assert_eq!(
+            encoder.bitrate, recovered,
+            "a backwards clock never panics or adapts"
+        );
+        assert_eq!(encoder.adapted_at, adapted);
     }
 
     use proptest::prelude::*;

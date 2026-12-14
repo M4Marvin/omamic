@@ -1128,7 +1128,7 @@ impl<'a> Streaming<'a> {
             // never tear down the session over one unsendable frame.
             if !encoder.fits(limit) {
                 self.sender.note_oversized();
-                encoder.adapt(false)?;
+                encoder.adapt(false, Instant::now())?;
                 log_oversized(
                     &self.sender,
                     &mut self.last_logged_oversized,
@@ -1140,7 +1140,7 @@ impl<'a> Streaming<'a> {
                 Ok(size) => size,
                 Err("codec frame/limit") => {
                     self.sender.note_oversized();
-                    encoder.adapt(false)?;
+                    encoder.adapt(false, Instant::now())?;
                     log_oversized(
                         &self.sender,
                         &mut self.last_logged_oversized,
@@ -1151,7 +1151,7 @@ impl<'a> Streaming<'a> {
                 Err(error) => return Err(error.into()),
             };
             let sent = self.sender.send(self.c, &self.packet[..size]).await?;
-            encoder.adapt(sent)?;
+            encoder.adapt(sent, Instant::now())?;
             log_oversized(
                 &self.sender,
                 &mut self.last_logged_oversized,

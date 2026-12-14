@@ -35,6 +35,9 @@ impl Lease {
         std::mem::replace(&mut self.owner, owner)
     }
 }
+/// Unix-seconds clock for Hub; tests inject a deterministic one.
+pub(crate) type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -46,6 +49,7 @@ pub struct Hub {
     path: PathBuf,
     /// Pairs without asking; a fork toggle for a private LAN.
     trusted: bool,
+    clock: Clock,
     lease: Mutex<Lease>,
     attempts: Mutex<(Instant, u32)>,
     persistence: Arc<tokio::sync::Semaphore>,
@@ -55,10 +59,21 @@ pub struct Hub {
 }
 impl Hub {
     pub fn new(identity: Arc<Mutex<Identity>>, path: PathBuf, trusted: bool) -> Arc<Self> {
+        Self::with_clock(identity, path, trusted, Arc::new(now))
+    }
+    /// Creates a hub whose eviction/touched timestamps come from the given
+    /// clock, so tests can jump time without waiting for the wall clock.
+    pub(crate) fn with_clock(
+        identity: Arc<Mutex<Identity>>,
+        path: PathBuf,
+        trusted: bool,
+        clock: Clock,
+    ) -> Arc<Self> {
         Arc::new(Self {
             identity,
             path,
             trusted,
+            clock,
             lease: Mutex::new(Lease::default()),
             attempts: Mutex::new((Instant::now(), 0)),
             persistence: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -149,11 +164,12 @@ impl Hub {
         replace: Option<Vec<u8>>,
     ) -> transport::Result<()> {
         let (cert, name) = (cert.to_vec(), name.to_owned());
+        let now = (self.clock)();
         let revoked = replace.clone().into_iter().collect();
         self.persist(
             move |trust| {
                 trust
-                    .approve(&cert, &name, now(), replace.as_deref())
+                    .approve(&cert, &name, now, replace.as_deref())
                     .map_err(|_| "device registry full or invalid")
             },
             revoked,
@@ -189,19 +205,20 @@ impl Hub {
         Ok(names)
     }
     pub async fn touch(self: &Arc<Self>, cert: &[u8]) -> transport::Result<()> {
+        let now = (self.clock)();
         if self
             .identity
             .lock()
             .unwrap()
             .trust
-            .touched(cert, now())
+            .touched(cert, now)
             .is_none()
         {
             return Ok(());
         }
         let cert = cert.to_vec();
         self.persist(
-            move |trust| Ok(trust.touched(&cert, now()).unwrap_or_else(|| trust.clone())),
+            move |trust| Ok(trust.touched(&cert, now).unwrap_or_else(|| trust.clone())),
             Vec::new(),
             identity::save,
         )
@@ -390,6 +407,10 @@ mod tests {
 
     impl Store {
         fn new() -> transport::Result<Self> {
+            Self::with_clock(Arc::new(now))
+        }
+
+        fn with_clock(clock: Clock) -> transport::Result<Self> {
             let (cert, key) = id();
             let mut nonce = [0; 8];
             getrandom::fill(&mut nonce)?;
@@ -403,7 +424,12 @@ mod tests {
                 trust: Trust::default(),
                 bind: "127.0.0.1:0".parse()?,
             }));
-            let hub = Hub::new(identity.clone(), directory.join("identity.json"), false);
+            let hub = Hub::with_clock(
+                identity.clone(),
+                directory.join("identity.json"),
+                false,
+                clock,
+            );
             Ok(Self {
                 directory,
                 identity,
@@ -487,6 +513,43 @@ mod tests {
         assert!(lease(hub.status(&server_one)).1.is_none());
         let saved = store.saved()?;
         assert!(saved.trust.contains(&one) && !saved.trust.contains(&two));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hub_clock_drives_touch_and_least_recent_eviction() -> transport::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let time = Arc::new(AtomicU64::new(1_000));
+        let clock: Clock = Arc::new({
+            let time = time.clone();
+            move || time.load(Ordering::SeqCst)
+        });
+        let store = Store::with_clock(clock)?;
+        let hub = &store.hub;
+        let mut phones = Vec::new();
+        for index in 0..omamic_core::session::MAX_PHONES {
+            let (cert, _) = id();
+            time.store(1_000 + index as u64 * 86_400, Ordering::SeqCst);
+            hub.approve(&cert, "Phone", None).await?;
+            phones.push(cert);
+        }
+        let (oldest, _, seen) = hub.replacement().expect("full registry");
+        assert_eq!(oldest, phones[0]);
+        assert_eq!(seen, 1_000);
+        // A forward clock jump past the touch interval makes the oldest
+        // phone the newest, so eviction moves to the next phone.
+        time.store(1_000 + 100 * 86_400, Ordering::SeqCst);
+        hub.touch(&phones[0]).await?;
+        let (replacement, _, seen) = hub.replacement().expect("full registry");
+        assert_eq!(replacement, phones[1]);
+        assert_eq!(seen, 1_000 + 86_400);
+        // A backwards jump changes nothing: Trust::touched saturates the
+        // subtraction, so the phone reads as too recent to rewrite.
+        time.store(0, Ordering::SeqCst);
+        hub.touch(&phones[1]).await?;
+        let (replacement, _, seen) = hub.replacement().expect("full registry");
+        assert_eq!(replacement, phones[1]);
+        assert_eq!(seen, 1_000 + 86_400);
         Ok(())
     }
 

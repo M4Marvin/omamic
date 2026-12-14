@@ -1,0 +1,34 @@
+# Sans-IO enforcement for omamic-state: ambient clocks, locks, threads,
+# sockets, hash maps, filesystem, process and stdio are compile-time errors
+# here (see `deny(clippy::disallowed_types, clippy::disallowed_methods)` in
+# lib.rs). Time and identity enter only as explicit arguments.
+disallowed-types = [
+    "std::time::Instant",
+    "std::time::SystemTime",
+    "std::sync::Mutex",
+    "std::sync::RwLock",
+    "std::sync::OnceLock",
+    "std::thread::JoinHandle",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+    "std::collections::HashMap",
+    "std::collections::HashSet",
+    "std::fs::File",
+    "std::process::Command",
+    "std::io::Stdin",
+    "std::io::Stdout",
+    "std::io::Stderr",
+]
+
+disallowed-methods = [
+    "std::time::Instant::now",
+    "std::time::SystemTime::now",
+    "std::thread::spawn",
+    "std::thread::sleep",
+    "std::fs::read",
+    "std::fs::write",
+    "std::env::var",
+    "std::env::var_os",
+    "std::io::_print",
+    "std::io::_eprint",
+]

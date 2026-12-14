@@ -376,6 +376,15 @@ pub fn peer_certificate(c: &quinn::Connection) -> Result<Vec<u8>> {
 
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Whether the first (handshake) record has been read yet. The first
+/// record carries a bounded wait-for-first-byte deadline; later records
+/// are idle-safe until their first byte arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadPhase {
+    FirstRecord,
+    Streaming,
+}
+
 /// One stream, one outstanding request; 32 incoming records/second, no pipelining.
 pub struct Control {
     pub send: quinn::SendStream,
@@ -386,6 +395,7 @@ pub struct Control {
     filled: usize,
     started: Option<tokio::time::Instant>,
     poisoned: bool,
+    phase: ReadPhase,
 }
 impl Control {
     pub fn new((send, recv): (quinn::SendStream, quinn::RecvStream)) -> Self {
@@ -398,6 +408,7 @@ impl Control {
             filled: 0,
             started: None,
             poisoned: false,
+            phase: ReadPhase::FirstRecord,
         }
     }
     fn poison(&mut self) {
@@ -406,11 +417,25 @@ impl Control {
         self.started = None;
     }
     pub async fn write(&mut self, record: &Record) -> Result<()> {
+        // `Record::encode` already applies the length prefix and the
+        // MAX_CONTROL bound; delegate to the generic frame writer.
+        let framed = record.encode()?;
+        self.write_frame(&framed[4..]).await
+    }
+
+    /// Writes one length-prefixed raw frame (the v3 seam): payloads over
+    /// `MAX_CONTROL` are rejected locally before anything is written.
+    pub async fn write_frame(&mut self, payload: &[u8]) -> Result<()> {
         if self.poisoned {
             return Err("control stream poisoned".into());
         }
-        let bytes = record.encode()?;
-        match tokio::time::timeout(Duration::from_secs(5), self.send.write_all(&bytes)).await {
+        if payload.len() > MAX_CONTROL {
+            return Err("control too large".into());
+        }
+        let mut framed = Vec::with_capacity(payload.len() + 4);
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(payload);
+        match tokio::time::timeout(Duration::from_secs(5), self.send.write_all(&framed)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 self.poison();
@@ -422,22 +447,51 @@ impl Control {
             }
         }
     }
+
     pub async fn read(&mut self) -> Result<Record> {
-        // The first record is the handshake/RPC that establishes the session.
-        // Bound the wait before its first byte, but leave later reads idle-safe:
-        // a connected phone may say nothing for minutes between requests.
-        let first_byte =
-            (self.count == 0).then(|| tokio::time::Instant::now() + CONTROL_READ_TIMEOUT);
-        self.read_before(first_byte).await
+        let payload = self.read_frame().await?;
+        match Record::decode(&payload) {
+            Ok(record) => Ok(record),
+            Err(error) => {
+                self.poison();
+                Err(error.into())
+            }
+        }
     }
+
+    /// Reads one length-prefixed raw frame (the v3 seam), enforcing the
+    /// same MAX_CONTROL bound, rate limit, and poison rules as `read`.
+    pub async fn read_frame(&mut self) -> Result<Vec<u8>> {
+        // The first record is the handshake/RPC that establishes the
+        // session: bound the wait before its first byte, but leave later
+        // reads idle-safe (a connected phone may say nothing for minutes).
+        let first_byte = match self.phase {
+            ReadPhase::FirstRecord => Some(tokio::time::Instant::now() + CONTROL_READ_TIMEOUT),
+            ReadPhase::Streaming => None,
+        };
+        self.read_frame_before(first_byte).await
+    }
+
     /// Reads one record with a deadline that also covers the arrival of its
     /// first byte. Once any byte arrives, the rest of the record shares that
     /// same deadline.
     pub async fn read_with_timeout(&mut self, timeout: Duration) -> Result<Record> {
-        self.read_before(Some(tokio::time::Instant::now() + timeout))
-            .await
+        let payload = self
+            .read_frame_before(Some(tokio::time::Instant::now() + timeout))
+            .await?;
+        match Record::decode(&payload) {
+            Ok(record) => Ok(record),
+            Err(error) => {
+                self.poison();
+                Err(error.into())
+            }
+        }
     }
-    async fn read_before(&mut self, first_byte: Option<tokio::time::Instant>) -> Result<Record> {
+
+    async fn read_frame_before(
+        &mut self,
+        first_byte: Option<tokio::time::Instant>,
+    ) -> Result<Vec<u8>> {
         if self.poisoned {
             return Err("control stream poisoned".into());
         }
@@ -451,26 +505,13 @@ impl Control {
             return Err("control length".into());
         }
         self.fill_to(size + 4, first_byte).await?;
-        if self.window.elapsed() >= Duration::from_secs(1) {
-            self.window = tokio::time::Instant::now();
-            self.count = 0;
-        }
-        self.count += 1;
-        if self.count > 32 {
-            self.poison();
-            return Err("control rate".into());
-        }
-        let record = match Record::decode(&self.input[4..size + 4]) {
-            Ok(record) => record,
-            Err(error) => {
-                self.poison();
-                return Err(error.into());
-            }
-        };
+        let payload = self.input[4..size + 4].to_vec();
         self.filled = 0;
         self.started = None;
-        Ok(record)
+        self.phase = ReadPhase::Streaming;
+        Ok(payload)
     }
+
     async fn fill_to(
         &mut self,
         end: usize,
@@ -492,11 +533,9 @@ impl Control {
             };
             let n = match outcome {
                 Err(elapsed) => {
-                    // A record that stalled mid-frame can never be reframed
-                    // and would keep expiring against its old timestamp.
-                    if self.started.is_some() {
-                        self.poison();
-                    }
+                    // Any read timeout poisons: the peer's framing cadence
+                    // can no longer be trusted within this stream.
+                    self.poison();
                     return Err(elapsed.into());
                 }
                 Ok(Err(error)) => {
@@ -509,7 +548,22 @@ impl Control {
                 }
                 Ok(Ok(Some(n))) => n,
             };
-            self.started.get_or_insert_with(tokio::time::Instant::now);
+            if n > 0 && self.started.is_none() {
+                // First byte of a new record: anchor the rate-limit window
+                // here, not at record completion, so byte-trickling across
+                // a window boundary cannot bypass the 32 records/s limit.
+                let now = tokio::time::Instant::now();
+                if now.duration_since(self.window) >= Duration::from_secs(1) {
+                    self.window = now;
+                    self.count = 0;
+                }
+                self.count += 1;
+                if self.count > 32 {
+                    self.poison();
+                    return Err("control rate".into());
+                }
+                self.started = Some(now);
+            }
             self.filled += n;
         }
         Ok(())

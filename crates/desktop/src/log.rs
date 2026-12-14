@@ -4,7 +4,7 @@
 //! Debug lines appear only with `OMAMIC_LOG=debug`.
 
 use std::fmt::Arguments;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,15 +68,16 @@ pub fn write(level: Level, line: Arguments) {
     if level == Level::Debug && !sink.debug {
         return;
     }
+    // A closed or broken stderr pipe must never panic a daemon thread.
     if sink.journal {
-        eprintln!("<{}>{line}", level as u8);
+        let _ = writeln!(std::io::stderr(), "<{}>{line}", level as u8);
     } else if sink.timed {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        eprintln!("{} omamic: {line}", utc(now));
+        let _ = writeln!(std::io::stderr(), "{} omamic: {line}", utc(now));
     } else {
-        eprintln!("omamic: {line}");
+        let _ = writeln!(std::io::stderr(), "omamic: {line}");
     }
 }
 

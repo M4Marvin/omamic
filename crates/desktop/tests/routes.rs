@@ -131,6 +131,28 @@ fn capabilities() -> Message {
     Message::Capabilities { desktop: None }
 }
 
+/// Whether `program` is an executable on PATH, so ignored tests can skip
+/// with a reason instead of panicking on a missing sound-server binary.
+/// When `OMAMIC_REQUIRE_AUDIO_TESTS` is non-empty or `CI` is set, a missing
+/// binary panics instead: CI must never silently skip the audio suite.
+fn tool_available(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let found = std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            dir.join(program)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    });
+    let required = std::env::var_os("OMAMIC_REQUIRE_AUDIO_TESTS")
+        .is_some_and(|value| !value.is_empty())
+        || std::env::var_os("CI").is_some();
+    if !found && required {
+        panic!("required audio test binary missing: {program}");
+    }
+    found
+}
+
 struct Agent {
     fixture: Fixture,
     daemon: usize,
@@ -514,6 +536,10 @@ async fn owner(agent: &Agent) -> (quinn::Connection, Control) {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire executable; run in nix develop"]
 async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
+    if !tool_available("pipewire") {
+        eprintln!("SKIP: requires pipewire executable; run in nix develop");
+        return;
+    }
     let agent = start("routes", private_routes()).await;
     let (_connection, mut control) = owner(&agent).await;
     let microphone = mic(1);
@@ -586,6 +612,10 @@ async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire executable; run in nix develop"]
 async fn the_followed_default_output_is_reported_while_listening() {
+    if !tool_available("pipewire") {
+        eprintln!("SKIP: requires pipewire executable; run in nix develop");
+        return;
+    }
     let agent = start("default", private_routes()).await;
     let (_connection, mut control) = owner(&agent).await;
     let set_default = |name| set_default(&agent.directory, "default.audio.sink", name);
@@ -615,6 +645,10 @@ async fn the_followed_default_output_is_reported_while_listening() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire executable; run in nix develop"]
 async fn a_second_phone_takes_over_only_with_the_current_generation() {
+    if !tool_available("pipewire") {
+        eprintln!("SKIP: requires pipewire executable; run in nix develop");
+        return;
+    }
     let Agent {
         mut fixture,
         endpoint,
@@ -683,6 +717,10 @@ async fn a_second_phone_takes_over_only_with_the_current_generation() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire executable; run in nix develop"]
 async fn forgetting_a_phone_from_the_command_line_disconnects_it() {
+    if !tool_available("pipewire") {
+        eprintln!("SKIP: requires pipewire executable; run in nix develop");
+        return;
+    }
     let agent = start("forget", private_routes()).await;
     let cli = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_omamic"))
@@ -774,6 +812,10 @@ async fn longest_gap(
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire and wireplumber executables; run in nix develop"]
 async fn the_default_output_is_followed_without_reopening_the_capture() {
+    if !tool_available("pipewire") || !tool_available("wireplumber") {
+        eprintln!("SKIP: requires pipewire and wireplumber executables; run in nix develop");
+        return;
+    }
     let session = Sound::PipeWire {
         config: SESSION,
         wireplumber: true,
@@ -868,6 +910,10 @@ fn pulse_named(directory: &std::path::Path, kind: &str, name: &str) -> usize {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
 async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
+    if !tool_available("pulseaudio") {
+        eprintln!("SKIP: requires the pulseaudio executable; run in nix develop");
+        return;
+    }
     let agent = start("pulse-voice", Sound::Pulse { script: PULSE }).await;
     let directory = agent.directory.clone();
     assert_eq!(pulse_named(&directory, "sources", "omamic.microphone"), 1);
@@ -931,6 +977,10 @@ async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
 async fn pulseaudio_follows_the_default_output_while_listening() {
+    if !tool_available("pulseaudio") {
+        eprintln!("SKIP: requires the pulseaudio executable; run in nix develop");
+        return;
+    }
     let agent = start("pulse-follow", Sound::Pulse { script: PULSE }).await;
     let directory = agent.directory.clone();
     let pactl = |args: &[&str]| run(&directory, "pactl", args);
@@ -989,6 +1039,10 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
 async fn pulseaudio_refuses_its_own_sink_and_leaves_nothing_behind() {
+    if !tool_available("pulseaudio") {
+        eprintln!("SKIP: requires the pulseaudio executable; run in nix develop");
+        return;
+    }
     let agent = start("pulse-own", Sound::Pulse { script: PULSE }).await;
     let directory = agent.directory.clone();
     let (connection, mut control) = owner(&agent).await;
@@ -1027,6 +1081,10 @@ async fn pulseaudio_refuses_its_own_sink_and_leaves_nothing_behind() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
 async fn a_second_omamic_leaves_the_running_microphone_alone() {
+    if !tool_available("pulseaudio") {
+        eprintln!("SKIP: requires the pulseaudio executable; run in nix develop");
+        return;
+    }
     let agent = start("pulse-second", Sound::Pulse { script: PULSE }).await;
     let modules = || run(&agent.directory, "pactl", &["list", "short", "modules"]);
     let before = modules();
@@ -1046,6 +1104,10 @@ async fn a_second_omamic_leaves_the_running_microphone_alone() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire executable; run in nix develop"]
 async fn an_engine_that_cannot_listen_stops_omamic_with_its_cause() {
+    if !tool_available("pipewire") {
+        eprintln!("SKIP: requires pipewire executable; run in nix develop");
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let agent = start("busy", private_routes()).await;
     let other = agent.directory.join("other");

@@ -166,7 +166,6 @@ class SessionController(private val app: Application) {
 
     private val usbScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val usbChecks = Channel<Unit>(Channel.CONFLATED)
-    private var watchUsbWhenIdle = false
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { checkUsb() }
     }

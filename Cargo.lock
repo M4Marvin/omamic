@@ -1400,6 +1400,7 @@ dependencies = [
  "nnnoiseless",
  "omamic-core",
  "pipewire",
+ "proptest",
  "qrcode",
  "quinn",
  "rcgen",
@@ -1446,6 +1447,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "omamic-core",
+ "proptest",
  "quinn",
  "rcgen",
  "rtrb",
@@ -1453,6 +1455,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "uniffi",
+]
+
+[[package]]
+name = "omamic-state"
+version = "0.7.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

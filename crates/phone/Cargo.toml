@@ -23,5 +23,9 @@ uniffi.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "=0.2.191"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+proptest = "=1.12.0"
+
 [lints]
 workspace = true

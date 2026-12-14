@@ -181,6 +181,13 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Pure reconnect delay for `attempt` (already capped by the caller at 5, but
+/// saturating here too): 500ms doubling to 15s, plus jitter under 250ms.
+fn reconnect_delay(attempt: u32, jitter_sample: u64) -> Duration {
+    let base_ms = (500_u64 << attempt.min(5)).min(15_000);
+    Duration::from_millis(base_ms + jitter_sample % 250)
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Status {
     pub state: SessionState,
@@ -727,7 +734,7 @@ impl Media {
                 // down) instead of failing the whole session.
                 if !e.fits(limit) {
                     self.outbox.sender.note_oversized();
-                    e.adapt(false)?;
+                    e.adapt(false, Instant::now())?;
                     self.outbox.log_oversized();
                     continue;
                 }
@@ -735,7 +742,7 @@ impl Media {
                     Ok(len) => len,
                     Err("codec frame/limit") => {
                         self.outbox.sender.note_oversized();
-                        e.adapt(false)?;
+                        e.adapt(false, Instant::now())?;
                         self.outbox.log_oversized();
                         continue;
                     }
@@ -746,7 +753,7 @@ impl Media {
                     return Err(Failure::AudioDiscontinuity.into());
                 }
                 self.outbox.pending = Some(len);
-                e.adapt(self.outbox.flush(&self.connection).await?)?;
+                e.adapt(self.outbox.flush(&self.connection).await?, Instant::now())?;
             }
             self.capture_block = None;
         }
@@ -2071,10 +2078,26 @@ impl Supervisor {
         }
         self.attempt = (self.attempt + 1).min(5);
         let mut random = [0u8; 2];
-        let _ = getrandom::fill(&mut random);
-        let backoff =
-            (500u64 << self.attempt).min(15000) + u64::from(u16::from_ne_bytes(random)) % 250;
-        self.retry = Some(tokio::time::Instant::now() + Duration::from_millis(backoff));
+        // Entropy failure: warn once and mix the wall clock (matching the
+        // desktop backoff fallback) instead of collapsing jitter to zero.
+        let jitter = match getrandom::fill(&mut random) {
+            Ok(()) => u64::from(u16::from_ne_bytes(random)),
+            Err(error) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    crate::platform::log_warning(&format!(
+                        "reconnect jitter entropy unavailable ({error}); mixing wall clock"
+                    ));
+                }
+                let since_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let sample = since_epoch.subsec_nanos() as u64
+                    ^ since_epoch.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                if sample == 0 { 1 } else { sample }
+            }
+        };
+        self.retry = Some(tokio::time::Instant::now() + reconnect_delay(self.attempt, jitter));
     }
 }
 
@@ -2474,6 +2497,25 @@ mod tests {
         let reply = connected.rpc(Message::GetState {}).await?;
         assert!(matches!(reply, Message::Status { .. }));
         Ok(())
+    }
+
+    #[test]
+    fn reconnect_delay_bounds_jitter_and_saturates() {
+        for attempt in [0, 1, 2, 3, 4, 5, 6, u32::MAX] {
+            let base = (500_u64 << attempt.min(5)).min(15_000);
+            assert_eq!(reconnect_delay(attempt, 0), Duration::from_millis(base));
+            assert_eq!(
+                reconnect_delay(attempt, 249),
+                Duration::from_millis(base + 249)
+            );
+            assert_eq!(
+                reconnect_delay(attempt, u64::MAX),
+                Duration::from_millis(base + u64::MAX % 250)
+            );
+            if attempt >= 5 {
+                assert_eq!(reconnect_delay(attempt, 7), reconnect_delay(5, 7));
+            }
+        }
     }
 
     #[test]

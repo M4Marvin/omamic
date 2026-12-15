@@ -1,6 +1,9 @@
 use super::mic::{Backoff, Control, render};
 use crate::log::warning;
-use crate::server::{AudioHardware, CaptureCommand, CaptureOperation, Demand};
+use crate::server::{
+    ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, CommandTicket,
+    Demand, route_reply_open,
+};
 use libpulse_binding as pulse;
 use omamic_core::{pcm, protocol::Route, wake::Wake};
 use pulse::context::{Context, FlagSet as ContextFlags, State as ContextState};
@@ -423,14 +426,14 @@ fn serve(
             let _ = drained.drain();
         }),
     );
-    serve_connected(claim, &mut server, route, &saved, trusted)
+    serve_connected(claim, &mut server, route, saved, trusted)
 }
 
 fn serve_connected(
     claim: &crate::server::Claim,
     server: &mut Server,
     route: Route,
-    saved: &crate::persistence::LoadedSettings,
+    saved: crate::persistence::LoadedSettings,
     trusted: Option<bool>,
 ) -> Result<()> {
     server.remove_stale()?;
@@ -455,6 +458,9 @@ fn serve_connected(
         }),
     );
     let route_state = crate::server::state_route(&route);
+    let label = crate::server::saved_label(&saved.settings, &route_state);
+    let paired_empty = saved.paired_empty;
+    let backend_closed = Arc::new(AtomicBool::new(false));
     let hardware = AudioHardware {
         rig: crate::media_pump::SessionAudioRig {
             mic: producer,
@@ -465,17 +471,19 @@ fn serve_connected(
         },
         mic_available: Arc::new(AtomicBool::new(true)),
         route: route_state.clone(),
-        label: crate::server::saved_label(&saved.settings, &route_state),
+        label,
         outputs,
         commands: super::CommandSender::Pulse(CommandSender {
             queue,
             wake: commands_wake,
         }),
-        command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        backend_closed: backend_closed.clone(),
+        loaded: saved,
         trusted_override: trusted,
         ui: {
             let ui = crate::ui_state::UiState::new(true);
-            ui.set_paired_empty(saved.paired_empty);
+            ui.set_paired_empty(paired_empty);
             ui
         },
     };
@@ -488,6 +496,8 @@ fn serve_connected(
         &changed,
         &wake,
     );
+    backend_closed.store(true, Ordering::Release);
+    drop(commands);
     let finished = network.finish();
     if let Some(capture) = capture {
         capture.close();
@@ -531,6 +541,7 @@ fn pump(
     changed: &Cell<bool>,
     wake: &Wake,
 ) -> Result<()> {
+    let mut active_seq = ActiveSequencer::new();
     while !stopped() {
         step(&mut server.mainloop, None)?;
         if !server.healthy() {
@@ -544,8 +555,13 @@ fn pump(
         {
             capture.follow(server.default_sink()?);
         }
-        while let Ok((operation, _permit)) = commands.try_recv() {
-            handle(server, capture, operation, wake)?;
+        while let Ok((ticket, operation, _permit)) = commands.try_recv() {
+            if !ticket.is_cancelled() {
+                handle(server, capture, &ticket, operation, wake, &mut active_seq)?;
+            }
+            if !server.healthy() {
+                return Err("PulseAudio connection lost".into());
+            }
         }
     }
     Ok(())
@@ -554,33 +570,49 @@ fn pump(
 fn handle(
     server: &mut Server,
     capture: &mut Option<Capture>,
+    ticket: &CommandTicket,
     operation: CaptureOperation,
     wake: &Wake,
+    active_seq: &mut ActiveSequencer,
 ) -> Result<()> {
     match operation {
         CaptureOperation::Active(active, reply) => {
-            let applied = capture
-                .as_mut()
-                .is_some_and(|capture| capture.set_active(server, active).is_ok());
-            let _ = reply.send(applied);
+            let applied = match active_seq.admit(ticket) {
+                ActiveAdmit::Cancelled => None,
+                ActiveAdmit::Stale => Some(false),
+                ActiveAdmit::Apply => Some(
+                    capture
+                        .as_mut()
+                        .is_some_and(|capture| capture.set_active(server, active).is_ok()),
+                ),
+            };
+            if let Some(applied) = applied {
+                let _ = reply.send(applied);
+            }
         }
         CaptureOperation::Inventory(reply) => {
-            let _ = reply.send(capture::outputs(server).map_err(|e| e.to_string()));
+            if !reply.is_closed() {
+                let _ = reply.send(capture::outputs(server).map_err(|e| e.to_string()));
+            }
         }
         CaptureOperation::Route(route, reply) => {
-            let opened = match Capture::open(server, &route, wake.clone()) {
-                Ok((next, opened)) => {
-                    if let Some(old) = capture.replace(next) {
-                        old.close();
+            if route_reply_open(ticket, &reply) {
+                match Capture::open(server, &route, wake.clone()) {
+                    Ok((next, opened)) => {
+                        let delivered =
+                            route_reply_open(ticket, &reply) && reply.send(Some(opened)).is_ok();
+                        if !delivered {
+                            next.close();
+                        } else if let Some(old) = capture.replace(next) {
+                            old.close();
+                        }
                     }
-                    Some(opened)
+                    Err(error) => {
+                        warning!("capture route unavailable: {error}");
+                        let _ = reply.send(None);
+                    }
                 }
-                Err(error) => {
-                    warning!("capture route unavailable: {error}");
-                    None
-                }
-            };
-            let _ = reply.send(opened);
+            }
         }
     }
     if server.healthy() {

@@ -2,7 +2,10 @@ mod capture;
 
 use super::mic::{Backoff, Control, render};
 use crate::log::{debug, error, warning};
-use crate::server::{AudioHardware, CaptureCommand, CaptureOperation, Demand};
+use crate::server::{
+    ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, Demand,
+    route_reply_open,
+};
 use omamic_core::pcm::{self, PcmConsumer};
 use omamic_core::protocol::Route;
 use omamic_core::wake::Wake;
@@ -81,23 +84,29 @@ fn serve(
         .cloned()
         .unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
     let route_state = crate::server::state_route(&route);
+    let label = crate::server::saved_label(&saved.settings, &route_state);
+    let paired_empty = saved.paired_empty;
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_rc(None)?;
     let _core_listener = watch_core(&core, mainloop);
     let graph = Rc::new(capture::Graph::new(&core, mainloop)?);
     let wake = Wake::try_new()?;
-    let (capture, opened) = capture::open(&core, &graph, &route, wake.clone())
+    let (mut capture, opened) = capture::open(&core, &graph, &route, wake.clone())
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
         .ok()
         .unzip();
+    if let Some(capture) = &mut capture {
+        capture.commit_watch(&graph);
+    }
     let (commands, operations) = pw::channel::channel::<CaptureCommand>();
-    let _commands = operations.attach(
+    let commands_attachment = operations.attach(
         mainloop.loop_(),
         answer(core.clone(), graph.clone(), capture, wake.clone()),
     );
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let (demand, demands) = rtrb::RingBuffer::new(8);
+    let backend_closed = Arc::new(AtomicBool::new(false));
     let hardware = AudioHardware {
         rig: crate::media_pump::SessionAudioRig {
             mic: producer,
@@ -108,14 +117,16 @@ fn serve(
         },
         mic_available: Arc::new(AtomicBool::new(true)),
         route: route_state.clone(),
-        label: crate::server::saved_label(&saved.settings, &route_state),
+        label,
         outputs: graph.changes(),
         commands: crate::audio::CommandSender::PipeWire(commands),
-        command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        backend_closed: backend_closed.clone(),
+        loaded: saved,
         trusted_override,
         ui: {
             let ui = crate::ui_state::UiState::new(true);
-            ui.set_paired_empty(saved.paired_empty);
+            ui.set_paired_empty(paired_empty);
             ui
         },
     };
@@ -145,6 +156,8 @@ fn serve(
         on_streaming,
     )?;
     mainloop.run();
+    backend_closed.store(true, Ordering::Release);
+    drop(commands_attachment);
     drop(microphone);
     control.report();
     network.map_or(Ok(()), crate::server::Network::finish)
@@ -209,26 +222,52 @@ fn answer(
     wake: Wake,
 ) -> impl Fn(CaptureCommand) {
     let capture = RefCell::new(capture);
-    move |(operation, _permit)| match operation {
-        CaptureOperation::Active(active, reply) => {
-            let applied = capture
-                .borrow()
-                .as_ref()
-                .is_some_and(|capture| capture.stream.set_active(active).is_ok());
-            let _ = reply.send(applied);
+    let active_seq = RefCell::new(ActiveSequencer::new());
+    move |(ticket, operation, _permit)| {
+        if ticket.is_cancelled() {
+            return;
         }
-        CaptureOperation::Inventory(reply) => {
-            let _ = reply.send(Ok(graph.endpoints()));
-        }
-        CaptureOperation::Route(route, reply) => {
-            let opened = capture::open(&core, &graph, &route, wake.clone())
-                .inspect_err(|error| warning!("capture route unavailable: {error}"))
-                .ok()
-                .map(|(next, opened)| {
-                    capture.replace(Some(next));
-                    opened
-                });
-            let _ = reply.send(opened);
+        match operation {
+            CaptureOperation::Active(active, reply) => {
+                let applied = match active_seq.borrow_mut().admit(&ticket) {
+                    ActiveAdmit::Cancelled => return,
+                    ActiveAdmit::Stale => false,
+                    ActiveAdmit::Apply => capture
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|capture| capture.stream.set_active(active).is_ok()),
+                };
+                let _ = reply.send(applied);
+            }
+            CaptureOperation::Inventory(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(Ok(graph.endpoints()));
+                }
+            }
+            CaptureOperation::Route(route, reply) => {
+                if !route_reply_open(&ticket, &reply) {
+                    return;
+                }
+                match capture::open(&core, &graph, &route, wake.clone()) {
+                    Ok((mut next, opened)) => {
+                        if !route_reply_open(&ticket, &reply) {
+                            drop(next);
+                            return;
+                        }
+                        if reply.send(Some(opened)).is_err() {
+                            drop(next);
+                            return;
+                        }
+                        next.commit_watch(&graph);
+                        let _old = capture.replace(Some(next));
+                        drop(_old);
+                    }
+                    Err(error) => {
+                        warning!("capture route unavailable: {error}");
+                        let _ = reply.send(None);
+                    }
+                }
+            }
         }
     }
 }

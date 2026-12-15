@@ -22,9 +22,11 @@ const IDENTITY_LIMIT: usize = 64 * 1024;
 /// Startup settings plus the trust-derived paired-empty projection,
 /// computed by server::load_startup_settings (the store itself only
 /// returns the persisted settings value).
+#[derive(Clone)]
 pub struct LoadedSettings {
     pub settings: PersistedSettings,
     pub paired_empty: bool,
+    pub trust: Result<TrustStore, String>,
 }
 
 /// Why a persist failed. The split is the durability contract shared by
@@ -246,10 +248,12 @@ fn emit_result(
 #[derive(Clone)]
 pub struct PersistenceHandle {
     tx: mpsc::UnboundedSender<PersistCommand>,
+    events: mpsc::UnboundedSender<CoordinatorInput>,
 }
 
 impl PersistenceHandle {
     pub fn spawn(store: DesktopStore, events: mpsc::UnboundedSender<CoordinatorInput>) -> Self {
+        let handle_events = events.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(command) = rx.recv().await {
@@ -281,7 +285,10 @@ impl PersistenceHandle {
                 }
             }
         });
-        Self { tx }
+        Self {
+            tx,
+            events: handle_events,
+        }
     }
 
     pub fn save_settings(&self, op: OpId, settings: PersistedSettings) {
@@ -290,7 +297,14 @@ impl PersistenceHandle {
             .send(PersistCommand::SaveSettings { op, settings })
             .is_err()
         {
-            warning!("persistence writer is gone; settings save lost");
+            warning!("persistence writer is gone; reporting settings save failed");
+            emit(
+                &self.events,
+                DesktopEvent::SettingsPersisted {
+                    op,
+                    result: Err(Code::Busy),
+                },
+            );
         }
     }
 
@@ -300,7 +314,14 @@ impl PersistenceHandle {
             .send(PersistCommand::SaveTrust { op, trust })
             .is_err()
         {
-            warning!("persistence writer is gone; trust save lost");
+            warning!("persistence writer is gone; reporting trust save failed");
+            emit(
+                &self.events,
+                DesktopEvent::TrustPersisted {
+                    op,
+                    result: Err(Code::Busy),
+                },
+            );
         }
     }
 
@@ -524,6 +545,33 @@ mod tests {
         match events_rx.recv().await.expect("storage uncertain event") {
             CoordinatorInput::Desktop(DesktopEvent::StorageDurabilityUncertain) => {}
             _other => panic!("expected StorageDurabilityUncertain second"),
+        }
+    }
+
+    #[test]
+    fn dead_actor_immediately_reports_busy_for_settings_and_trust() {
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        drop(closed_rx);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let handle = PersistenceHandle {
+            tx: closed_tx,
+            events: events_tx,
+        };
+        handle.save_settings(OpId(3), PersistedSettings::default());
+        match events_rx.try_recv().expect("immediate settings failure") {
+            CoordinatorInput::Desktop(DesktopEvent::SettingsPersisted { op, result }) => {
+                assert_eq!(op, OpId(3));
+                assert_eq!(result, Err(Code::Busy));
+            }
+            _other => panic!("expected SettingsPersisted Busy"),
+        }
+        handle.save_trust(OpId(4), TrustStore::new());
+        match events_rx.try_recv().expect("immediate trust failure") {
+            CoordinatorInput::Desktop(DesktopEvent::TrustPersisted { op, result }) => {
+                assert_eq!(op, OpId(4));
+                assert_eq!(result, Err(Code::Busy));
+            }
+            _other => panic!("expected TrustPersisted Busy"),
         }
     }
 }

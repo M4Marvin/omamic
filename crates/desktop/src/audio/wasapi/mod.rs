@@ -2,7 +2,10 @@ mod capture;
 
 use crate::audio::backoff::Backoff;
 use crate::log::{error, warning};
-use crate::server::{AudioHardware, CaptureCommand, CaptureOperation, CaptureRoute, Demand};
+use crate::server::{
+    ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, CaptureRoute,
+    CommandTicket, Demand, RouteGenTracker, route_reply_open,
+};
 use capture::{Capture, Result};
 use omamic_core::wake::Wake;
 use omamic_core::{
@@ -307,6 +310,10 @@ type Permit = tokio::sync::OwnedSemaphorePermit;
 
 pub enum DeviceWork {
     Command(CaptureCommand),
+    RouteFinished {
+        route_gen: u64,
+        committed: Option<(Route, Option<String>)>,
+    },
     Reopen,
     /// An endpoint appeared, went away or was reconfigured.
     Changed,
@@ -346,15 +353,67 @@ impl CommandSender {
 
 /// What is left for the audio thread once the slow COM work is done.
 enum Ready {
-    Active(bool, tokio::sync::oneshot::Sender<bool>, Permit),
-    Route(
-        Option<Opened<Box<Capture>>>,
+    Active(
+        CommandTicket,
         bool,
-        tokio::sync::oneshot::Sender<Option<CaptureRoute>>,
+        tokio::sync::oneshot::Sender<bool>,
         Permit,
     ),
+    Route {
+        route_gen: u64,
+        ticket: CommandTicket,
+        capture: Option<Opened<Box<Capture>>>,
+        follows: bool,
+        route: Route,
+        capture_id: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Option<CaptureRoute>>,
+        _permit: Permit,
+    },
     Render(Opened<MicSink>),
-    Moved(Option<Opened<Box<Capture>>>),
+    Moved {
+        route_gen: u64,
+        capture: Option<Opened<Box<Capture>>>,
+    },
+}
+
+fn reopen_route(route: &Route, capture: &mut Option<String>, route_gen: u64) -> Ready {
+    let opened = Capture::open(route)
+        .inspect_err(|error| warning!("capture route unavailable: {error}"))
+        .ok();
+    *capture = opened.as_ref().map(|c| c.id.clone());
+    Ready::Moved {
+        route_gen,
+        capture: opened.map(Box::new).map(Opened),
+    }
+}
+
+fn check_devices(
+    route: &Route,
+    capture: &mut Option<String>,
+    route_gen: u64,
+    last_outputs: &mut Vec<Endpoint>,
+    outputs: &tokio::sync::watch::Sender<()>,
+    mic_available: &AtomicBool,
+    ready: &Handoff,
+) -> std::result::Result<Option<Ready>, ()> {
+    // The 3 s poll also lands here: only a real device change
+    // may wake the phone's route list, not the timer.
+    let current = capture::outputs().unwrap_or_default();
+    if current != *last_outputs {
+        outputs.send_replace(());
+        *last_outputs = current;
+    }
+    if !mic_available.load(Ordering::Acquire)
+        && let Ok(sink) = MicSink::open()
+    {
+        ready.send(Ready::Render(Opened(sink))).map_err(|_| ())?;
+    }
+    let follow = matches!(route, Route::Mirror { name: None });
+    let selected = capture::select(route)
+        .ok()
+        .and_then(|device| device.get_id().ok());
+    Ok((follow && (*capture).as_deref() != selected.as_deref())
+        .then(|| reopen_route(route, capture, route_gen)))
 }
 
 /// Enumerates and opens devices, which can take far longer than an audio
@@ -374,6 +433,10 @@ fn serve_devices(
         return;
     }
     let _com = Com;
+    let mut committed_gen: u64 = 0;
+    let mut next_route_gen: u64 = 1;
+    let mut in_flight_routes: usize = 0;
+    let mut devices_dirty: bool = false;
     let mut last_outputs: Vec<Endpoint> = capture::outputs().unwrap_or_default();
     let mut callbacks = DeviceEventCallbacks::new();
     let default = notify.clone();
@@ -399,13 +462,6 @@ fn serve_devices(
             )
         })
         .ok();
-    let reopen = |route: &Route, capture: &mut Option<String>| {
-        let opened = Capture::open(route)
-            .inspect_err(|error| warning!("capture route unavailable: {error}"))
-            .ok();
-        *capture = opened.as_ref().map(|c| c.id.clone());
-        Ready::Moved(opened.map(Box::new).map(Opened))
-    };
     loop {
         let follow = matches!(route, Route::Mirror { name: None });
         let received = if registration.is_some() {
@@ -421,50 +477,112 @@ fn serve_devices(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let next = match received {
-            DeviceWork::Command((CaptureOperation::Inventory(reply), _permit)) => {
-                let _ = reply.send(capture::outputs().map_err(|e| e.to_string()));
-                None
-            }
-            DeviceWork::Command((CaptureOperation::Active(active, reply), permit)) => {
-                Some(Ready::Active(active, reply, permit))
-            }
-            DeviceWork::Command((CaptureOperation::Route(request, reply), permit)) => {
-                let opened = Capture::open(&request)
-                    .inspect_err(|error| warning!("capture route unavailable: {error}"))
-                    .ok();
-                if let Some(opened) = &opened {
-                    capture = Some(opened.id.clone());
-                    route = request;
+            DeviceWork::Command((ticket, operation, permit)) => {
+                if ticket.is_cancelled() {
+                    None
+                } else {
+                    match operation {
+                        CaptureOperation::Inventory(reply) => {
+                            let _ = reply.send(capture::outputs().map_err(|e| e.to_string()));
+                            None
+                        }
+                        CaptureOperation::Active(active, reply) => {
+                            Some(Ready::Active(ticket, active, reply, permit))
+                        }
+                        CaptureOperation::Route(request, reply) => {
+                            if !route_reply_open(&ticket, &reply) {
+                                None
+                            } else {
+                                match Capture::open(&request) {
+                                    Ok(opened) => {
+                                        if !route_reply_open(&ticket, &reply) {
+                                            drop(opened);
+                                            None
+                                        } else {
+                                            let route_gen = next_route_gen;
+                                            next_route_gen += 1;
+                                            in_flight_routes += 1;
+                                            let capture_id = Some(opened.id.clone());
+                                            let follows =
+                                                matches!(request, Route::Mirror { name: None });
+                                            Some(Ready::Route {
+                                                route_gen,
+                                                ticket,
+                                                capture: Some(Opened(Box::new(opened))),
+                                                follows,
+                                                route: request,
+                                                capture_id,
+                                                reply,
+                                                _permit: permit,
+                                            })
+                                        }
+                                    }
+                                    Err(error) => {
+                                        warning!("capture route unavailable: {error}");
+                                        let _ = reply.send(None);
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                Some(Ready::Route(
-                    opened.map(Box::new).map(Opened),
-                    matches!(route, Route::Mirror { name: None }),
-                    reply,
-                    permit,
-                ))
             }
-            DeviceWork::Reopen if follow => Some(reopen(&route, &mut capture)),
-            DeviceWork::Reopen => None,
-            DeviceWork::Changed => {
-                // The 3 s poll also lands here: only a real device change
-                // may wake the phone's route list, not the timer.
-                let current = capture::outputs().unwrap_or_default();
-                if current != last_outputs {
-                    outputs.send_replace(());
-                    last_outputs = current;
-                }
-                if !mic_available.load(Ordering::Acquire)
-                    && let Ok(sink) = MicSink::open()
-                    && ready.send(Ready::Render(Opened(sink))).is_err()
+            DeviceWork::RouteFinished {
+                route_gen,
+                committed,
+            } => {
+                in_flight_routes = in_flight_routes.saturating_sub(1);
+                let mut next = None;
+                if let Some((committed_route, committed_capture)) = committed
+                    && route_gen > committed_gen
                 {
-                    return;
+                    committed_gen = route_gen;
+                    route = committed_route;
+                    capture = committed_capture;
+                    if devices_dirty {
+                        devices_dirty = false;
+                        match check_devices(
+                            &route,
+                            &mut capture,
+                            committed_gen,
+                            &mut last_outputs,
+                            &outputs,
+                            &mic_available,
+                            &ready,
+                        ) {
+                            Ok(ready_item) => next = ready_item,
+                            Err(()) => return,
+                        }
+                    }
                 }
-                (follow
-                    && capture::select(&route)
-                        .ok()
-                        .and_then(|device| device.get_id().ok())
-                        != capture)
-                    .then(|| reopen(&route, &mut capture))
+                if in_flight_routes == 0 {
+                    devices_dirty = false;
+                }
+                next
+            }
+            DeviceWork::Reopen => {
+                if in_flight_routes > 0 {
+                    devices_dirty = true;
+                }
+                follow.then(|| reopen_route(&route, &mut capture, committed_gen))
+            }
+            DeviceWork::Changed => {
+                if in_flight_routes > 0 {
+                    devices_dirty = true;
+                }
+                match check_devices(
+                    &route,
+                    &mut capture,
+                    committed_gen,
+                    &mut last_outputs,
+                    &outputs,
+                    &mic_available,
+                    &ready,
+                ) {
+                    Ok(next) => next,
+                    Err(()) => return,
+                }
             }
             DeviceWork::Closed => return,
         };
@@ -518,6 +636,10 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     let trusted_override = trusted;
     let route = route.unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
     let route_state = crate::server::state_route(&route);
+    let label = crate::server::saved_label(&saved.settings, &route_state);
+    let paired_empty = saved.paired_empty;
+    let check_updates = saved.settings.check_updates;
+    let backend_closed = Arc::new(AtomicBool::new(false));
     let mut render = MicSink::open()
         .inspect_err(|error| warning!("virtual microphone unavailable: {error}"))
         .ok();
@@ -536,6 +658,7 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     let (commands, work) = CommandSender::channel();
     let notify = commands.notifier();
     let reopen = commands.notifier();
+    let route_finished = commands.notifier();
     let (outputs_changed, outputs) = tokio::sync::watch::channel(());
     let (mut resolved, output) =
         tokio::sync::watch::channel(capture.as_ref().map(|c| c.id.clone()));
@@ -563,21 +686,18 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
             },
             mic_available: mic_available.clone(),
             route: route_state.clone(),
-            label: crate::server::saved_label(&saved.settings, &route_state),
+            label,
             outputs,
             commands,
-            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            backend_closed: backend_closed.clone(),
+            loaded: saved,
             trusted_override,
             ui: ui.clone(),
         },
         stop,
     )?;
-    let _tray = crate::windows::tray::start(
-        ui.clone(),
-        saved.paired_empty,
-        saved.settings.check_updates,
-        stop,
-    );
+    let _tray = crate::windows::tray::start(ui.clone(), paired_empty, check_updates, stop);
     let signal = Arc::new(Signal::new()?);
     let (prepared, ready) = mpsc::sync_channel(4);
     let prepared = Handoff {
@@ -604,41 +724,90 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     let mut mono = [0u8; pcm::CAPACITY * 4];
     let mut stereo = [0u8; pcm::CAPACITY * 8];
     *lock_stop_signal() = signal.0 as isize;
+    let mut active_seq = ActiveSequencer::new();
+    let mut audio_route_gen = RouteGenTracker::new();
     while !STOP.load(Ordering::Acquire) && !devices.is_finished() {
         while let Ok(next) = ready.try_recv() {
             match next {
-                Ready::Active(active, reply, _permit) => {
-                    let ok = match &mut capture {
-                        Some(c) => c.set_active(active).is_ok(),
-                        None => follow,
+                Ready::Active(ticket, active, reply, _permit) => match active_seq.admit(&ticket) {
+                    ActiveAdmit::Cancelled => {}
+                    ActiveAdmit::Stale => {
+                        let _ = reply.send(false);
+                    }
+                    ActiveAdmit::Apply => {
+                        let ok = match &mut capture {
+                            Some(c) => c.set_active(active).is_ok(),
+                            None => follow,
+                        };
+                        listening = active && ok;
+                        let _ = reply.send(ok);
+                    }
+                },
+                Ready::Route {
+                    route_gen,
+                    ticket,
+                    capture: opened,
+                    follows,
+                    route: new_route,
+                    capture_id,
+                    reply,
+                    _permit,
+                } => {
+                    if !audio_route_gen.is_newer(route_gen) || !route_reply_open(&ticket, &reply) {
+                        let _ = route_finished.send(DeviceWork::RouteFinished {
+                            route_gen,
+                            committed: None,
+                        });
+                        continue;
+                    }
+                    let Some(Opened(next)) = opened else {
+                        let _ = reply.send(None);
+                        let _ = route_finished.send(DeviceWork::RouteFinished {
+                            route_gen,
+                            committed: None,
+                        });
+                        continue;
                     };
-                    listening = active && ok;
-                    let _ = reply.send(ok);
-                }
-                Ready::Route(opened, follows, reply, _permit) => {
-                    let result = opened.map(|Opened(next)| {
-                        let (producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
-                        captured = producer;
-                        fault = Arc::new(AtomicBool::new(false));
-                        follow = follows;
-                        listening = false;
-                        let output;
-                        (resolved, output) = tokio::sync::watch::channel(Some(next.id.clone()));
-                        capture = Some(*next);
-                        CaptureRoute {
-                            samples,
-                            fault: fault.clone(),
-                            resolved: output,
-                        }
+                    let next = *next;
+                    let (producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+                    let new_fault = Arc::new(AtomicBool::new(false));
+                    let (resolved_tx, output) = tokio::sync::watch::channel(Some(next.id.clone()));
+                    let route = CaptureRoute {
+                        samples,
+                        fault: new_fault.clone(),
+                        resolved: output,
+                    };
+                    if reply.send(Some(route)).is_err() {
+                        let _ = route_finished.send(DeviceWork::RouteFinished {
+                            route_gen,
+                            committed: None,
+                        });
+                        continue;
+                    }
+                    let _ = audio_route_gen.admit_route(route_gen);
+                    captured = producer;
+                    fault = new_fault;
+                    follow = follows;
+                    listening = false;
+                    resolved = resolved_tx;
+                    capture = Some(next);
+                    let _ = route_finished.send(DeviceWork::RouteFinished {
+                        route_gen,
+                        committed: Some((new_route, capture_id)),
                     });
-                    let _ = reply.send(result);
                 }
                 Ready::Render(Opened(next)) => {
                     render = Some(next);
                     mic_available.store(true, Ordering::Release);
                     ui.set_mic_available(true);
                 }
-                Ready::Moved(next) => {
+                Ready::Moved {
+                    route_gen,
+                    capture: next,
+                } => {
+                    if !audio_route_gen.admit_moved(route_gen) {
+                        continue;
+                    }
                     capture = next.map(|Opened(next)| *next);
                     if listening
                         && let Some(c) = &mut capture
@@ -692,6 +861,7 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
     // Clear the handle under the same lock that `stop()` reads, so the
     // event can never be signalled after it is closed.
     *lock_stop_signal() = 0;
+    backend_closed.store(true, Ordering::Release);
     // Release the port before the loop rebinds it, but a teardown error is
     // not what the retry is for.
     if let Err(error) = network.finish() {
@@ -706,10 +876,9 @@ fn serve(claim: &crate::server::Claim, route: Option<Route>, trusted: Option<boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
-    fn outputs_are_listed_and_routes_opened_without_the_audio_thread() {
+    fn outputs_are_listed_and_failed_routes_reply_without_the_audio_thread() {
         let (commands, work) = CommandSender::channel();
         let notify = commands.notifier();
         let signal = Arc::new(Signal::new().unwrap());
@@ -720,7 +889,7 @@ mod tests {
         let missing = Route::Mirror {
             name: Some("no such output".into()),
         };
-        let (prepared, ready) = mpsc::sync_channel(4);
+        let (prepared, _ready) = mpsc::sync_channel(4);
         let prepared = Handoff {
             ready: prepared,
             signal: signal.clone(),
@@ -741,24 +910,48 @@ mod tests {
         let (listed, inventory) = tokio::sync::oneshot::channel();
         commands
             .send((
+                CommandTicket::new(1),
                 CaptureOperation::Inventory(listed),
                 slots.clone().try_acquire_owned().unwrap(),
             ))
             .unwrap();
         // Nothing drains `ready` here: the answer cannot depend on the audio loop.
         assert!(inventory.blocking_recv().is_ok());
-        let (opened, _route) = tokio::sync::oneshot::channel();
+        let (opened, route_reply) = tokio::sync::oneshot::channel();
         commands
             .send((
+                CommandTicket::new(2),
                 CaptureOperation::Route(missing, opened),
                 slots.try_acquire_owned().unwrap(),
             ))
             .unwrap();
-        let handed = ready.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(matches!(handed, Ready::Route(None, ..)));
-        assert!(woken(), "handed work must wake the audio loop");
+        assert!(
+            matches!(route_reply.blocking_recv(), Ok(None)),
+            "failed route open must answer None without handing work to the audio thread"
+        );
         drop(commands);
         devices.join().unwrap();
         assert!(woken(), "a stopped device thread must wake the audio loop");
+    }
+
+    #[test]
+    fn stale_moved_after_route_commit_is_ignored() {
+        let mut generations = RouteGenTracker::new();
+        assert!(generations.admit_route(1), "route gen 1 commits");
+        let stale = Ready::Moved {
+            route_gen: 0,
+            capture: None,
+        };
+        let Ready::Moved { route_gen, .. } = stale else {
+            panic!("constructed Ready::Moved");
+        };
+        assert!(
+            !generations.admit_moved(route_gen),
+            "Ready::Moved(0) after route gen 1 must be discarded"
+        );
+        assert!(
+            generations.admit_moved(1),
+            "Moved for the committed route generation is accepted"
+        );
     }
 }

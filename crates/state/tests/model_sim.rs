@@ -143,6 +143,10 @@ enum Action {
     },
     VoiceRuntimeToggle,
     CaptureFault,
+    MicStreamFailed,
+    PlaybackStreamFailed,
+    StreamFaultedMic,
+    AudioPumpFailed,
     PowerSuspend,
     PowerResume,
     ForgePairReveal {
@@ -234,6 +238,8 @@ struct Sim {
     saw_pairing_decline_or_expire: bool,
     sim_mic_running: Option<Epoch>,
     sim_playback_running: Option<Epoch>,
+    pending_mic: Option<(ConnId, OpId, Epoch)>,
+    pending_playback: Option<(ConnId, OpId, Epoch)>,
 }
 
 impl Sim {
@@ -382,6 +388,8 @@ impl Sim {
             saw_pairing_decline_or_expire: false,
             sim_mic_running: None,
             sim_playback_running: None,
+            pending_mic: None,
+            pending_playback: None,
         }
     }
 
@@ -471,6 +479,15 @@ impl Sim {
                 DesktopEffect::CloseConnection { conn, code } => {
                     self.desktop_close_codes_seen.insert(code.wire_value());
                     self.desktop_closes.push((conn, code));
+                    if self.pending_mic.is_some_and(|(owner, _, _)| owner == conn) {
+                        self.pending_mic = None;
+                    }
+                    if self
+                        .pending_playback
+                        .is_some_and(|(owner, _, _)| owner == conn)
+                    {
+                        self.pending_playback = None;
+                    }
                     self.close_conn_both_sides(conn, code)
                 }
                 DesktopEffect::RequestHumanApproval { op, .. } => {
@@ -603,17 +620,49 @@ impl Sim {
                         self.live_worker = Some((op, voice));
                     }
                 }
-                DesktopEffect::StartMicStream { epoch } => {
-                    self.sim_mic_running = Some(epoch);
+                DesktopEffect::StartMicStream { op, epoch } => {
+                    assert!(
+                        self.pending_mic.is_none(),
+                        "duplicate StartMicStream while a mic ack is pending: {:?}",
+                        self.pending_mic
+                    );
+                    let owner = self
+                        .desktop
+                        .snapshot()
+                        .lease_owner
+                        .expect("mic stream start has an owning session");
+                    // The shadow moves only when the ack is delivered:
+                    // until then the core still shows the previous epoch.
+                    self.pending_mic = Some((owner, op, epoch));
+                    self.queue
+                        .push_back(Delivery::ToDesktop(DesktopEvent::MicStreamStarted {
+                            op,
+                            result: Ok(()),
+                        }));
                 }
                 DesktopEffect::StopMicStream => {
                     self.sim_mic_running = None;
+                    self.pending_mic = None;
                 }
-                DesktopEffect::StartPlaybackStream { epoch } => {
-                    self.sim_playback_running = Some(epoch);
+                DesktopEffect::StartPlaybackStream { op, epoch } => {
+                    assert!(
+                        self.pending_playback.is_none(),
+                        "duplicate StartPlaybackStream while a playback ack is pending: {:?}",
+                        self.pending_playback
+                    );
+                    let owner = self
+                        .desktop
+                        .snapshot()
+                        .lease_owner
+                        .expect("playback stream start has an owning session");
+                    self.pending_playback = Some((owner, op, epoch));
+                    self.queue.push_back(Delivery::ToDesktop(
+                        DesktopEvent::PlaybackStreamStarted { op, result: Ok(()) },
+                    ));
                 }
                 DesktopEffect::StopPlaybackStream => {
                     self.sim_playback_running = None;
+                    self.pending_playback = None;
                 }
                 DesktopEffect::AcquireAudioHardware { session_op } => {
                     assert!(
@@ -626,6 +675,23 @@ impl Sim {
                     self.hw_owner_conn = snapshot.lease_owner;
                 }
                 DesktopEffect::ReleaseAudioHardware { session_op } => {
+                    let departing = self.hw_owner_conn;
+                    if let Some((owner, _, _)) = self.pending_mic {
+                        assert_eq!(
+                            Some(owner),
+                            departing,
+                            "pending mic ack must belong to the departing lease"
+                        );
+                        self.pending_mic = None;
+                    }
+                    if let Some((owner, _, _)) = self.pending_playback {
+                        assert_eq!(
+                            Some(owner),
+                            departing,
+                            "pending playback ack must belong to the departing lease"
+                        );
+                        self.pending_playback = None;
+                    }
                     self.queue.push_back(Delivery::ToDesktop(
                         DesktopEvent::AudioHardwareReleased { session_op },
                     ));
@@ -763,11 +829,40 @@ impl Sim {
                             self.live_worker = None;
                         }
                     }
+                    DesktopEvent::Disconnected { conn } => {
+                        if self.pending_mic.is_some_and(|(owner, _, _)| owner == *conn) {
+                            self.pending_mic = None;
+                        }
+                        if self
+                            .pending_playback
+                            .is_some_and(|(owner, _, _)| owner == *conn)
+                        {
+                            self.pending_playback = None;
+                        }
+                    }
                     _ => {}
                 }
                 let disconnected = match &event {
                     DesktopEvent::Disconnected { conn } => Some(*conn),
                     _ => None,
+                };
+                let stream_ack = match &event {
+                    DesktopEvent::MicStreamStarted { op, result } => Some((true, *op, *result)),
+                    DesktopEvent::PlaybackStreamStarted { op, result } => {
+                        Some((false, *op, *result))
+                    }
+                    _ => None,
+                };
+                let running_before = match &stream_ack {
+                    Some((mic, _, _)) => {
+                        let snapshot = self.desktop.snapshot();
+                        if *mic {
+                            snapshot.running.mic
+                        } else {
+                            snapshot.running.playback
+                        }
+                    }
+                    None => None,
                 };
                 let now = self.now();
                 let wall = self.wall();
@@ -785,6 +880,53 @@ impl Sim {
                 {
                     self.shadow_persisted = Some(settings);
                     self.acked_persists.remove(&op);
+                }
+                if let Some((mic, op, result)) = stream_ack {
+                    let snapshot = self.desktop.snapshot();
+                    let running = if mic {
+                        snapshot.running.mic
+                    } else {
+                        snapshot.running.playback
+                    };
+                    let entry = if mic {
+                        self.pending_mic
+                    } else {
+                        self.pending_playback
+                    };
+                    if let Some((owner, pending_op, epoch)) = entry {
+                        if pending_op == op {
+                            assert_eq!(
+                                snapshot.lease_owner,
+                                Some(owner),
+                                "{} stream ack owner must match the current lease owner",
+                                if mic { "mic" } else { "playback" }
+                            );
+                            if result.is_ok() {
+                                let stream = if mic { "Mic" } else { "Playback" };
+                                let state = if mic { "mic" } else { "playback" };
+                                assert_eq!(
+                                    running,
+                                    Some(epoch),
+                                    "valid Ok {stream}StreamStarted ack must start {state} at expected epoch"
+                                );
+                            }
+                            let started = result.is_ok();
+                            if mic {
+                                self.pending_mic = None;
+                                self.sim_mic_running = started.then_some(epoch);
+                            } else {
+                                self.pending_playback = None;
+                                self.sim_playback_running = started.then_some(epoch);
+                            }
+                        } else {
+                            assert_eq!(
+                                running,
+                                running_before,
+                                "{}StreamStarted with mismatched op must not mutate running state",
+                                if mic { "Mic" } else { "Playback" }
+                            );
+                        }
+                    }
                 }
                 self.process_desktop_effects(effects);
                 let trusted = self.desktop.snapshot().trusted_fingerprints;
@@ -1411,8 +1553,57 @@ impl Sim {
             Action::CaptureFault => {
                 let now = self.now();
                 let wall = self.wall();
-                let fx = self.desktop.handle(now, wall, DesktopEvent::CaptureFaulted);
+                let fx = self.desktop.handle(
+                    now,
+                    wall,
+                    DesktopEvent::StreamFaulted {
+                        stream: Stream::Playback,
+                    },
+                );
                 self.process_desktop_effects(fx);
+            }
+            Action::MicStreamFailed => {
+                if let Some((_, op, _)) = self.pending_mic {
+                    self.queue
+                        .push_back(Delivery::ToDesktop(DesktopEvent::MicStreamStarted {
+                            op,
+                            result: Err(Code::Busy),
+                        }));
+                }
+            }
+            Action::PlaybackStreamFailed => {
+                if let Some((_, op, _)) = self.pending_playback {
+                    self.queue.push_back(Delivery::ToDesktop(
+                        DesktopEvent::PlaybackStreamStarted {
+                            op,
+                            result: Err(Code::RouteConflict),
+                        },
+                    ));
+                }
+            }
+            Action::StreamFaultedMic => {
+                let now = self.now();
+                let wall = self.wall();
+                let fx = self.desktop.handle(
+                    now,
+                    wall,
+                    DesktopEvent::StreamFaulted {
+                        stream: Stream::Mic,
+                    },
+                );
+                self.process_desktop_effects(fx);
+            }
+            Action::AudioPumpFailed => {
+                if let Some(session_op) = self.hw_owner_session {
+                    let now = self.now();
+                    let wall = self.wall();
+                    let fx = self.desktop.handle(
+                        now,
+                        wall,
+                        DesktopEvent::AudioPumpFailed { session_op },
+                    );
+                    self.process_desktop_effects(fx);
+                }
             }
             Action::PowerSuspend => {
                 let now = self.now();
@@ -1659,6 +1850,16 @@ impl Sim {
 
     fn quiescence_oracle(&mut self) {
         assert!(self.queue.is_empty(), "queue not drained at quiescence");
+        assert!(
+            self.pending_mic.is_none(),
+            "pending mic stream ack at quiescence: {:?}",
+            self.pending_mic
+        );
+        assert!(
+            self.pending_playback.is_none(),
+            "pending playback stream ack at quiescence: {:?}",
+            self.pending_playback
+        );
         self.oracle();
         let snapshot = self.desktop.snapshot();
         assert_eq!(
@@ -1763,6 +1964,66 @@ impl Sim {
 
 fn sim2() -> Sim {
     Sim::new(2, &[true, true], 0)
+}
+
+#[test]
+fn unrelated_disconnect_does_not_drop_owner_pending_stream_ack() {
+    let mut sim = sim2();
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: true,
+        muted: false,
+        playback: false,
+    });
+    sim.deliver_except(|delivery| {
+        matches!(
+            delivery,
+            Delivery::ToDesktop(
+                DesktopEvent::MicStreamStarted { .. } | DesktopEvent::PlaybackStreamStarted { .. }
+            )
+        )
+    });
+    let owner = sim
+        .desktop
+        .snapshot()
+        .lease_owner
+        .expect("owner connection");
+    assert!(
+        sim.pending_mic
+            .is_some_and(|(pending_owner, _, _)| pending_owner == owner),
+        "owner mic ack must be pending while held"
+    );
+    sim.act(Action::UserConnect { phone: 1 });
+    sim.deliver_except(|delivery| {
+        matches!(
+            delivery,
+            Delivery::ToDesktop(
+                DesktopEvent::MicStreamStarted { .. } | DesktopEvent::PlaybackStreamStarted { .. }
+            )
+        )
+    });
+    sim.act(Action::DisconnectPhone { phone: 1 });
+    sim.deliver_except(|delivery| {
+        matches!(
+            delivery,
+            Delivery::ToDesktop(
+                DesktopEvent::MicStreamStarted { .. } | DesktopEvent::PlaybackStreamStarted { .. }
+            )
+        )
+    });
+    assert!(
+        sim.pending_mic
+            .is_some_and(|(pending_owner, _, _)| pending_owner == owner),
+        "unrelated disconnect must not drop the owner's pending ack"
+    );
+    sim.deliver_all();
+    assert!(sim.pending_mic.is_none());
+    assert!(
+        sim.desktop.snapshot().running.mic.is_some(),
+        "owner stream starts after its held ack delivers"
+    );
+    sim.quiescence_oracle();
 }
 
 #[test]
@@ -2421,6 +2682,10 @@ enum FuzzAction {
     },
     VoiceRuntime,
     CaptureFault,
+    MicStreamFail,
+    PlaybackStreamFail,
+    MicFault,
+    AudioPumpFault,
     PowerSuspend,
     PowerResume,
     FaultSettings,
@@ -2483,6 +2748,10 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
         any::<bool>().prop_map(|available| FuzzAction::MicAvail { available }),
         Just(FuzzAction::VoiceRuntime),
         Just(FuzzAction::CaptureFault),
+        Just(FuzzAction::MicStreamFail),
+        Just(FuzzAction::PlaybackStreamFail),
+        Just(FuzzAction::MicFault),
+        Just(FuzzAction::AudioPumpFault),
         Just(FuzzAction::PowerSuspend),
         Just(FuzzAction::PowerResume),
         Just(FuzzAction::FaultSettings),
@@ -2588,6 +2857,10 @@ fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
         FuzzAction::MicAvail { available } => sim.act(Action::MicAvailability { available }),
         FuzzAction::VoiceRuntime => sim.act(Action::VoiceRuntimeToggle),
         FuzzAction::CaptureFault => sim.act(Action::CaptureFault),
+        FuzzAction::MicStreamFail => sim.act(Action::MicStreamFailed),
+        FuzzAction::PlaybackStreamFail => sim.act(Action::PlaybackStreamFailed),
+        FuzzAction::MicFault => sim.act(Action::StreamFaultedMic),
+        FuzzAction::AudioPumpFault => sim.act(Action::AudioPumpFailed),
         FuzzAction::PowerSuspend => sim.act(Action::PowerSuspend),
         FuzzAction::PowerResume => sim.act(Action::PowerResume),
         FuzzAction::FaultSettings => sim.fault_next_settings = true,
@@ -4760,12 +5033,43 @@ fn rejected_start_never_emits_start_mic_stream() {
         UnixSecs(0),
         DesktopEvent::MicWorkerReady { op: worker_op },
     );
+    let stream_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            DesktopEffect::StartMicStream { op, epoch } if *epoch == epoch1 => Some(*op),
+            _ => None,
+        })
+        .expect("worker-ready must emit StartMicStream");
+    assert!(
+        !fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::Send {
+                record: ServerRecord::Reply { .. },
+                ..
+            }
+        )),
+        "worker-ready must not reply before the stream acks: {fx:?}"
+    );
+    let fx = core.handle(
+        MonoMs(0),
+        UnixSecs(0),
+        DesktopEvent::MicStreamStarted {
+            op: stream_op,
+            result: Ok(()),
+        },
+    );
     assert!(
         fx.iter().any(|effect| matches!(
             effect,
-            DesktopEffect::StartMicStream { epoch } if *epoch == epoch1
+            DesktopEffect::Send {
+                record: ServerRecord::Reply {
+                    message: ServerReply::Status { .. },
+                    ..
+                },
+                ..
+            }
         )),
-        "worker-ready must emit StartMicStream: {fx:?}"
+        "stream-started ack must reply Status: {fx:?}"
     );
     let fx = wire_effects(
         &mut core,
@@ -4855,9 +5159,13 @@ fn capture_faulted_stops_playback_without_touching_mic_or_availability() {
         "playback running before fault: {running:?}"
     );
 
-    let fx = sim
-        .desktop
-        .handle(sim.now(), sim.wall(), DesktopEvent::CaptureFaulted);
+    let fx = sim.desktop.handle(
+        sim.now(),
+        sim.wall(),
+        DesktopEvent::StreamFaulted {
+            stream: Stream::Playback,
+        },
+    );
     assert!(
         fx.iter()
             .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream)),

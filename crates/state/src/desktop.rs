@@ -42,6 +42,12 @@ pub const HANDOVER_TIMEOUT_MS: u64 = 3_000;
 /// the core fails closed (storage-durability-uncertain) instead of
 /// rolling `PersistingTrust` back to `Idle`.
 pub const PERSIST_TIMEOUT_MS: u64 = 5_000;
+/// Voice worker build deadline for a mic start or voice preparation.
+pub const WORKER_START_TIMEOUT_MS: u64 = 15_000;
+/// Pump stream-start handshake deadline (receiver/encoder + activation).
+pub const STREAM_START_TIMEOUT_MS: u64 = 5_000;
+/// Settings persistence / route open / rollback deadline per phase.
+pub const SETTINGS_OP_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Clone)]
 pub struct DesktopConfig {
@@ -90,11 +96,19 @@ pub struct PendingGrant {
 #[derive(Clone, Debug)]
 pub enum MicSessionState {
     Stopped,
-    Starting {
+    StartingWorker {
         op: OpId,
         req: ReqId,
         epoch: Epoch,
         voice_snapshot: VoiceSettings,
+        deadline: MonoMs,
+    },
+    StartingStream {
+        op: OpId,
+        worker_op: OpId,
+        req: ReqId,
+        epoch: Epoch,
+        deadline: MonoMs,
     },
     Running {
         epoch: Epoch,
@@ -107,20 +121,16 @@ pub enum PlaybackSessionState {
         op: OpId,
         pending_start: Option<(ReqId, Epoch)>,
     },
+    Starting {
+        op: OpId,
+        req: ReqId,
+        epoch: Epoch,
+        deadline: MonoMs,
+    },
     Running {
         epoch: Epoch,
     },
 }
-/// Voice-commit progress: the worker-ready and settings-persisted
-/// completions arrive in either order; BothReady is the only state that
-/// may commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PersistCommitPhase {
-    WaitingWorker,
-    WaitingPersist,
-    BothReady,
-}
-
 #[derive(Clone, Debug)]
 pub enum PendingSettingsOp {
     PreparingVoice {
@@ -128,6 +138,7 @@ pub enum PendingSettingsOp {
         req: ReqId,
         expected: Revision,
         voice: VoiceSettings,
+        deadline: MonoMs,
     },
     PersistingVoice {
         op: OpId,
@@ -135,7 +146,7 @@ pub enum PendingSettingsOp {
         expected: Revision,
         voice: VoiceSettings,
         next_rev: Revision,
-        phase: PersistCommitPhase,
+        deadline: MonoMs,
     },
     ApplyingRoute {
         op: OpId,
@@ -143,16 +154,19 @@ pub enum PendingSettingsOp {
         expected: Revision,
         route: crate::types::Route,
         next_rev: Revision,
+        deadline: MonoMs,
     },
     OpeningRoute {
         op: OpId,
         req: ReqId,
         route: crate::types::Route,
         next_rev: Revision,
+        deadline: MonoMs,
     },
     RollingBackRoute {
         op: OpId,
         req: ReqId,
+        deadline: MonoMs,
     },
 }
 
@@ -304,7 +318,20 @@ pub enum DesktopEvent {
     },
     MicAvailabilityChanged(bool),
     VoiceRuntimeChanged(VoiceRuntime),
-    CaptureFaulted,
+    MicStreamStarted {
+        op: OpId,
+        result: Result<(), Code>,
+    },
+    PlaybackStreamStarted {
+        op: OpId,
+        result: Result<(), Code>,
+    },
+    StreamFaulted {
+        stream: Stream,
+    },
+    AudioPumpFailed {
+        session_op: OpId,
+    },
     PowerSuspended,
     PowerResumed,
     HumanApproved {
@@ -397,10 +424,12 @@ pub enum DesktopEffect {
         session_op: OpId,
     },
     StartMicStream {
+        op: OpId,
         epoch: Epoch,
     },
     StopMicStream,
     StartPlaybackStream {
+        op: OpId,
         epoch: Epoch,
     },
     StopPlaybackStream,
@@ -459,29 +488,154 @@ pub struct DesktopCore {
     next_op: u64,
 }
 
-/// Retires every worker a dying session spawned: the mic worker and any
-/// voice-prepare worker of an in-flight settings operation.
-fn stop_stream_effects(session: &ActiveSession, fx: &mut Vec<DesktopEffect>) {
-    if session.session.running().mic.is_some() {
-        fx.push(DesktopEffect::StopMicStream);
+impl ActiveSession {
+    fn reply_error(&self, fx: &mut Vec<DesktopEffect>, req: ReqId, code: Code) {
+        fx.push(DesktopEffect::Send {
+            conn: self.conn,
+            record: ServerRecord::Reply {
+                id: req,
+                message: ServerReply::Error { code },
+            },
+        });
     }
-    if session.session.running().playback.is_some() {
-        fx.push(DesktopEffect::StopPlaybackStream);
+
+    fn is_active_worker(&self, op: OpId) -> bool {
+        self.mic_worker == Some(op)
+            || matches!(
+                self.mic,
+                MicSessionState::StartingStream { worker_op, .. } if worker_op == op
+            )
+            || matches!(
+                self.settings_op,
+                Some(PendingSettingsOp::PersistingVoice { op: cur, .. }) if cur == op
+            )
+    }
+
+    /// Stops the mic phase and retires its worker, answering any pending
+    /// start request with reply_code. Returns true when a running epoch
+    /// was stopped.
+    fn abort_mic(&mut self, effects: &mut Vec<DesktopEffect>, reply_code: Option<Code>) -> bool {
+        let was_running = self.session.running().mic.is_some();
+        let prev = std::mem::replace(&mut self.mic, MicSessionState::Stopped);
+        let mut stop_emitted = false;
+        match prev {
+            MicSessionState::Stopped => {}
+            MicSessionState::StartingWorker { op, req, .. } => {
+                if let Some(code) = reply_code {
+                    self.reply_error(effects, req, code);
+                }
+                if self.mic_worker != Some(op) {
+                    effects.push(DesktopEffect::RetireVoiceWorker { op });
+                }
+            }
+            MicSessionState::StartingStream { worker_op, req, .. } => {
+                if let Some(code) = reply_code {
+                    self.reply_error(effects, req, code);
+                }
+                effects.push(DesktopEffect::StopMicStream);
+                stop_emitted = true;
+                if self.mic_worker != Some(worker_op) {
+                    effects.push(DesktopEffect::RetireVoiceWorker { op: worker_op });
+                }
+            }
+            MicSessionState::Running { .. } => {}
+        }
+        if was_running {
+            self.session.stop(Stream::Mic);
+            if !stop_emitted {
+                effects.push(DesktopEffect::StopMicStream);
+            }
+        }
+        if let Some(op) = self.mic_worker.take() {
+            effects.push(DesktopEffect::RetireVoiceWorker { op });
+        }
+        was_running
+    }
+
+    /// Stops the playback phase, answering any pending start request with
+    /// reply_code. Returns true when a running epoch was stopped.
+    fn abort_playback(
+        &mut self,
+        effects: &mut Vec<DesktopEffect>,
+        reply_code: Option<Code>,
+    ) -> bool {
+        let was_running = self.session.running().playback.is_some();
+        let prev = std::mem::replace(&mut self.playback, PlaybackSessionState::Stopped);
+        let mut stop_emitted = false;
+        match prev {
+            PlaybackSessionState::Stopped => {}
+            PlaybackSessionState::Reopening { pending_start, .. } => {
+                if let (Some((req, _)), Some(code)) = (pending_start, reply_code) {
+                    self.reply_error(effects, req, code);
+                }
+            }
+            PlaybackSessionState::Starting { req, .. } => {
+                if let Some(code) = reply_code {
+                    self.reply_error(effects, req, code);
+                }
+                effects.push(DesktopEffect::StopPlaybackStream);
+                stop_emitted = true;
+            }
+            PlaybackSessionState::Running { .. } => {}
+        }
+        if was_running {
+            self.session.stop(Stream::Playback);
+            if !stop_emitted {
+                effects.push(DesktopEffect::StopPlaybackStream);
+            }
+        }
+        was_running
+    }
+
+    /// Ends any pending settings operation, retiring its prepared worker
+    /// and always clearing a parked playback reopen.
+    fn abort_settings_op(&mut self, effects: &mut Vec<DesktopEffect>, reply_code: Option<Code>) {
+        match self.settings_op.take() {
+            None => {}
+            Some(PendingSettingsOp::PreparingVoice { op, req, .. })
+            | Some(PendingSettingsOp::PersistingVoice { op, req, .. }) => {
+                if let Some(code) = reply_code {
+                    self.reply_error(effects, req, code);
+                }
+                effects.push(DesktopEffect::RetireVoiceWorker { op });
+            }
+            Some(
+                PendingSettingsOp::ApplyingRoute { req, .. }
+                | PendingSettingsOp::OpeningRoute { req, .. }
+                | PendingSettingsOp::RollingBackRoute { req, .. },
+            ) => {
+                if let Some(code) = reply_code {
+                    self.reply_error(effects, req, code);
+                }
+            }
+        }
+        if matches!(self.playback, PlaybackSessionState::Reopening { .. }) {
+            let prev = std::mem::replace(&mut self.playback, PlaybackSessionState::Stopped);
+            if let PlaybackSessionState::Reopening {
+                pending_start: Some((req, _)),
+                ..
+            } = prev
+                && let Some(code) = reply_code
+            {
+                self.reply_error(effects, req, code);
+            }
+        }
+    }
+
+    /// Aborts every in-flight stream and settings phase of this session.
+    /// Returns true if any running stream epoch stopped.
+    fn teardown_all(
+        &mut self,
+        effects: &mut Vec<DesktopEffect>,
+        reply_pending: Option<Code>,
+    ) -> bool {
+        let mic = self.abort_mic(effects, reply_pending);
+        let playback = self.abort_playback(effects, reply_pending);
+        self.abort_settings_op(effects, reply_pending);
+        mic || playback
     }
 }
 
-fn retire_session_workers(session: &ActiveSession, fx: &mut Vec<DesktopEffect>) {
-    if let Some(op) = session.mic_worker {
-        fx.push(DesktopEffect::RetireVoiceWorker { op });
-    }
-    if let Some(
-        PendingSettingsOp::PreparingVoice { op, .. }
-        | PendingSettingsOp::PersistingVoice { op, .. },
-    ) = &session.settings_op
-    {
-        fx.push(DesktopEffect::RetireVoiceWorker { op: *op });
-    }
-}
 impl DesktopCore {
     pub fn new(config: DesktopConfig, trust: TrustStore) -> Self {
         Self {
@@ -551,12 +705,22 @@ impl DesktopCore {
             DesktopEvent::AudioHardwareReleased { session_op } => {
                 self.audio_released(session_op, &mut fx)
             }
-            DesktopEvent::MicWorkerReady { op } => self.mic_worker_ready(op, &mut fx),
+            DesktopEvent::MicWorkerReady { op } => self.mic_worker_ready(now, op, &mut fx),
             DesktopEvent::MicWorkerFailed { op } => self.mic_worker_failed(op, &mut fx),
-            DesktopEvent::SettingsPersisted { op, result } => {
-                self.settings_persisted(op, result, &mut fx)
+            DesktopEvent::MicStreamStarted { op, result } => {
+                self.mic_stream_started(op, result, &mut fx)
             }
-            DesktopEvent::RouteOpened { op, result } => self.route_opened(op, result, &mut fx),
+            DesktopEvent::PlaybackStreamStarted { op, result } => {
+                self.playback_stream_started(op, result, &mut fx)
+            }
+            DesktopEvent::StreamFaulted { stream } => self.stream_faulted(stream, &mut fx),
+            DesktopEvent::AudioPumpFailed { session_op } => {
+                self.audio_pump_failed(session_op, &mut fx)
+            }
+            DesktopEvent::SettingsPersisted { op, result } => {
+                self.settings_persisted(now, op, result, &mut fx)
+            }
+            DesktopEvent::RouteOpened { op, result } => self.route_opened(now, op, result, &mut fx),
             DesktopEvent::TrustPersisted { op, result } => {
                 self.trust_persisted(op, result, &mut fx)
             }
@@ -578,37 +742,11 @@ impl DesktopCore {
             }
             DesktopEvent::MicAvailabilityChanged(available) => {
                 self.mic_available = available;
-                let mut mic_stopped = false;
-                let mut pending: Option<(ConnId, ReqId)> = None;
+                let mut running_changed = false;
                 if !available && let LeaseState::Owned(session) = &mut self.lease {
-                    mic_stopped = session.session.running().mic.is_some();
-                    let mut retire: Option<OpId> = None;
-                    match &session.mic {
-                        MicSessionState::Running { .. } => {
-                            retire = session.mic_worker.take();
-                        }
-                        MicSessionState::Starting { op, req, .. } => {
-                            pending = Some((session.conn, *req));
-                            retire = Some(*op);
-                            session.mic_worker = None;
-                        }
-                        MicSessionState::Stopped => {}
-                    }
-                    session.mic = MicSessionState::Stopped;
-                    session.session.stop(Stream::Mic);
-                    if mic_stopped {
-                        fx.push(DesktopEffect::StopMicStream);
-                    }
-                    if let Some(op) = retire {
-                        fx.push(DesktopEffect::RetireVoiceWorker { op });
-                    }
+                    running_changed = session.abort_mic(&mut fx, Some(Code::Busy));
                 }
-                if let Some((conn, req)) = pending
-                    && self.connections.contains_key(&conn)
-                {
-                    self.err(&mut fx, conn, req, Code::Busy);
-                }
-                if mic_stopped {
+                if running_changed {
                     self.push_status(&mut fx);
                 }
                 self.push_routes_all(&mut fx);
@@ -617,7 +755,6 @@ impl DesktopCore {
                 self.voice_runtime = runtime;
                 self.push_routes(&mut fx);
             }
-            DesktopEvent::CaptureFaulted => self.capture_faulted(&mut fx),
             DesktopEvent::PowerSuspended => self.power_suspended(&mut fx),
             DesktopEvent::PowerResumed => {
                 self.push_routes(&mut fx);
@@ -706,11 +843,40 @@ impl DesktopCore {
         };
         let qr_deadline = self.qr.as_ref().map(|qr| qr.expires_at);
         let trust_deadline = self.pending_trust_commit.as_ref().map(|c| c.deadline);
+        let session_deadline = match &self.lease {
+            LeaseState::Owned(session) => {
+                let mic_deadline = match &session.mic {
+                    MicSessionState::StartingWorker { deadline, .. }
+                    | MicSessionState::StartingStream { deadline, .. } => Some(*deadline),
+                    _ => None,
+                };
+                let playback_deadline = match &session.playback {
+                    PlaybackSessionState::Starting { deadline, .. } => Some(*deadline),
+                    _ => None,
+                };
+                let settings_deadline = match &session.settings_op {
+                    Some(
+                        PendingSettingsOp::PreparingVoice { deadline, .. }
+                        | PendingSettingsOp::PersistingVoice { deadline, .. }
+                        | PendingSettingsOp::ApplyingRoute { deadline, .. }
+                        | PendingSettingsOp::OpeningRoute { deadline, .. }
+                        | PendingSettingsOp::RollingBackRoute { deadline, .. },
+                    ) => Some(*deadline),
+                    None => None,
+                };
+                [mic_deadline, playback_deadline, settings_deadline]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|deadline| deadline.0)
+            }
+            _ => None,
+        };
         [
             slot_deadline,
             handover_deadline,
             qr_deadline,
             trust_deadline,
+            session_deadline,
         ]
         .into_iter()
         .flatten()
@@ -785,6 +951,102 @@ impl DesktopCore {
                     self.err(fx, grant.conn, grant.req, Code::Busy);
                 }
             }
+        }
+        // Async-op deadlines: a stuck worker build, stream start,
+        // settings persist, or route open must fail its request
+        // instead of wedging the session on Busy forever.
+        let mic_expired = match &self.lease {
+            LeaseState::Owned(session) => match &session.mic {
+                MicSessionState::StartingWorker { deadline, .. }
+                | MicSessionState::StartingStream { deadline, .. } => now.0 >= deadline.0,
+                _ => false,
+            },
+            _ => false,
+        };
+        if mic_expired {
+            let mut running_changed = false;
+            if let LeaseState::Owned(session) = &mut self.lease {
+                running_changed = session.abort_mic(fx, Some(Code::Busy));
+            }
+            if running_changed {
+                self.push_status(fx);
+            }
+        }
+        let playback_expired = matches!(
+            &self.lease,
+            LeaseState::Owned(session)
+                if matches!(&session.playback, PlaybackSessionState::Starting { deadline, .. } if now.0 >= deadline.0)
+        );
+        if playback_expired {
+            let mut running_changed = false;
+            if let LeaseState::Owned(session) = &mut self.lease {
+                running_changed = session.abort_playback(fx, Some(Code::Busy));
+            }
+            if running_changed {
+                self.push_status(fx);
+            }
+        }
+        enum SettingsExpiry {
+            Voice,
+            ApplyingRoute,
+            OpeningRoute { req: ReqId },
+            RollingBackRoute { req: ReqId },
+        }
+        let settings_expiry = match &self.lease {
+            LeaseState::Owned(session) => match &session.settings_op {
+                Some(
+                    PendingSettingsOp::PreparingVoice { deadline, .. }
+                    | PendingSettingsOp::PersistingVoice { deadline, .. },
+                ) if now.0 >= deadline.0 => Some(SettingsExpiry::Voice),
+                Some(PendingSettingsOp::ApplyingRoute { deadline, .. }) if now.0 >= deadline.0 => {
+                    Some(SettingsExpiry::ApplyingRoute)
+                }
+                Some(PendingSettingsOp::OpeningRoute { req, deadline, .. })
+                    if now.0 >= deadline.0 =>
+                {
+                    Some(SettingsExpiry::OpeningRoute { req: *req })
+                }
+                Some(PendingSettingsOp::RollingBackRoute { req, deadline, .. })
+                    if now.0 >= deadline.0 =>
+                {
+                    Some(SettingsExpiry::RollingBackRoute { req: *req })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match settings_expiry {
+            Some(SettingsExpiry::Voice) => {
+                if let LeaseState::Owned(session) = &mut self.lease {
+                    session.abort_settings_op(fx, Some(Code::Busy));
+                }
+            }
+            Some(SettingsExpiry::ApplyingRoute) => {
+                if let LeaseState::Owned(session) = &mut self.lease {
+                    session.abort_settings_op(fx, Some(Code::Busy));
+                }
+            }
+            Some(SettingsExpiry::OpeningRoute { req }) => {
+                self.begin_route_rollback(now, fx, req);
+            }
+            Some(SettingsExpiry::RollingBackRoute { req }) => {
+                let conn = match &self.lease {
+                    LeaseState::Owned(session) => session.conn,
+                    _ => return,
+                };
+                let changed = if let LeaseState::Owned(session) = &mut self.lease {
+                    session.settings_op = None;
+                    session.abort_playback(fx, Some(Code::RouteConflict))
+                } else {
+                    false
+                };
+                if changed {
+                    self.push_status(fx);
+                }
+                self.err(fx, conn, req, Code::RouteConflict);
+                self.storage_failed(fx);
+            }
+            None => {}
         }
     }
 
@@ -1098,17 +1360,17 @@ impl DesktopCore {
             } => self.acquire(now, conn, req, expected_generation, fx),
             ClientMessage::Release {} => self.release(now, conn, req, fx),
             ClientMessage::Start { stream, epoch } => {
-                self.start_stream(conn, req, stream, epoch, fx)
+                self.start_stream(now, conn, req, stream, epoch, fx)
             }
             ClientMessage::Stop { stream } => self.stop_stream(conn, req, stream, fx),
             ClientMessage::ApplyRoute {
                 expected_revision,
                 route,
-            } => self.apply_route(conn, req, expected_revision, route, fx),
+            } => self.apply_route(now, conn, req, expected_revision, route, fx),
             ClientMessage::ApplyVoice {
                 expected_revision,
                 voice,
-            } => self.apply_voice(conn, req, expected_revision, voice, fx),
+            } => self.apply_voice(now, conn, req, expected_revision, voice, fx),
             ClientMessage::Unpair {} => {
                 if let Some(info) = self.connections.get(&conn) {
                     let cert = info.cert.clone();
@@ -1121,7 +1383,6 @@ impl DesktopCore {
                 self.pairing_message(now, wall, conn, req, message, fx)
             }
         }
-        let _ = (now, wall);
     }
 
     fn grant_free(&mut self, conn: ConnId, req: ReqId, fx: &mut Vec<DesktopEffect>) {
@@ -1176,7 +1437,6 @@ impl DesktopCore {
                 op: OpId,
                 name: DisplayName,
                 fingerprint: Fingerprint,
-                workers: Vec<OpId>,
             },
             HandingOver,
         }
@@ -1188,20 +1448,6 @@ impl DesktopCore {
                 op: session.session_op,
                 name: session.name.clone(),
                 fingerprint: session.fingerprint,
-                workers: {
-                    let mut workers = Vec::new();
-                    if let Some(op) = session.mic_worker {
-                        workers.push(op);
-                    }
-                    if let Some(
-                        PendingSettingsOp::PreparingVoice { op, .. }
-                        | PendingSettingsOp::PersistingVoice { op, .. },
-                    ) = &session.settings_op
-                    {
-                        workers.push(*op);
-                    }
-                    workers
-                },
             },
             LeaseState::HandingOver { .. } | LeaseState::Resetting { .. } => View::HandingOver,
         };
@@ -1223,7 +1469,6 @@ impl DesktopCore {
                 op: departing_op,
                 name: owner_name,
                 fingerprint: owner_fingerprint,
-                workers: departing_workers,
             } => {
                 // Same certificate on a different connection is a stale
                 // self (the old connection died silently): depose it with
@@ -1252,8 +1497,10 @@ impl DesktopCore {
                                 .unwrap_or_else(DisplayName::phone_fallback)
                         });
                     self.bump_generation();
-                    if let LeaseState::Owned(departing_session) = &self.lease {
-                        stop_stream_effects(departing_session, fx);
+                    if let LeaseState::Owned(mut departing_session) =
+                        std::mem::replace(&mut self.lease, LeaseState::Free)
+                    {
+                        departing_session.teardown_all(fx, None);
                     }
                     self.lease = LeaseState::HandingOver {
                         departing,
@@ -1275,9 +1522,6 @@ impl DesktopCore {
                     fx.push(DesktopEffect::ReleaseAudioHardware {
                         session_op: departing_op,
                     });
-                    for worker in departing_workers {
-                        fx.push(DesktopEffect::RetireVoiceWorker { op: worker });
-                    }
                 } else {
                     let ownership = Ownership {
                         generation: self.generation,
@@ -1292,12 +1536,12 @@ impl DesktopCore {
     fn release(&mut self, now: MonoMs, conn: ConnId, req: ReqId, fx: &mut Vec<DesktopEffect>) {
         let is_owner = matches!(&self.lease, LeaseState::Owned(session) if session.conn == conn);
         if is_owner
-            && let LeaseState::Owned(session) = std::mem::replace(&mut self.lease, LeaseState::Free)
+            && let LeaseState::Owned(mut session) =
+                std::mem::replace(&mut self.lease, LeaseState::Free)
         {
             self.bump_generation();
             let op = session.session_op;
-            stop_stream_effects(&session, fx);
-            retire_session_workers(&session, fx);
+            session.teardown_all(fx, Some(Code::Busy));
             self.lease = LeaseState::HandingOver {
                 departing: conn,
                 departing_op: op,
@@ -1384,8 +1628,7 @@ impl DesktopCore {
                 self.generation = Generation(self.generation.0.saturating_add(1));
                 let op = session.session_op;
                 let name = session.name.clone();
-                stop_stream_effects(session, fx);
-                retire_session_workers(session, fx);
+                session.teardown_all(fx, None);
                 self.lease = LeaseState::HandingOver {
                     departing: conn,
                     departing_op: op,
@@ -1406,78 +1649,59 @@ impl DesktopCore {
         }
     }
 
-    fn capture_faulted(&mut self, fx: &mut Vec<DesktopEffect>) {
-        // H3: a capture fault kills Playback (the capture-fed direction),
-        // never Mic, and mic availability is a property of the mic
-        // device, not of the capture route.
-        let mut pending: Option<(ConnId, ReqId)> = None;
-        let mut stream_stopped = false;
-        if let LeaseState::Owned(session) = &mut self.lease {
-            stream_stopped = session.session.running().playback.is_some();
-            if let PlaybackSessionState::Reopening {
-                pending_start: Some((req, _)),
-                ..
-            } = session.playback
-            {
-                pending = Some((session.conn, req));
-            }
-            session.playback = PlaybackSessionState::Stopped;
-            session.session.stop(Stream::Playback);
-        }
-        if stream_stopped {
-            fx.push(DesktopEffect::StopPlaybackStream);
-        }
-        if let Some((conn, req)) = pending
-            && self.connections.contains_key(&conn)
+    fn stream_faulted(&mut self, stream: Stream, fx: &mut Vec<DesktopEffect>) {
+        let mut was_reopening = false;
         {
-            self.err(fx, conn, req, Code::Busy);
+            let LeaseState::Owned(session) = &mut self.lease else {
+                return;
+            };
+            match stream {
+                Stream::Playback => {
+                    was_reopening =
+                        matches!(session.playback, PlaybackSessionState::Reopening { .. });
+                    session.abort_playback(fx, Some(Code::RouteConflict));
+                }
+                Stream::Mic => {
+                    session.abort_mic(fx, Some(Code::Busy));
+                }
+            }
         }
-        self.push_routes(fx);
-        self.push_status(fx);
+        match stream {
+            Stream::Playback => {
+                if !was_reopening {
+                    self.push_status(fx);
+                }
+                self.push_routes(fx);
+            }
+            Stream::Mic => {
+                self.push_status(fx);
+                self.push_routes(fx);
+            }
+        }
+    }
+
+    fn audio_pump_failed(&mut self, session_op: OpId, fx: &mut Vec<DesktopEffect>) {
+        let conn = match &mut self.lease {
+            LeaseState::Owned(session) if session.session_op == session_op => {
+                let conn = session.conn;
+                session.teardown_all(fx, Some(Code::Busy));
+                conn
+            }
+            _ => return,
+        };
+        fx.push(DesktopEffect::CloseConnection {
+            conn,
+            code: CloseCode::Failed,
+        });
+        self.lease = LeaseState::Resetting {
+            departing_op: session_op,
+        };
+        fx.push(DesktopEffect::ReleaseAudioHardware { session_op });
     }
 
     fn power_suspended(&mut self, fx: &mut Vec<DesktopEffect>) {
-        let mut pending: Vec<(ConnId, ReqId)> = Vec::new();
         if let LeaseState::Owned(session) = &mut self.lease {
-            let mic_stopped = session.session.running().mic.is_some();
-            let playback_stopped = session.session.running().playback.is_some();
-            let mut retire: Option<OpId> = None;
-            match &session.mic {
-                MicSessionState::Running { .. } => {
-                    retire = session.mic_worker.take();
-                }
-                MicSessionState::Starting { op, req, .. } => {
-                    pending.push((session.conn, *req));
-                    retire = Some(*op);
-                    session.mic_worker = None;
-                }
-                MicSessionState::Stopped => {}
-            }
-            if let PlaybackSessionState::Reopening {
-                pending_start: Some((req, _)),
-                ..
-            } = session.playback
-            {
-                pending.push((session.conn, req));
-            }
-            session.mic = MicSessionState::Stopped;
-            session.session.stop(Stream::Mic);
-            if mic_stopped {
-                fx.push(DesktopEffect::StopMicStream);
-            }
-            session.playback = PlaybackSessionState::Stopped;
-            session.session.stop(Stream::Playback);
-            if playback_stopped {
-                fx.push(DesktopEffect::StopPlaybackStream);
-            }
-            if let Some(op) = retire {
-                fx.push(DesktopEffect::RetireVoiceWorker { op });
-            }
-        }
-        for (conn, req) in pending {
-            if self.connections.contains_key(&conn) {
-                self.err(fx, conn, req, Code::Busy);
-            }
+            session.teardown_all(fx, Some(Code::Busy));
         }
         self.push_routes(fx);
         self.push_status(fx);
@@ -1538,12 +1762,10 @@ impl DesktopCore {
         self.trust = TrustStore::new();
         self.abort_pairing(fx, None);
         self.qr = None;
-        if let LeaseState::Owned(session) = &self.lease {
-            stop_stream_effects(session, fx);
-            fx.push(DesktopEffect::ReleaseAudioHardware {
-                session_op: session.session_op,
-            });
-            retire_session_workers(session, fx);
+        if let LeaseState::Owned(session) = &mut self.lease {
+            let session_op = session.session_op;
+            session.teardown_all(fx, None);
+            fx.push(DesktopEffect::ReleaseAudioHardware { session_op });
         }
         self.lease = LeaseState::Free;
         let conns: Vec<ConnId> = self.connections.keys().copied().collect();
@@ -2019,7 +2241,11 @@ impl DesktopCore {
         if let Some(touch) = self.pending_touch.clone()
             && touch.op == op
         {
-            self.touch_persisted(op, touch.fingerprint, touch.unix_secs);
+            if result.is_ok() {
+                self.touch_persisted(op, touch.fingerprint, touch.unix_secs);
+            } else {
+                self.pending_touch = None;
+            }
         }
     }
 
@@ -2056,6 +2282,7 @@ impl DesktopCore {
 
     fn start_stream(
         &mut self,
+        now: MonoMs,
         conn: ConnId,
         req: ReqId,
         stream: Stream,
@@ -2067,9 +2294,14 @@ impl DesktopCore {
         }
         match stream {
             Stream::Mic => {
-                let (mic_starting, settings_busy, validate) = match &self.lease {
+                let (mic_starting, mic_running, settings_busy, validate) = match &self.lease {
                     LeaseState::Owned(session) => (
-                        matches!(session.mic, MicSessionState::Starting { .. }),
+                        matches!(
+                            session.mic,
+                            MicSessionState::StartingWorker { .. }
+                                | MicSessionState::StartingStream { .. }
+                        ),
+                        matches!(session.mic, MicSessionState::Running { .. }),
                         matches!(
                             session.settings_op,
                             Some(
@@ -2098,19 +2330,24 @@ impl DesktopCore {
                 let LeaseState::Owned(session) = &mut self.lease else {
                     return;
                 };
-                let replaced_worker = if matches!(session.mic, MicSessionState::Running { .. }) {
+                // A start while Running is a restart: the previous
+                // epoch keeps rendering until the new stream acks.
+                let replaced_worker = if mic_running {
                     session.mic_worker
                 } else {
                     None
                 };
-                session.mic = MicSessionState::Starting {
+                session.mic = MicSessionState::StartingWorker {
                     op,
                     req,
                     epoch,
                     voice_snapshot: snapshot,
+                    deadline: MonoMs(now.0.saturating_add(WORKER_START_TIMEOUT_MS)),
                 };
                 session.mic_worker = Some(op);
-                if let Some(old) = replaced_worker {
+                if let Some(old) = replaced_worker
+                    && old != op
+                {
                     fx.push(DesktopEffect::RetireVoiceWorker { op: old });
                 }
                 fx.push(DesktopEffect::SpawnVoiceWorker {
@@ -2120,41 +2357,83 @@ impl DesktopCore {
                 });
             }
             Stream::Playback => {
-                let (applying_op, validate) = match &self.lease {
-                    LeaseState::Owned(session) => (
-                        match &session.settings_op {
-                            Some(PendingSettingsOp::ApplyingRoute { op, .. }) => Some(*op),
+                let rolling_back = matches!(
+                    &self.lease,
+                    LeaseState::Owned(session)
+                        if matches!(
+                            session.settings_op,
+                            Some(PendingSettingsOp::RollingBackRoute { .. })
+                        )
+                );
+                if rolling_back {
+                    self.err(fx, conn, req, Code::Busy);
+                    return;
+                }
+                enum Gate {
+                    Park { op: OpId },
+                    Busy,
+                    Free,
+                }
+                let (gate, validate) = match &self.lease {
+                    LeaseState::Owned(session) => {
+                        let route_op = match &session.settings_op {
+                            Some(PendingSettingsOp::ApplyingRoute { op, .. })
+                            | Some(PendingSettingsOp::OpeningRoute { op, .. }) => Some(*op),
                             _ => None,
-                        },
-                        session.session.validate_start(stream, epoch),
-                    ),
+                        };
+                        let gate = match route_op {
+                            Some(op) => match &session.playback {
+                                PlaybackSessionState::Reopening {
+                                    pending_start: Some(_),
+                                    ..
+                                }
+                                | PlaybackSessionState::Starting { .. }
+                                | PlaybackSessionState::Running { .. } => Gate::Busy,
+                                _ => Gate::Park { op },
+                            },
+                            None => match &session.playback {
+                                PlaybackSessionState::Starting { .. } => Gate::Busy,
+                                _ => Gate::Free,
+                            },
+                        };
+                        (gate, session.session.validate_start(stream, epoch))
+                    }
                     _ => return,
                 };
                 if let Err(code) = validate {
                     self.err(fx, conn, req, code);
                     return;
                 }
-                match applying_op {
-                    Some(op) => {
+                match gate {
+                    Gate::Park { op } => {
                         let LeaseState::Owned(session) = &mut self.lease else {
                             return;
                         };
-                        session.playback = PlaybackSessionState::Reopening {
-                            op,
-                            pending_start: Some((req, epoch)),
-                        };
-                    }
-                    None => {
-                        {
-                            let LeaseState::Owned(session) = &mut self.lease else {
-                                return;
-                            };
-                            let _ = session.session.start(stream, epoch);
-                            session.playback = PlaybackSessionState::Running { epoch };
+                        match &mut session.playback {
+                            PlaybackSessionState::Reopening { pending_start, .. } => {
+                                *pending_start = Some((req, epoch));
+                            }
+                            _ => {
+                                session.playback = PlaybackSessionState::Reopening {
+                                    op,
+                                    pending_start: Some((req, epoch)),
+                                };
+                            }
                         }
-                        fx.push(DesktopEffect::StartPlaybackStream { epoch });
-                        let status = self.status_message();
-                        self.reply(fx, conn, req, status);
+                    }
+                    Gate::Busy => self.err(fx, conn, req, Code::Busy),
+                    Gate::Free => {
+                        let op = self.next_op();
+                        let LeaseState::Owned(session) = &mut self.lease else {
+                            return;
+                        };
+                        session.playback = PlaybackSessionState::Starting {
+                            op,
+                            req,
+                            epoch,
+                            deadline: MonoMs(now.0.saturating_add(STREAM_START_TIMEOUT_MS)),
+                        };
+                        fx.push(DesktopEffect::StartPlaybackStream { op, epoch });
                     }
                 }
             }
@@ -2171,125 +2450,68 @@ impl DesktopCore {
         if !self.owner_check(conn, req, fx) {
             return;
         }
-        let mut superseded: Option<ReqId> = None;
-        let mut retire_worker: Option<OpId> = None;
-        let stream_stopped: bool;
-        {
-            let LeaseState::Owned(session) = &mut self.lease else {
-                return;
-            };
-            stream_stopped = session.session.running().epoch(stream).is_some();
+        if let LeaseState::Owned(session) = &mut self.lease {
             match stream {
                 Stream::Mic => {
-                    let was_running = matches!(session.mic, MicSessionState::Running { .. });
-                    if let MicSessionState::Starting { req: start_req, .. } = session.mic {
-                        superseded = Some(start_req);
-                    }
-                    session.mic = MicSessionState::Stopped;
-                    session.session.stop(Stream::Mic);
-                    if was_running {
-                        retire_worker = session.mic_worker.take();
-                    } else {
-                        session.mic_worker = None;
-                    }
+                    session.abort_mic(fx, Some(Code::Busy));
                 }
                 Stream::Playback => {
-                    if let PlaybackSessionState::Reopening {
-                        pending_start: Some((pending_req, _)),
-                        ..
-                    } = session.playback
-                    {
-                        superseded = Some(pending_req);
-                    }
-                    session.playback = PlaybackSessionState::Stopped;
-                    session.session.stop(Stream::Playback);
+                    session.abort_playback(fx, Some(Code::Busy));
                 }
             }
-        }
-        if let Some(start_req) = superseded {
-            self.err(fx, conn, start_req, Code::Busy);
-        }
-        if stream_stopped {
-            fx.push(match stream {
-                Stream::Mic => DesktopEffect::StopMicStream,
-                Stream::Playback => DesktopEffect::StopPlaybackStream,
-            });
-        }
-        if let Some(worker) = retire_worker {
-            fx.push(DesktopEffect::RetireVoiceWorker { op: worker });
+        } else {
+            return;
         }
         let status = self.status_message();
         self.reply(fx, conn, req, status);
     }
     fn mic_worker_failed(&mut self, op: OpId, fx: &mut Vec<DesktopEffect>) {
-        let LeaseState::Owned(session) = &mut self.lease else {
-            return;
-        };
-        if matches!(&session.mic, MicSessionState::Starting { op: mic_op, .. } if *mic_op == op) {
-            // H1: a failed restart (Starting replacing a Running mic)
-            // leaves the old epoch running in the session; stop it and
-            // tell the runtime, or core and pump drift apart.
-            let was_running = session.session.running().mic.is_some();
-            let MicSessionState::Starting { req, .. } =
-                std::mem::replace(&mut session.mic, MicSessionState::Stopped)
-            else {
+        let mut push_status = false;
+        let mut push_routes = false;
+        {
+            let LeaseState::Owned(session) = &mut self.lease else {
                 return;
             };
-            session.mic_worker = None;
-            if was_running {
-                session.session.stop(Stream::Mic);
+            let starting_worker = matches!(&session.mic, MicSessionState::StartingWorker { op: cur, .. } if *cur == op);
+            let prepares_voice = matches!(
+                &session.settings_op,
+                Some(
+                    PendingSettingsOp::PreparingVoice { op: cur, .. }
+                    | PendingSettingsOp::PersistingVoice { op: cur, .. }
+                ) if *cur == op
+            );
+            if starting_worker {
+                push_status = session.abort_mic(fx, Some(Code::Busy));
+            } else if prepares_voice {
+                session.abort_settings_op(fx, Some(Code::Busy));
+            } else if session.mic_worker == Some(op) {
+                session.abort_mic(fx, Some(Code::Busy));
+                push_status = true;
+                push_routes = true;
             }
-            let conn = session.conn;
-            self.err(fx, conn, req, Code::Busy);
-            if was_running {
-                fx.push(DesktopEffect::StopMicStream);
-                self.push_status(fx);
-            }
-            return;
         }
-        match &session.settings_op {
-            Some(PendingSettingsOp::PreparingVoice {
-                op: pending_op,
-                req,
-                ..
-            }) if *pending_op == op => {
-                let req = *req;
-                session.settings_op = None;
-                let conn = session.conn;
-                self.err(fx, conn, req, Code::Busy);
-            }
-            Some(PendingSettingsOp::PersistingVoice {
-                op: pending_op,
-                req,
-                ..
-            }) if *pending_op == op => {
-                let req = *req;
-                session.settings_op = None;
-                let conn = session.conn;
-                self.err(fx, conn, req, Code::Busy);
-            }
-            _ => {}
+        if push_status {
+            self.push_status(fx);
+        }
+        if push_routes {
+            self.push_routes(fx);
         }
     }
-    fn mic_worker_ready(&mut self, op: OpId, fx: &mut Vec<DesktopEffect>) {
+    fn mic_worker_ready(&mut self, now: MonoMs, op: OpId, fx: &mut Vec<DesktopEffect>) {
         enum Action {
-            MicStarted {
-                conn: ConnId,
+            MicStartingStream {
                 req: ReqId,
                 epoch: Epoch,
             },
-            MicFailed {
-                conn: ConnId,
+            VoicePersisting {
                 req: ReqId,
-                code: Code,
+                expected: Revision,
+                voice: VoiceSettings,
             },
-            VoiceReady {
-                conn: ConnId,
-                settings: PersistedSettings,
+            Aborted {
+                running_changed: bool,
             },
-            VoicePersistingReady {
-                conn: ConnId,
-            },
+            Duplicate,
             Stale,
         }
         let live_route = self.settings.route.clone();
@@ -2301,90 +2523,210 @@ impl DesktopCore {
                 fx.push(DesktopEffect::RetireVoiceWorker { op });
                 return;
             };
-            if matches!(&session.mic, MicSessionState::Starting { op: mic_op, .. } if *mic_op == op)
-            {
-                let MicSessionState::Starting { req, epoch, .. } =
-                    std::mem::replace(&mut session.mic, MicSessionState::Stopped)
-                else {
-                    return;
-                };
-                let conn = session.conn;
-                match session.session.start(Stream::Mic, epoch) {
-                    Ok(()) => {
-                        session.mic = MicSessionState::Running { epoch };
-                        Action::MicStarted { conn, req, epoch }
+            let starting_worker = match &session.mic {
+                MicSessionState::StartingWorker {
+                    op: mic_op,
+                    req,
+                    epoch,
+                    ..
+                } if *mic_op == op => Some((*req, *epoch)),
+                _ => None,
+            };
+            let preparing_voice = matches!(
+                &session.settings_op,
+                Some(PendingSettingsOp::PreparingVoice { op: pending_op, .. })
+                    if *pending_op == op
+            );
+            if let Some((req, epoch)) = starting_worker {
+                match session.session.validate_start(Stream::Mic, epoch) {
+                    Ok(()) => Action::MicStartingStream { req, epoch },
+                    Err(code) => {
+                        let running_changed = session.abort_mic(fx, Some(code));
+                        Action::Aborted { running_changed }
                     }
-                    Err(code) => Action::MicFailed { conn, req, code },
                 }
+            } else if preparing_voice {
+                if let Some(PendingSettingsOp::PreparingVoice {
+                    req,
+                    expected,
+                    voice,
+                    ..
+                }) = session.settings_op.take()
+                {
+                    Action::VoicePersisting {
+                        req,
+                        expected,
+                        voice,
+                    }
+                } else {
+                    Action::Stale
+                }
+            } else if session.is_active_worker(op) {
+                Action::Duplicate
             } else {
-                match &session.settings_op {
-                    Some(PendingSettingsOp::PreparingVoice { op: pending_op, .. })
-                        if *pending_op == op =>
-                    {
-                        let Some(PendingSettingsOp::PreparingVoice {
-                            req,
-                            expected,
-                            voice,
-                            ..
-                        }) = session.settings_op.take()
-                        else {
-                            return;
-                        };
-                        let next_rev = Revision(expected.0.saturating_add(1));
-                        session.settings_op = Some(PendingSettingsOp::PersistingVoice {
-                            op,
-                            req,
-                            expected,
-                            voice,
-                            next_rev,
-                            phase: PersistCommitPhase::WaitingPersist,
-                        });
-                        Action::VoiceReady {
-                            conn: session.conn,
-                            settings: PersistedSettings {
-                                revision: next_rev,
-                                route: live_route,
-                                label: live_label,
-                                voice,
-                                saved_trusted,
-                                check_updates,
-                            },
-                        }
-                    }
-                    Some(PendingSettingsOp::PersistingVoice {
-                        op: pending_op,
-                        phase,
-                        ..
-                    }) if *pending_op == op
-                        && matches!(
-                            *phase,
-                            PersistCommitPhase::WaitingPersist | PersistCommitPhase::WaitingWorker
-                        ) =>
-                    {
-                        if let Some(PendingSettingsOp::PersistingVoice { phase: current, .. }) =
-                            &mut session.settings_op
-                        {
-                            *current = PersistCommitPhase::BothReady;
-                        }
-                        Action::VoicePersistingReady { conn: session.conn }
-                    }
-                    _ => Action::Stale,
-                }
+                Action::Stale
             }
         };
         match action {
-            Action::MicStarted { conn, req, epoch } => {
-                fx.push(DesktopEffect::StartMicStream { epoch });
+            Action::MicStartingStream { req, epoch } => {
+                let stream_op = self.next_op();
+                let LeaseState::Owned(session) = &mut self.lease else {
+                    fx.push(DesktopEffect::RetireVoiceWorker { op });
+                    return;
+                };
+                session.mic = MicSessionState::StartingStream {
+                    op: stream_op,
+                    worker_op: op,
+                    req,
+                    epoch,
+                    deadline: MonoMs(now.0.saturating_add(STREAM_START_TIMEOUT_MS)),
+                };
+                fx.push(DesktopEffect::StartMicStream {
+                    op: stream_op,
+                    epoch,
+                });
+            }
+            Action::VoicePersisting {
+                req,
+                expected,
+                voice,
+            } => {
+                let next_rev = Revision(expected.0.saturating_add(1));
+                if let LeaseState::Owned(session) = &mut self.lease {
+                    session.settings_op = Some(PendingSettingsOp::PersistingVoice {
+                        op,
+                        req,
+                        expected,
+                        voice,
+                        next_rev,
+                        deadline: MonoMs(now.0.saturating_add(SETTINGS_OP_TIMEOUT_MS)),
+                    });
+                }
+                fx.push(DesktopEffect::PersistSettings {
+                    op,
+                    settings: PersistedSettings {
+                        revision: next_rev,
+                        route: live_route,
+                        label: live_label,
+                        voice,
+                        saved_trusted,
+                        check_updates,
+                    },
+                });
+            }
+            Action::Aborted { running_changed } => {
+                if running_changed {
+                    self.push_status(fx);
+                }
+            }
+            Action::Duplicate => {}
+            Action::Stale => fx.push(DesktopEffect::RetireVoiceWorker { op }),
+        }
+    }
+
+    fn mic_stream_started(
+        &mut self,
+        op: OpId,
+        result: Result<(), Code>,
+        fx: &mut Vec<DesktopEffect>,
+    ) {
+        enum Outcome {
+            Running { conn: ConnId, req: ReqId },
+            Failed { running_changed: bool },
+        }
+        let outcome = {
+            let LeaseState::Owned(session) = &mut self.lease else {
+                return;
+            };
+            let (cur_op, req, epoch) = match &session.mic {
+                MicSessionState::StartingStream { op, req, epoch, .. } => (*op, *req, *epoch),
+                _ => return,
+            };
+            if cur_op != op {
+                return;
+            }
+            let conn = session.conn;
+            let failure_code = match result {
+                Ok(()) => match session.session.start(Stream::Mic, epoch) {
+                    Ok(()) => {
+                        session.mic = MicSessionState::Running { epoch };
+                        None
+                    }
+                    Err(code) => Some(code),
+                },
+                Err(code) => Some(code),
+            };
+            match failure_code {
+                None => Outcome::Running { conn, req },
+                Some(code) => {
+                    let running_changed = session.abort_mic(fx, Some(code));
+                    Outcome::Failed { running_changed }
+                }
+            }
+        };
+        match outcome {
+            Outcome::Running { conn, req } => {
                 let status = self.status_message();
                 self.reply(fx, conn, req, status);
             }
-            Action::MicFailed { conn, req, code } => self.err(fx, conn, req, code),
-            Action::VoiceReady { conn, settings } => {
-                fx.push(DesktopEffect::PersistSettings { op, settings });
-                self.try_commit_settings(conn, fx);
+            Outcome::Failed { running_changed } => {
+                if running_changed {
+                    self.push_status(fx);
+                }
             }
-            Action::VoicePersistingReady { conn } => self.try_commit_settings(conn, fx),
-            Action::Stale => fx.push(DesktopEffect::RetireVoiceWorker { op }),
+        }
+    }
+
+    fn playback_stream_started(
+        &mut self,
+        op: OpId,
+        result: Result<(), Code>,
+        fx: &mut Vec<DesktopEffect>,
+    ) {
+        enum Outcome {
+            Running { conn: ConnId, req: ReqId },
+            Failed { running_changed: bool },
+        }
+        let outcome = {
+            let LeaseState::Owned(session) = &mut self.lease else {
+                return;
+            };
+            let (cur_op, req, epoch) = match &session.playback {
+                PlaybackSessionState::Starting { op, req, epoch, .. } => (*op, *req, *epoch),
+                _ => return,
+            };
+            if cur_op != op {
+                return;
+            }
+            let conn = session.conn;
+            let failure_code = match result {
+                Ok(()) => match session.session.start(Stream::Playback, epoch) {
+                    Ok(()) => {
+                        session.playback = PlaybackSessionState::Running { epoch };
+                        None
+                    }
+                    Err(code) => Some(code),
+                },
+                Err(code) => Some(code),
+            };
+            match failure_code {
+                None => Outcome::Running { conn, req },
+                Some(code) => {
+                    let running_changed = session.abort_playback(fx, Some(code));
+                    Outcome::Failed { running_changed }
+                }
+            }
+        };
+        match outcome {
+            Outcome::Running { conn, req } => {
+                let status = self.status_message();
+                self.reply(fx, conn, req, status);
+            }
+            Outcome::Failed { running_changed } => {
+                if running_changed {
+                    self.push_status(fx);
+                }
+            }
         }
     }
 
@@ -2408,30 +2750,41 @@ impl DesktopCore {
                     req,
                     voice,
                     next_rev,
-                    phase,
                     ..
-                }) => Some((*op, *req, *voice, *next_rev, *phase)),
+                }) => Some((*op, *req, *voice, *next_rev)),
                 _ => None,
             },
             _ => None,
         };
-        let Some((op, req, voice, next_rev, phase)) = snapshot else {
+        let Some((op, req, voice, next_rev)) = snapshot else {
             return;
         };
-        if phase != PersistCommitPhase::BothReady {
-            return;
+        enum Handoff {
+            Swap { new_op: OpId, old: Option<OpId> },
+            RetireNew,
         }
-        let mic_running = {
+        let handoff = {
             let LeaseState::Owned(session) = &mut self.lease else {
                 return;
             };
             session.settings_op = None;
             session.session.adopt_revision(next_rev);
-            let running = matches!(session.mic, MicSessionState::Running { .. });
-            if running {
-                session.mic_worker = Some(op);
+            match &mut session.mic {
+                MicSessionState::Running { .. } => {
+                    let old = session.mic_worker.replace(op);
+                    Handoff::Swap { new_op: op, old }
+                }
+                MicSessionState::StartingStream { worker_op, .. } => {
+                    let old = *worker_op;
+                    *worker_op = op;
+                    session.mic_worker = Some(op);
+                    Handoff::Swap {
+                        new_op: op,
+                        old: Some(old),
+                    }
+                }
+                _ => Handoff::RetireNew,
             }
-            running
         };
         self.settings.voice = voice;
         self.settings.revision = next_rev;
@@ -2444,14 +2797,21 @@ impl DesktopCore {
                 message: ServerPush::DesktopRoutes(routes),
             },
         });
-        if mic_running {
-            fx.push(DesktopEffect::SwapVoiceWorker { op });
-        } else {
-            fx.push(DesktopEffect::RetireVoiceWorker { op });
+        match handoff {
+            Handoff::Swap { new_op, old } => {
+                fx.push(DesktopEffect::SwapVoiceWorker { op: new_op });
+                if let Some(old_op) = old
+                    && old_op != new_op
+                {
+                    fx.push(DesktopEffect::RetireVoiceWorker { op: old_op });
+                }
+            }
+            Handoff::RetireNew => fx.push(DesktopEffect::RetireVoiceWorker { op }),
         }
     }
     fn apply_voice(
         &mut self,
+        now: MonoMs,
         conn: ConnId,
         req: ReqId,
         expected: Revision,
@@ -2468,7 +2828,10 @@ impl DesktopCore {
         let LeaseState::Owned(session) = &self.lease else {
             return;
         };
-        if matches!(session.mic, MicSessionState::Starting { .. }) || session.settings_op.is_some()
+        if matches!(
+            session.mic,
+            MicSessionState::StartingWorker { .. } | MicSessionState::StartingStream { .. }
+        ) || session.settings_op.is_some()
         {
             self.err(fx, conn, req, Code::Busy);
             return;
@@ -2490,12 +2853,14 @@ impl DesktopCore {
             req,
             expected,
             voice,
+            deadline: MonoMs(now.0.saturating_add(WORKER_START_TIMEOUT_MS)),
         });
         fx.push(DesktopEffect::PrepareVoiceWorker { op, voice });
     }
 
     fn apply_route(
         &mut self,
+        now: MonoMs,
         conn: ConnId,
         req: ReqId,
         expected: Revision,
@@ -2514,7 +2879,9 @@ impl DesktopCore {
         }
         if matches!(
             session.playback,
-            PlaybackSessionState::Running { .. } | PlaybackSessionState::Reopening { .. }
+            PlaybackSessionState::Running { .. }
+                | PlaybackSessionState::Reopening { .. }
+                | PlaybackSessionState::Starting { .. }
         ) {
             self.err(fx, conn, req, Code::RouteConflict);
             return;
@@ -2535,12 +2902,14 @@ impl DesktopCore {
             expected,
             route,
             next_rev,
+            deadline: MonoMs(now.0.saturating_add(SETTINGS_OP_TIMEOUT_MS)),
         });
         fx.push(DesktopEffect::PersistSettings { op, settings });
     }
 
     fn settings_persisted(
         &mut self,
+        now: MonoMs,
         op: OpId,
         result: Result<(), Code>,
         fx: &mut Vec<DesktopEffect>,
@@ -2554,10 +2923,7 @@ impl DesktopCore {
             RollingBack {
                 req: ReqId,
             },
-            Voice {
-                req: ReqId,
-                phase: PersistCommitPhase,
-            },
+            Voice,
             Preparing,
             None,
         }
@@ -2574,18 +2940,15 @@ impl DesktopCore {
                     route: route.clone(),
                     next_rev: *next_rev,
                 },
-                Some(PendingSettingsOp::PersistingVoice {
-                    op: pending_op,
-                    req,
-                    phase,
-                    ..
-                }) if *pending_op == op => Snapshot::Voice {
-                    req: *req,
-                    phase: *phase,
-                },
+                Some(PendingSettingsOp::PersistingVoice { op: pending_op, .. })
+                    if *pending_op == op =>
+                {
+                    Snapshot::Voice
+                }
                 Some(PendingSettingsOp::RollingBackRoute {
                     op: pending_op,
                     req,
+                    ..
                 }) if *pending_op == op => Snapshot::RollingBack { req: *req },
                 Some(PendingSettingsOp::PreparingVoice { op: pending_op, .. })
                     if *pending_op == op =>
@@ -2618,62 +2981,40 @@ impl DesktopCore {
                             req,
                             route: route.clone(),
                             next_rev,
+                            deadline: MonoMs(now.0.saturating_add(SETTINGS_OP_TIMEOUT_MS)),
                         });
                     }
                     fx.push(DesktopEffect::OpenRoute { op, route });
                 }
-                Err(_) => {
-                    {
-                        let LeaseState::Owned(session) = &mut self.lease else {
-                            return;
-                        };
-                        session.settings_op = None;
+                Err(code) => {
+                    if let LeaseState::Owned(session) = &mut self.lease {
+                        session.abort_settings_op(fx, Some(code));
                     }
-                    self.fail_playback_reopen(fx);
-                    self.err(fx, conn, req, Code::Invalid);
                 }
             },
             Snapshot::RollingBack { req } => {
-                {
-                    let LeaseState::Owned(session) = &mut self.lease else {
-                        return;
-                    };
+                let changed = if let LeaseState::Owned(session) = &mut self.lease {
                     session.settings_op = None;
+                    session.abort_playback(fx, Some(Code::RouteConflict))
+                } else {
+                    false
+                };
+                if changed {
+                    self.push_status(fx);
                 }
                 self.err(fx, conn, req, Code::RouteConflict);
-            }
-            Snapshot::Voice { req, phase } => match result {
-                Ok(()) => {
-                    let mut ready = phase == PersistCommitPhase::BothReady;
-                    let next_phase = match phase {
-                        PersistCommitPhase::WaitingPersist | PersistCommitPhase::WaitingWorker => {
-                            ready = true;
-                            Some(PersistCommitPhase::BothReady)
-                        }
-                        PersistCommitPhase::BothReady => None,
-                    };
-                    if let Some(next) = next_phase
-                        && let LeaseState::Owned(session) = &mut self.lease
-                        && let Some(PendingSettingsOp::PersistingVoice { phase: current, .. }) =
-                            &mut session.settings_op
-                    {
-                        *current = next;
-                    }
-                    if ready {
-                        self.try_commit_settings(conn, fx);
-                    }
+                if result.is_err() {
+                    self.storage_failed(fx);
                 }
-                Err(_) => {
-                    {
-                        let LeaseState::Owned(session) = &mut self.lease else {
-                            return;
-                        };
-                        session.settings_op = None;
+            }
+            Snapshot::Voice => match result {
+                Ok(()) => {
+                    self.try_commit_settings(conn, fx);
+                }
+                Err(code) => {
+                    if let LeaseState::Owned(session) = &mut self.lease {
+                        session.abort_settings_op(fx, Some(code));
                     }
-                    if phase != PersistCommitPhase::WaitingWorker {
-                        fx.push(DesktopEffect::RetireVoiceWorker { op });
-                    }
-                    self.err(fx, conn, req, Code::Invalid);
                 }
             },
             Snapshot::Preparing => {
@@ -2683,7 +3024,13 @@ impl DesktopCore {
             Snapshot::None => {}
         }
     }
-    fn route_opened(&mut self, op: OpId, result: Result<(), Code>, fx: &mut Vec<DesktopEffect>) {
+    fn route_opened(
+        &mut self,
+        now: MonoMs,
+        op: OpId,
+        result: Result<(), Code>,
+        fx: &mut Vec<DesktopEffect>,
+    ) {
         enum Snapshot {
             Opened {
                 req: ReqId,
@@ -2699,6 +3046,7 @@ impl DesktopCore {
                     req,
                     route,
                     next_rev,
+                    ..
                 }) if *pending_op == op => Snapshot::Opened {
                     req: *req,
                     route: route.clone(),
@@ -2731,7 +3079,7 @@ impl DesktopCore {
                 }
                 self.settings.route = route;
                 self.settings.revision = next_rev;
-                self.complete_playback_reopen(fx);
+                self.complete_playback_reopen(now, fx);
                 let status = self.status_message();
                 self.reply(fx, conn, req, status);
                 let routes = self.routes_snapshot();
@@ -2743,90 +3091,93 @@ impl DesktopCore {
                 });
             }
             Err(_) => {
-                // Roll back the persisted settings to the pre-apply route
-                // and revision, then answer RouteConflict.
-                let previous_route = self.settings.route.clone();
-                let previous_revision = self.settings.revision;
-                {
-                    let LeaseState::Owned(session) = &mut self.lease else {
-                        return;
-                    };
-                    session.settings_op = Some(PendingSettingsOp::RollingBackRoute { op, req });
-                }
-                self.fail_playback_reopen(fx);
-                let settings = self.persisted_with_route(previous_route, previous_revision);
-                fx.push(DesktopEffect::PersistSettings { op, settings });
+                // Roll back the persisted settings with a fresh OpId.
+                self.begin_route_rollback(now, fx, req);
             }
         }
     }
-    fn complete_playback_reopen(&mut self, fx: &mut Vec<DesktopEffect>) {
+    fn complete_playback_reopen(&mut self, now: MonoMs, fx: &mut Vec<DesktopEffect>) {
         enum Outcome {
             None,
-            Started {
-                conn: ConnId,
-                req: ReqId,
-                epoch: Epoch,
-            },
-            Failed {
-                conn: ConnId,
-                req: ReqId,
-                code: Code,
-            },
+            ClearPending,
+            Start { req: ReqId, epoch: Epoch },
+            Invalid { code: Code },
         }
         let outcome = {
-            let LeaseState::Owned(session) = &mut self.lease else {
+            let LeaseState::Owned(session) = &self.lease else {
                 return;
             };
-            match session.playback {
+            match &session.playback {
                 PlaybackSessionState::Reopening {
                     pending_start: Some((req, epoch)),
                     ..
                 } => {
-                    let conn = session.conn;
-                    match session.session.start(Stream::Playback, epoch) {
-                        Ok(()) => {
-                            session.playback = PlaybackSessionState::Running { epoch };
-                            Outcome::Started { conn, req, epoch }
-                        }
-                        Err(code) => {
-                            session.playback = PlaybackSessionState::Stopped;
-                            Outcome::Failed { conn, req, code }
-                        }
+                    let (req, epoch) = (*req, *epoch);
+                    match session.session.validate_start(Stream::Playback, epoch) {
+                        Ok(()) => Outcome::Start { req, epoch },
+                        Err(code) => Outcome::Invalid { code },
                     }
                 }
+                PlaybackSessionState::Reopening {
+                    pending_start: None,
+                    ..
+                } => Outcome::ClearPending,
                 _ => Outcome::None,
             }
         };
         match outcome {
-            Outcome::Started { conn, req, epoch } => {
-                fx.push(DesktopEffect::StartPlaybackStream { epoch });
-                let status = self.status_message();
-                self.reply(fx, conn, req, status);
+            Outcome::Start { req, epoch } => {
+                let op = self.next_op();
+                if let LeaseState::Owned(session) = &mut self.lease {
+                    session.playback = PlaybackSessionState::Starting {
+                        op,
+                        req,
+                        epoch,
+                        deadline: MonoMs(now.0.saturating_add(STREAM_START_TIMEOUT_MS)),
+                    };
+                }
+                fx.push(DesktopEffect::StartPlaybackStream { op, epoch });
             }
-            Outcome::Failed { conn, req, code } => self.err(fx, conn, req, code),
+            Outcome::Invalid { code } => {
+                if let LeaseState::Owned(session) = &mut self.lease {
+                    session.abort_playback(fx, Some(code));
+                }
+            }
+            Outcome::ClearPending => {
+                if let LeaseState::Owned(session) = &mut self.lease {
+                    session.abort_playback(fx, None);
+                }
+            }
             Outcome::None => {}
         }
     }
 
-    fn fail_playback_reopen(&mut self, fx: &mut Vec<DesktopEffect>) {
-        let superseded = {
-            let LeaseState::Owned(session) = &mut self.lease else {
-                return;
-            };
-            match session.playback {
-                PlaybackSessionState::Reopening {
-                    pending_start: Some((req, _)),
-                    ..
-                } => {
-                    session.playback = PlaybackSessionState::Stopped;
-                    Some((session.conn, req))
-                }
-                _ => None,
-            }
-        };
-        if let Some((conn, req)) = superseded {
-            self.err(fx, conn, req, Code::Busy);
+    fn begin_route_rollback(&mut self, now: MonoMs, fx: &mut Vec<DesktopEffect>, req: ReqId) {
+        if !matches!(&self.lease, LeaseState::Owned(_)) {
+            return;
         }
+        let rollback_op = self.next_op();
+        let settings = self.persisted();
+        let LeaseState::Owned(session) = &mut self.lease else {
+            return;
+        };
+        let prev_playback = std::mem::replace(&mut session.playback, PlaybackSessionState::Stopped);
+        if let PlaybackSessionState::Reopening {
+            pending_start: Some((pending_req, _)),
+            ..
+        } = prev_playback
+        {
+            session.reply_error(fx, pending_req, Code::RouteConflict);
+        }
+        session.settings_op = Some(PendingSettingsOp::RollingBackRoute {
+            op: rollback_op,
+            req,
+            deadline: MonoMs(now.0.saturating_add(SETTINGS_OP_TIMEOUT_MS)),
+        });
+        fx.push(DesktopEffect::PersistSettings {
+            op: rollback_op,
+            settings,
+        });
     }
 }
 #[cfg(test)]
@@ -3071,5 +3422,1495 @@ mod tests {
                 .any(|effect| matches!(effect, DesktopEffect::AcquireAudioHardware { .. }))
         );
         assert_eq!(core.snapshot().lease_owner, Some(conn));
+    }
+
+    fn test_req(n: u32) -> ReqId {
+        ReqId::new(n).expect("req id")
+    }
+
+    fn test_core(mic_available: bool) -> (DesktopCore, ConnId, OpId) {
+        let desktop_cert = cert(&[9]);
+        let phone_cert = cert(&[1]);
+        let mut trust = TrustStore::new();
+        trust = trust
+            .approve(
+                &phone_cert,
+                &DisplayName::new("Phone A").expect("name"),
+                UnixSecs(0),
+                None,
+            )
+            .expect("approve");
+        let config = DesktopConfig {
+            desktop_cert,
+            trusted_mode: false,
+            mic_available,
+            voice_runtime: VoiceRuntime::Off,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: EndpointText::new("Test PC").expect("name"),
+            endpoints: EndpointList::new(Vec::new()).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression list"),
+            persisted: PersistedSettings::default(),
+        };
+        let mut core = DesktopCore::new(config, trust);
+        let wall = UnixSecs(0);
+        let conn = ConnId(1);
+        core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::ConnectionOpened {
+                conn,
+                cert: phone_cert,
+                source: PeerSourceId(1),
+            },
+        );
+        core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::ConnectionAuthenticated { conn },
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::WireIn {
+                conn,
+                record: ClientRecord::new(
+                    test_req(1),
+                    ClientMessage::Acquire {
+                        expected_generation: None,
+                    },
+                ),
+            },
+        );
+        let session_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::AcquireAudioHardware { session_op } => Some(*session_op),
+                _ => None,
+            })
+            .expect("acquire hardware");
+        (core, conn, session_op)
+    }
+
+    fn wire(
+        core: &mut DesktopCore,
+        conn: ConnId,
+        id: u32,
+        msg: ClientMessage,
+    ) -> Vec<DesktopEffect> {
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::WireIn {
+                conn,
+                record: ClientRecord::new(test_req(id), msg),
+            },
+        )
+    }
+
+    fn error_replies(fx: &[DesktopEffect]) -> Vec<(ReqId, Code)> {
+        fx.iter()
+            .filter_map(|effect| match effect {
+                DesktopEffect::Send {
+                    record:
+                        ServerRecord::Reply {
+                            id,
+                            message: ServerReply::Error { code },
+                        },
+                    ..
+                } => Some((*id, *code)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn status_replies(fx: &[DesktopEffect]) -> Vec<ReqId> {
+        fx.iter()
+            .filter_map(|effect| match effect {
+                DesktopEffect::Send {
+                    record:
+                        ServerRecord::Reply {
+                            id,
+                            message: ServerReply::Status { .. },
+                        },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn start_mic_running(core: &mut DesktopCore, conn: ConnId, id: u32, epoch: Epoch) -> OpId {
+        let fx = wire(
+            core,
+            conn,
+            id,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker_op },
+        );
+        let stream_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartMicStream { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("start mic stream");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicStreamStarted {
+                op: stream_op,
+                result: Ok(()),
+            },
+        );
+        assert!(status_replies(&fx).contains(&test_req(id)));
+        worker_op
+    }
+
+    fn start_playback_running(core: &mut DesktopCore, conn: ConnId, id: u32, epoch: Epoch) {
+        let fx = wire(
+            core,
+            conn,
+            id,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartPlaybackStream { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("start playback stream");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::PlaybackStreamStarted { op, result: Ok(()) },
+        );
+        assert!(status_replies(&fx).contains(&test_req(id)));
+    }
+
+    #[test]
+    fn playback_start_waits_for_stream_ack_and_failure_rolls_back() {
+        let (mut core, conn, _) = test_core(true);
+        let epoch1 = Epoch::new(1).expect("epoch");
+        let fx = wire(
+            &mut core,
+            conn,
+            10,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch: epoch1,
+            },
+        );
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartPlaybackStream { op, epoch } if *epoch == epoch1 => Some(*op),
+                _ => None,
+            })
+            .expect("start playback emitted");
+        assert!(
+            status_replies(&fx).is_empty(),
+            "start must not reply before ack: {fx:?}"
+        );
+        assert_eq!(core.snapshot().running.playback, None);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::PlaybackStreamStarted { op, result: Ok(()) },
+        );
+        assert!(status_replies(&fx).contains(&test_req(10)));
+        assert_eq!(core.snapshot().running.playback, Some(epoch1));
+
+        let fx = wire(
+            &mut core,
+            conn,
+            11,
+            ClientMessage::Stop {
+                stream: Stream::Playback,
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert_eq!(core.snapshot().running.playback, None);
+
+        let epoch2 = Epoch::new(2).expect("epoch");
+        let fx = wire(
+            &mut core,
+            conn,
+            12,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch: epoch2,
+            },
+        );
+        let op2 = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartPlaybackStream { op, epoch } if *epoch == epoch2 => Some(*op),
+                _ => None,
+            })
+            .expect("restart emitted");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::PlaybackStreamStarted {
+                op: op2,
+                result: Err(Code::RouteConflict),
+            },
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(12), Code::RouteConflict)]
+        );
+        assert_eq!(core.snapshot().running.playback, None);
+    }
+
+    #[test]
+    fn mic_start_handshake_retires_worker_on_stream_failure() {
+        let (mut core, conn, _) = test_core(true);
+        let epoch1 = Epoch::new(1).expect("epoch");
+        let fx = wire(
+            &mut core,
+            conn,
+            20,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch: epoch1,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker_op },
+        );
+        let stream_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartMicStream { op, epoch } if *epoch == epoch1 => Some(*op),
+                _ => None,
+            })
+            .expect("start mic stream");
+        assert!(status_replies(&fx).is_empty());
+        assert_eq!(core.snapshot().running.mic, None);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicStreamStarted {
+                op: stream_op,
+                result: Err(Code::Busy),
+            },
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        assert_eq!(error_replies(&fx), vec![(test_req(20), Code::Busy)]);
+        assert_eq!(core.snapshot().running.mic, None);
+    }
+
+    #[test]
+    fn stop_during_stream_phases_cancels_and_cleans_up() {
+        let epoch = Epoch::new(1).expect("epoch");
+
+        // StartingWorker
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            30,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        let fx = wire(
+            &mut core,
+            conn,
+            31,
+            ClientMessage::Stop {
+                stream: Stream::Mic,
+            },
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(30), Code::Busy)]);
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        assert!(status_replies(&fx).contains(&test_req(31)));
+        assert_eq!(core.snapshot().running.mic, None);
+
+        // StartingStream
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            32,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker_op },
+        );
+        let fx = wire(
+            &mut core,
+            conn,
+            33,
+            ClientMessage::Stop {
+                stream: Stream::Mic,
+            },
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(32), Code::Busy)]);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        assert!(status_replies(&fx).contains(&test_req(33)));
+
+        // Playback Starting
+        let (mut core, conn, _) = test_core(true);
+        wire(
+            &mut core,
+            conn,
+            34,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        let fx = wire(
+            &mut core,
+            conn,
+            35,
+            ClientMessage::Stop {
+                stream: Stream::Playback,
+            },
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(34), Code::Busy)]);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert!(status_replies(&fx).contains(&test_req(35)));
+    }
+
+    #[test]
+    fn stream_faulted_stops_exact_stream_and_pushes() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        let worker_op = start_mic_running(&mut core, conn, 40, epoch);
+        start_playback_running(&mut core, conn, 41, epoch);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::StreamFaulted {
+                stream: Stream::Mic,
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        let snap = core.snapshot();
+        assert_eq!(snap.running.mic, None);
+        assert_eq!(snap.running.playback, Some(epoch));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::StreamFaulted {
+                stream: Stream::Playback,
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert!(!fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::Send {
+                record: ServerRecord::Reply { .. },
+                ..
+            }
+        )));
+        assert_eq!(core.snapshot().running.playback, None);
+    }
+
+    #[test]
+    fn audio_pump_failed_closes_owner_and_recovers_after_release() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, session_op) = test_core(true);
+        let worker_op = start_mic_running(&mut core, conn, 50, epoch);
+
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::AudioPumpFailed {
+                session_op: OpId(session_op.0 + 99),
+            },
+        );
+        assert!(fx.is_empty(), "stale pump failure ignored: {fx:?}");
+        assert!(matches!(core.lease, LeaseState::Owned(_)));
+
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::AudioPumpFailed { session_op },
+        );
+        assert!(
+            fx.iter().any(|effect| matches!(
+                effect,
+                DesktopEffect::CloseConnection {
+                    conn: c,
+                    code: CloseCode::Failed
+                } if *c == conn
+            )),
+            "owner closed Failed: {fx:?}"
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::ReleaseAudioHardware { session_op: op } if *op == session_op))
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(
+            matches!(core.lease, LeaseState::Resetting { departing_op } if departing_op == session_op)
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::AudioHardwareReleased { session_op },
+        );
+        assert!(fx.is_empty());
+        assert!(matches!(core.lease, LeaseState::Free));
+    }
+
+    #[test]
+    fn swap_voice_worker_retires_previous_worker_after_swap() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        let old_worker = start_mic_running(&mut core, conn, 60, epoch);
+        let fx = wire(
+            &mut core,
+            conn,
+            61,
+            ClientMessage::ApplyVoice {
+                expected_revision: Revision(0),
+                voice: VoiceSettings::default(),
+            },
+        );
+        let new_worker = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PrepareVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("prepare worker");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: new_worker },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::PersistSettings { op, .. } if *op == new_worker))
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: new_worker,
+                result: Ok(()),
+            },
+        );
+        let swap = fx
+            .iter()
+            .position(|effect| matches!(effect, DesktopEffect::SwapVoiceWorker { op } if *op == new_worker))
+            .expect("swap emitted");
+        let retire = fx
+            .iter()
+            .position(|effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == old_worker))
+            .expect("old worker retired");
+        assert!(swap < retire, "swap must precede retire: {fx:?}");
+        assert!(status_replies(&fx).contains(&test_req(61)));
+    }
+
+    #[test]
+    fn sweep_expires_every_async_phase() {
+        let epoch = Epoch::new(1).expect("epoch");
+
+        // StartingWorker
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            70,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        assert_eq!(core.next_deadline(), Some(MonoMs(WORKER_START_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(WORKER_START_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(70), Code::Busy)]);
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        assert_eq!(core.snapshot().running.mic, None);
+
+        // StartingStream
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            71,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker_op },
+        );
+        assert_eq!(core.next_deadline(), Some(MonoMs(STREAM_START_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(STREAM_START_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(71), Code::Busy)]);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+
+        // Playback Starting
+        let (mut core, conn, _) = test_core(true);
+        wire(
+            &mut core,
+            conn,
+            72,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        assert_eq!(core.next_deadline(), Some(MonoMs(STREAM_START_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(STREAM_START_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(72), Code::Busy)]);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert_eq!(core.snapshot().running.playback, None);
+
+        // PreparingVoice
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            73,
+            ClientMessage::ApplyVoice {
+                expected_revision: Revision(0),
+                voice: VoiceSettings::default(),
+            },
+        );
+        let prep_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PrepareVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("prepare worker");
+        assert_eq!(core.next_deadline(), Some(MonoMs(WORKER_START_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(WORKER_START_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(73), Code::Busy)]);
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == prep_op)
+        ));
+
+        // PersistingVoice
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            74,
+            ClientMessage::ApplyVoice {
+                expected_revision: Revision(0),
+                voice: VoiceSettings::default(),
+            },
+        );
+        let prep_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PrepareVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("prepare worker");
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: prep_op },
+        );
+        assert_eq!(core.next_deadline(), Some(MonoMs(SETTINGS_OP_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(74), Code::Busy)]);
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == prep_op)
+        ));
+
+        // ApplyingRoute
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            75,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::PersistSettings { .. }))
+        );
+        assert_eq!(core.next_deadline(), Some(MonoMs(SETTINGS_OP_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(75), Code::Busy)]);
+
+        // OpeningRoute -> rollback persist -> RollingBackRoute expiry
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            76,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let persist_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: persist_op,
+                result: Ok(()),
+            },
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::OpenRoute { op, .. } if *op == persist_op)
+        ));
+        assert_eq!(core.next_deadline(), Some(MonoMs(SETTINGS_OP_TIMEOUT_MS)));
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        let rollback_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("opening timeout rolls back with a fresh persist");
+        assert_ne!(rollback_op, persist_op);
+        assert_eq!(
+            core.next_deadline(),
+            Some(MonoMs(SETTINGS_OP_TIMEOUT_MS * 2))
+        );
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS * 2),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(76), Code::RouteConflict)]
+        );
+        assert!(core.next_deadline().is_none());
+    }
+
+    #[test]
+    fn start_playback_rejected_during_rolling_back_route() {
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            80,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let persist_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: persist_op,
+                result: Ok(()),
+            },
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::OpenRoute { op, .. } if *op == persist_op)
+        ));
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::PersistSettings { .. })),
+            "opening timeout must enter RollingBackRoute: {fx:?}"
+        );
+        let fx = wire(
+            &mut core,
+            conn,
+            81,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch: Epoch::new(1).expect("epoch"),
+            },
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(81), Code::Busy)]);
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StartPlaybackStream { .. })),
+            "playback must not start during route rollback: {fx:?}"
+        );
+        assert_eq!(core.snapshot().running.playback, None);
+    }
+
+    #[test]
+    fn rolling_back_route_timeout_fails_closed() {
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            82,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let persist_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: persist_op,
+                result: Ok(()),
+            },
+        );
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::PersistSettings { .. })),
+            "opening timeout must enter RollingBackRoute: {fx:?}"
+        );
+        let fx = core.handle(
+            MonoMs(SETTINGS_OP_TIMEOUT_MS * 2),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(82), Code::RouteConflict)]
+        );
+        assert!(core.snapshot().failed, "rollback timeout must fail closed");
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::ReleaseAudioHardware { .. })),
+            "fail-closed teardown must release audio hardware: {fx:?}"
+        );
+        assert!(
+            fx.iter().any(|effect| matches!(
+                effect,
+                DesktopEffect::CloseConnection {
+                    code: CloseCode::Storage,
+                    ..
+                }
+            )),
+            "fail-closed teardown must close connections with Storage: {fx:?}"
+        );
+        assert_eq!(core.snapshot().lease_owner, None);
+    }
+
+    #[test]
+    fn release_replies_busy_to_all_pending_requests_and_stops_starting_streams() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            10,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        wire(
+            &mut core,
+            conn,
+            11,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker_op },
+        );
+        let fx = wire(&mut core, conn, 12, ClientMessage::Release {});
+        let errors = error_replies(&fx);
+        assert!(errors.contains(&(test_req(10), Code::Busy)), "{fx:?}");
+        assert!(errors.contains(&(test_req(11), Code::Busy)), "{fx:?}");
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
+        ));
+        assert!(core.snapshot().running.mic.is_none());
+        assert!(core.snapshot().running.playback.is_none());
+
+        // ApplyingRoute parked playback plus Release replies Busy to both.
+        let (mut core, conn, _) = test_core(true);
+        wire(
+            &mut core,
+            conn,
+            20,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        wire(
+            &mut core,
+            conn,
+            21,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        let fx = wire(&mut core, conn, 22, ClientMessage::Release {});
+        let errors = error_replies(&fx);
+        assert!(errors.contains(&(test_req(20), Code::Busy)), "{fx:?}");
+        assert!(errors.contains(&(test_req(21), Code::Busy)), "{fx:?}");
+        assert!(matches!(core.lease, LeaseState::HandingOver { .. }));
+    }
+
+    #[test]
+    fn playback_restart_fault_and_timeout_clear_running_epoch_and_push_status() {
+        let epoch1 = Epoch::new(1).expect("epoch");
+        let epoch2 = Epoch::new(2).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        start_playback_running(&mut core, conn, 30, epoch1);
+
+        let fx = wire(
+            &mut core,
+            conn,
+            31,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch: epoch2,
+            },
+        );
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartPlaybackStream { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("restart start emitted");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::PlaybackStreamStarted {
+                op,
+                result: Err(Code::RouteConflict),
+            },
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(31), Code::RouteConflict)]
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert!(
+            fx.iter().any(|effect| matches!(
+                effect,
+                DesktopEffect::Send {
+                    record: ServerRecord::Push {
+                        message: ServerPush::Status { .. }
+                    },
+                    ..
+                }
+            )),
+            "aborting a restart must push authoritative Status: {fx:?}"
+        );
+        assert_eq!(core.snapshot().running.playback, None);
+
+        // Restart then timeout sweep: old running epoch is stopped and
+        // Status is pushed.
+        start_playback_running(&mut core, conn, 32, Epoch::new(3).expect("epoch"));
+        wire(
+            &mut core,
+            conn,
+            33,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch: Epoch::new(4).expect("epoch"),
+            },
+        );
+        let fx = core.handle(
+            MonoMs(STREAM_START_TIMEOUT_MS),
+            UnixSecs(0),
+            DesktopEvent::DeadlineReached,
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(33), Code::Busy)]);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream))
+        );
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::Send {
+                record: ServerRecord::Push {
+                    message: ServerPush::Status { .. }
+                },
+                ..
+            }
+        )));
+        assert_eq!(core.snapshot().running.playback, None);
+    }
+
+    #[test]
+    fn reopening_cleared_unconditionally_on_fault_and_route_failure() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        wire(
+            &mut core,
+            conn,
+            50,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        wire(
+            &mut core,
+            conn,
+            51,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::StreamFaulted {
+                stream: Stream::Playback,
+            },
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(51), Code::RouteConflict)]
+        );
+        assert!(matches!(
+            &core.lease,
+            LeaseState::Owned(session)
+                if matches!(session.playback, PlaybackSessionState::Stopped)
+        ));
+
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            60,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let apply_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        wire(
+            &mut core,
+            conn,
+            61,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: apply_op,
+                result: Ok(()),
+            },
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::RouteOpened {
+                op: apply_op,
+                result: Err(Code::RouteConflict),
+            },
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(61), Code::RouteConflict)]
+        );
+        let rollback_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("rollback persist");
+        assert_ne!(rollback_op, apply_op);
+        match &core.lease {
+            LeaseState::Owned(session) => {
+                assert!(matches!(session.playback, PlaybackSessionState::Stopped));
+                assert!(matches!(
+                    &session.settings_op,
+                    Some(PendingSettingsOp::RollingBackRoute { op, .. }) if *op == rollback_op
+                ));
+            }
+            _ => panic!("expected owned lease"),
+        }
+    }
+
+    #[test]
+    fn duplicate_mic_worker_ready_does_not_retire_active_worker() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        let worker = start_mic_running(&mut core, conn, 70, epoch);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker },
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::RetireVoiceWorker { .. })),
+            "duplicate ready must not retire the active worker: {fx:?}"
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::Send { .. })),
+            "duplicate ready must be a no-op: {fx:?}"
+        );
+        assert_eq!(core.snapshot().running.mic, Some(epoch));
+
+        // Also while StartingStream with worker_op == op.
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            71,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch,
+            },
+        );
+        let worker = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn worker");
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker },
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerReady { op: worker },
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::RetireVoiceWorker { .. })),
+            "duplicate ready during StartingStream must not retire: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn audio_pump_failed_stops_running_mic_during_starting_worker_restart() {
+        let epoch1 = Epoch::new(1).expect("epoch");
+        let epoch2 = Epoch::new(2).expect("epoch");
+        let (mut core, conn, session_op) = test_core(true);
+        let old_worker = start_mic_running(&mut core, conn, 80, epoch1);
+        let fx = wire(
+            &mut core,
+            conn,
+            81,
+            ClientMessage::Start {
+                stream: Stream::Mic,
+                epoch: epoch2,
+            },
+        );
+        let new_worker = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::SpawnVoiceWorker { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("spawn restart worker");
+        assert_ne!(old_worker, new_worker);
+        assert_eq!(core.snapshot().running.mic, Some(epoch1));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::AudioPumpFailed { session_op },
+        );
+        assert_eq!(error_replies(&fx), vec![(test_req(81), Code::Busy)]);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::CloseConnection {
+                conn: c,
+                code: CloseCode::Failed
+            } if *c == conn
+        )));
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::ReleaseAudioHardware { session_op: op } if *op == session_op)
+        ));
+        assert_eq!(core.snapshot().running.mic, None);
+        assert!(matches!(
+            core.lease,
+            LeaseState::Resetting { departing_op } if departing_op == session_op
+        ));
+    }
+
+    #[test]
+    fn opening_route_rollback_uses_fresh_op_id_and_fails_closed_on_persist_err() {
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            90,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let apply_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: apply_op,
+                result: Ok(()),
+            },
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::OpenRoute { op, .. } if *op == apply_op)
+        ));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::RouteOpened {
+                op: apply_op,
+                result: Err(Code::RouteConflict),
+            },
+        );
+        let rollback_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("rollback persist");
+        assert_ne!(rollback_op, apply_op);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: rollback_op,
+                result: Err(Code::Busy),
+            },
+        );
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(90), Code::RouteConflict)]
+        );
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::CloseConnection {
+                code: CloseCode::Storage,
+                ..
+            }
+        )));
+        assert!(core.snapshot().failed);
+        assert!(matches!(core.lease, LeaseState::Free));
+    }
+
+    #[test]
+    fn mic_worker_failed_on_running_worker_stops_mic_and_pushes_status() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        let worker = start_mic_running(&mut core, conn, 100, epoch);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::MicWorkerFailed { op: worker },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::StopMicStream))
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker)
+        ));
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::Send {
+                record: ServerRecord::Push {
+                    message: ServerPush::Status { .. }
+                },
+                ..
+            }
+        )));
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::Send {
+                record: ServerRecord::Push {
+                    message: ServerPush::DesktopRoutes(_)
+                },
+                ..
+            }
+        )));
+        assert_eq!(core.snapshot().running.mic, None);
+    }
+
+    #[test]
+    fn trust_touch_does_not_advance_last_seen_on_persist_err() {
+        let desktop_cert = cert(&[9]);
+        let phone_cert = cert(&[1]);
+        let mut trust = TrustStore::new();
+        trust = trust
+            .approve(
+                &phone_cert,
+                &DisplayName::new("Phone A").expect("name"),
+                UnixSecs(0),
+                None,
+            )
+            .expect("approve");
+        let fingerprint = phone_cert.fingerprint();
+        let config = DesktopConfig {
+            desktop_cert,
+            trusted_mode: false,
+            mic_available: true,
+            voice_runtime: VoiceRuntime::Off,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: EndpointText::new("Test PC").expect("name"),
+            endpoints: EndpointList::new(Vec::new()).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression list"),
+            persisted: PersistedSettings::default(),
+        };
+        let mut core = DesktopCore::new(config, trust);
+        let conn = ConnId(1);
+        core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::ConnectionOpened {
+                conn,
+                cert: phone_cert,
+                source: PeerSourceId(1),
+            },
+        );
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(100_000),
+            DesktopEvent::ConnectionAuthenticated { conn },
+        );
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistTrust { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("touch persist");
+        let last_seen = |core: &DesktopCore| {
+            core.trust()
+                .phones()
+                .iter()
+                .find(|peer| peer.fingerprint() == fingerprint)
+                .map(|peer| peer.last_seen())
+                .expect("phone in trust")
+        };
+        assert_eq!(last_seen(&core), UnixSecs(0));
+        core.handle(
+            MonoMs(0),
+            UnixSecs(100_000),
+            DesktopEvent::TrustPersisted {
+                op,
+                result: Err(Code::Busy),
+            },
+        );
+        assert_eq!(
+            last_seen(&core),
+            UnixSecs(0),
+            "failed touch persist must not advance last_seen"
+        );
     }
 }

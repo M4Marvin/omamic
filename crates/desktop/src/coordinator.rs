@@ -17,10 +17,12 @@ use omamic_state::desktop::{
 use omamic_state::trust::{SavedPeer, TrustStore};
 use omamic_state::types::{
     CertDer, CloseCode, Code, ConnId, DisplayName, EndpointList, EndpointText, Epoch, Fingerprint,
-    MonoMs, OpId, PairToken, Route, UnixSecs, VoiceSettings,
+    MonoMs, OpId, PairToken, Route, Stream, UnixSecs, VoiceSettings,
 };
 use omamic_state::wire::{self, ServerPush, ServerRecord, ServerReply};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -50,8 +52,10 @@ pub enum CoordinatorInput {
         resolved: Option<EndpointText>,
     },
     MicAvailabilityChanged(bool),
-    CaptureFaulted,
-    PumpFault(crate::media_pump::PumpFault),
+    PumpFault {
+        session_op: OpId,
+        fault: crate::media_pump::PumpFault,
+    },
     ListTrusted(oneshot::Sender<Vec<SavedPeer>>),
 }
 
@@ -69,15 +73,25 @@ pub trait CoordinatorRuntime: Send + Sync {
         voice: VoiceSettings,
         epoch: Epoch,
     );
-    /// DesktopCore transitioned the mic into Running with this epoch
-    /// (only from MicWorkerReady): start the pump mic receiver.
-    fn start_mic_stream(&self, epoch: Epoch);
+    /// DesktopCore moved the mic to StartingStream with this op: start
+    /// the pump mic receiver and report MicStreamStarted for the same op.
+    fn start_mic_stream(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        epoch: Epoch,
+    );
     /// DesktopCore transitioned the mic out of Running: stop the pump
     /// mic receiver.
     fn stop_mic_stream(&self);
-    /// DesktopCore transitioned playback into Running with this epoch:
-    /// start the pump playback encoder.
-    fn start_playback_stream(&self, epoch: Epoch);
+    /// DesktopCore moved playback to Starting with this op: start the
+    /// pump playback encoder and report PlaybackStreamStarted for the same op.
+    fn start_playback_stream(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        epoch: Epoch,
+    );
     /// DesktopCore transitioned playback out of Running: stop the pump
     /// playback encoder.
     fn stop_playback_stream(&self);
@@ -159,6 +173,13 @@ pub trait CoordinatorRuntime: Send + Sync {
     /// The machine woke: rebind network listeners, restart discovery,
     /// and resume audio hardware through this one path.
     fn on_power_resume(&self);
+    /// Resolves once any in-flight hardware release task has finished,
+    /// or immediately when no release is running. Bounded by the caller
+    /// during teardown so a wedged release can never hang shutdown.
+    fn await_in_flight_release(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Escalates any in-flight release to forced shutdown mode and aborts
+    /// pending dirty-route restore work.
+    fn escalate_in_flight_release_for_shutdown(&self);
 }
 
 /// Cloneable handle to the coordinator actor.
@@ -517,14 +538,15 @@ impl State {
                     self.runtime
                         .release_session_hardware(&self.input_tx, session_op, false);
                 }
-                DesktopEffect::StartMicStream { epoch } => {
-                    self.runtime.start_mic_stream(epoch);
+                DesktopEffect::StartMicStream { op, epoch } => {
+                    self.runtime.start_mic_stream(&self.input_tx, op, epoch);
                 }
                 DesktopEffect::StopMicStream => {
                     self.runtime.stop_mic_stream();
                 }
-                DesktopEffect::StartPlaybackStream { epoch } => {
-                    self.runtime.start_playback_stream(epoch);
+                DesktopEffect::StartPlaybackStream { op, epoch } => {
+                    self.runtime
+                        .start_playback_stream(&self.input_tx, op, epoch);
                 }
                 DesktopEffect::StopPlaybackStream => {
                     self.runtime.stop_playback_stream();
@@ -688,17 +710,16 @@ impl State {
             CoordinatorInput::MicAvailabilityChanged(available) => {
                 self.step(DesktopEvent::MicAvailabilityChanged(available));
             }
-            CoordinatorInput::CaptureFaulted => self.step(DesktopEvent::CaptureFaulted),
-            CoordinatorInput::PumpFault(fault) => match fault {
-                crate::media_pump::PumpFault::PlaybackEncoder
-                | crate::media_pump::PumpFault::WakeListener => {
-                    warning!("media pump fault {fault:?}; stopping playback");
-                    self.step(DesktopEvent::CaptureFaulted);
+            CoordinatorInput::PumpFault { session_op, fault } => match fault {
+                crate::media_pump::PumpFault::CaptureFault => {
+                    warning!("media pump capture fault; stopping playback");
+                    self.step(DesktopEvent::StreamFaulted {
+                        stream: Stream::Playback,
+                    });
                 }
-                crate::media_pump::PumpFault::MicReceiver => {
-                    warning!(
-                        "media pump mic receiver failed; mic audio silent until session restart"
-                    );
+                crate::media_pump::PumpFault::WakeListener => {
+                    warning!("media pump wake listener failed; resetting session {session_op:?}");
+                    self.step(DesktopEvent::AudioPumpFailed { session_op });
                 }
             },
             CoordinatorInput::ListTrusted(reply) => {
@@ -708,9 +729,22 @@ impl State {
     }
 
     async fn teardown(&mut self) {
+        self.runtime.escalate_in_flight_release_for_shutdown();
         if let Some(session_op) = self.active_session.take() {
             self.runtime
-                .release_session_hardware(&self.input_tx, session_op, false);
+                .release_session_hardware(&self.input_tx, session_op, true);
+        }
+        // A release effect may have already cleared active_session while
+        // its spawned task is still running; always wait for it (bounded)
+        // so the rig is reclaimed before the runtime exits.
+        if tokio::time::timeout(
+            Duration::from_secs(6),
+            self.runtime.await_in_flight_release(),
+        )
+        .await
+        .is_err()
+        {
+            warning!("timed out waiting for in-flight audio hardware release during shutdown");
         }
         let workers: Vec<OpId> = self.workers.iter().copied().collect();
         for op in workers {
@@ -954,9 +988,9 @@ pub(crate) mod test_support {
     use super::{CoordinatorInput, CoordinatorRuntime};
     use omamic_state::desktop::DesktopEvent;
     use omamic_state::types::{ConnId, DisplayName, Epoch, OpId, Route, VoiceSettings};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex, MutexGuard};
-    use std::time::Duration;
     use tokio::sync::mpsc;
 
     pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -968,21 +1002,26 @@ pub(crate) mod test_support {
     // -- controllable fake runtime -------------------------------------
 
     pub(crate) struct Gate {
-        pub(crate) open: AtomicBool,
+        open: tokio::sync::watch::Sender<bool>,
     }
 
     impl Gate {
         fn new(open: bool) -> Self {
-            Self {
-                open: AtomicBool::new(open),
-            }
+            let (tx, _) = tokio::sync::watch::channel(open);
+            Self { open: tx }
         }
         pub(crate) fn open(&self) {
-            self.open.store(true, Ordering::Release);
+            let _ = self.open.send(true);
         }
         async fn wait(&self) {
-            while !self.open.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+            let mut rx = self.open.subscribe();
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
             }
         }
     }
@@ -1000,12 +1039,15 @@ pub(crate) mod test_support {
         pub(crate) playback_stops: usize,
         pub(crate) refreshes: usize,
         pub(crate) resumes: usize,
+        pub(crate) escalated: usize,
     }
 
     pub(crate) struct FakeRuntime {
         pub(crate) records: Arc<Mutex<Records>>,
         pub(crate) mic_gate: Arc<Gate>,
         pub(crate) release_gate: Arc<Gate>,
+        pub(crate) release_entered: Arc<tokio::sync::Notify>,
+        pub(crate) release_sent: Arc<tokio::sync::Notify>,
     }
 
     impl FakeRuntime {
@@ -1014,6 +1056,8 @@ pub(crate) mod test_support {
                 records: Arc::new(Mutex::new(Records::default())),
                 mic_gate: Arc::new(Gate::new(mic_open)),
                 release_gate: Arc::new(Gate::new(release_open)),
+                release_entered: Arc::new(tokio::sync::Notify::new()),
+                release_sent: Arc::new(tokio::sync::Notify::new()),
             })
         }
         pub(crate) fn snapshot(&self) -> Records {
@@ -1030,6 +1074,7 @@ pub(crate) mod test_support {
                 playback_stops: records.playback_stops,
                 refreshes: records.refreshes,
                 resumes: records.resumes,
+                escalated: records.escalated,
             }
         }
     }
@@ -1076,16 +1121,41 @@ pub(crate) mod test_support {
 
         fn swap_voice_worker(&self, _op: OpId) {}
 
-        fn start_mic_stream(&self, epoch: Epoch) {
+        fn start_mic_stream(
+            &self,
+            tx: &mpsc::UnboundedSender<CoordinatorInput>,
+            op: OpId,
+            epoch: Epoch,
+        ) {
             lock(&self.records).mic_starts.push(epoch);
+            let tx = tx.clone();
+            let gate = self.mic_gate.clone();
+            tokio::spawn(async move {
+                gate.wait().await;
+                let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
+                    op,
+                    result: Ok(()),
+                }));
+            });
         }
 
         fn stop_mic_stream(&self) {
             lock(&self.records).mic_stops += 1;
         }
 
-        fn start_playback_stream(&self, epoch: Epoch) {
+        fn start_playback_stream(
+            &self,
+            tx: &mpsc::UnboundedSender<CoordinatorInput>,
+            op: OpId,
+            epoch: Epoch,
+        ) {
             lock(&self.records).playback_starts.push(epoch);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(CoordinatorInput::Desktop(
+                    DesktopEvent::PlaybackStreamStarted { op, result: Ok(()) },
+                ));
+            });
         }
 
         fn stop_playback_stream(&self) {
@@ -1128,15 +1198,18 @@ pub(crate) mod test_support {
                 let _ = tx.send(CoordinatorInput::Desktop(
                     DesktopEvent::AudioHardwareReleased { session_op },
                 ));
+                self.release_sent.notify_one();
                 return;
             }
             let tx = tx.clone();
             let gate = self.release_gate.clone();
+            let sent = self.release_sent.clone();
             tokio::spawn(async move {
                 gate.wait().await;
                 let _ = tx.send(CoordinatorInput::Desktop(
                     DesktopEvent::AudioHardwareReleased { session_op },
                 ));
+                sent.notify_one();
             });
         }
 
@@ -1163,11 +1236,13 @@ pub(crate) mod test_support {
             lock(&self.records).force_resets.push(session_op);
             let tx = tx.clone();
             let gate = self.release_gate.clone();
+            let sent = self.release_sent.clone();
             tokio::spawn(async move {
                 gate.wait().await;
                 let _ = tx.send(CoordinatorInput::Desktop(
                     DesktopEvent::AudioHardwareReleased { session_op },
                 ));
+                sent.notify_one();
             });
         }
 
@@ -1177,6 +1252,19 @@ pub(crate) mod test_support {
 
         fn on_power_resume(&self) {
             lock(&self.records).resumes += 1;
+        }
+
+        fn await_in_flight_release(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let gate = self.release_gate.clone();
+            let entered = self.release_entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                gate.wait().await;
+            })
+        }
+
+        fn escalate_in_flight_release_for_shutdown(&self) {
+            lock(&self.records).escalated += 1;
         }
     }
 }
@@ -1734,13 +1822,10 @@ mod tests {
             .await;
         match &record {
             ServerRecord::Reply {
-                message:
-                    ServerReply::Error {
-                        code: Code::Invalid,
-                    },
+                message: ServerReply::Error { code: Code::Busy },
                 ..
             } => {}
-            other => panic!("expected Invalid error after failed save, got {other:?}"),
+            other => panic!("expected Busy error after failed save, got {other:?}"),
         }
         let record = phone_a2.call(ClientMessage::GetState {}).await;
         let (revision, _running) = status_of(&record);
@@ -2375,5 +2460,164 @@ mod tests {
         }
         assert_eq!(runtime.snapshot().force_resets, vec![session_op]);
         harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pump_wake_listener_fault_fails_owner_and_returns_lease_free() {
+        let (cert_a, key_a) = identity();
+        let (cert_b, key_b) = identity();
+        let runtime = FakeRuntime::new(true, true);
+        let dir = scratch("pump-wake-fault");
+        let harness = spawn_harness(
+            vec![trusted(&cert_a, "Phone A"), trusted(&cert_b, "Phone B")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime.clone(),
+        )
+        .await;
+        let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
+        let record = phone_a
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        assert!(ownership_of(&record).owned_by_self());
+        let session_op = *runtime
+            .snapshot()
+            .acquired
+            .last()
+            .expect("session acquired");
+
+        let released = runtime.release_sent.notified();
+        tokio::pin!(released);
+        harness
+            .handle
+            .input_tx
+            .send(CoordinatorInput::PumpFault {
+                session_op,
+                fault: crate::media_pump::PumpFault::WakeListener,
+            })
+            .expect("send pump fault");
+        phone_a.wait_closed(CloseCode::Failed.wire_value()).await;
+        tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("release event sent");
+        assert!(runtime.snapshot().released.contains(&session_op));
+
+        let mut phone_b = TestPhone::connect(&harness, cert_b, key_b).await;
+        let record = phone_b
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        assert!(
+            ownership_of(&record).owned_by_self(),
+            "lease must return Free after the release ack: {record:?}"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_escalates_already_in_flight_non_forced_release() {
+        let (cert_a, key_a) = identity();
+        let runtime = FakeRuntime::new(true, false);
+        let dir = scratch("shutdown-escalate");
+        let mut harness = spawn_harness(
+            vec![trusted(&cert_a, "Phone A")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime.clone(),
+        )
+        .await;
+        let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
+        let record = phone_a
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        assert!(ownership_of(&record).owned_by_self());
+        let session_op = *runtime
+            .snapshot()
+            .acquired
+            .last()
+            .expect("session acquired");
+        let _ = phone_a.call(ClientMessage::Release {}).await;
+        assert!(
+            runtime.snapshot().released.contains(&session_op),
+            "normal release started"
+        );
+
+        let task = harness.task.take().expect("coordinator task");
+        let entered = runtime.release_entered.notified();
+        harness.handle.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("teardown reached in-flight release wait");
+        assert_eq!(
+            runtime.snapshot().escalated,
+            1,
+            "teardown must escalate the in-flight release before waiting"
+        );
+        runtime.release_gate.open();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("coordinator shutdown in time")
+            .expect("coordinator task");
+        if let Some(accept) = harness.accept_task.take() {
+            accept.abort();
+        }
+        let _ = std::fs::remove_dir_all(&harness.dir);
+        drop(phone_a);
+    }
+
+    #[tokio::test]
+    async fn shutdown_awaits_in_flight_release_task() {
+        let (cert_a, key_a) = identity();
+        let runtime = FakeRuntime::new(true, false);
+        let dir = scratch("shutdown-release");
+        let mut harness = spawn_harness(
+            vec![trusted(&cert_a, "Phone A")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime.clone(),
+        )
+        .await;
+        let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
+        let record = phone_a
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        assert!(ownership_of(&record).owned_by_self());
+        let session_op = *runtime
+            .snapshot()
+            .acquired
+            .last()
+            .expect("session acquired");
+
+        let task = harness.task.take().expect("coordinator task");
+        let entered = runtime.release_entered.notified();
+        harness.handle.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("teardown reached in-flight release wait");
+        assert!(
+            runtime.snapshot().released.contains(&session_op),
+            "teardown released the active session"
+        );
+        assert!(
+            !task.is_finished(),
+            "teardown must await the in-flight release completion"
+        );
+        runtime.release_gate.open();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("coordinator shutdown in time")
+            .expect("coordinator task");
+        if let Some(accept) = harness.accept_task.take() {
+            accept.abort();
+        }
+        let _ = std::fs::remove_dir_all(&harness.dir);
+        drop(phone_a);
     }
 }

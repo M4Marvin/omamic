@@ -1852,15 +1852,17 @@ mod tests {
                     self.lease_conn = self.core.snapshot().lease_owner;
                     *lock_unpoisoned(&self.lease_conn_shared) = self.lease_conn;
                 }
-                DesktopEffect::StartMicStream { epoch } => {
+                DesktopEffect::StartMicStream { op, epoch } => {
                     self.mic_epoch = Some(epoch);
                     *lock_unpoisoned(&self.mic_epoch_shared) = Some(epoch.get().get());
+                    self.queue
+                        .push_back(DesktopEvent::MicStreamStarted { op, result: Ok(()) });
                 }
                 DesktopEffect::StopMicStream => {
                     self.mic_epoch = None;
                     *lock_unpoisoned(&self.mic_epoch_shared) = None;
                 }
-                DesktopEffect::StartPlaybackStream { epoch } => {
+                DesktopEffect::StartPlaybackStream { op, epoch } => {
                     self.playback_epoch = Some(epoch);
                     self.playback_encoder = MediaEncoder::try_new(MediaConfig {
                         stream: MediaStream::Playback,
@@ -1870,6 +1872,8 @@ mod tests {
                     if self.core.snapshot().lease_owner.is_some() {
                         self.lease_conn = self.core.snapshot().lease_owner;
                     }
+                    self.queue
+                        .push_back(DesktopEvent::PlaybackStreamStarted { op, result: Ok(()) });
                 }
                 DesktopEffect::StopPlaybackStream => {
                     self.playback_epoch = None;

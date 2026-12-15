@@ -7,7 +7,7 @@ use crate::approval::{Answer, Request as ApprovalRequest};
 use crate::coordinator::{CoordinatorInput, CoordinatorRuntime};
 use crate::identity::Identity;
 use crate::log::{info, warning};
-use crate::media_pump::{MediaPumpArgs, MediaPumpHandle, SessionAudioRig};
+use crate::media_pump::{MediaPumpArgs, MediaPumpCmd, MediaPumpHandle, SessionAudioRig};
 use crate::persistence::{DesktopStore, LoadedSettings, PersistenceHandle};
 use crate::ui_state::UiState;
 use omamic_core::protocol::{Endpoint, Route, close};
@@ -18,9 +18,11 @@ use omamic_state::types::{
     Epoch, OpId, PlatformText, Route as StateRoute, Suppression as StateSuppression,
     SuppressionList, VoiceRuntime as StateVoiceRuntime,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -78,7 +80,108 @@ pub struct CaptureRoute {
     pub resolved: Resolved,
 }
 
-pub type CaptureCommand = (CaptureOperation, tokio::sync::OwnedSemaphorePermit);
+#[derive(Clone, Debug)]
+pub struct CommandTicket {
+    pub seq: u64,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl CommandTicket {
+    pub fn new(seq: u64) -> Self {
+        Self {
+            seq,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveAdmit {
+    Cancelled,
+    Stale,
+    Apply,
+}
+
+/// Stateful dequeue admission for Active capture commands: cancelled
+/// commands skip silently, stale sequence numbers are rejected, and only
+/// fresh strictly newer commands advance the high-water mark.
+#[derive(Debug, Default)]
+pub struct ActiveSequencer {
+    last_seq: u64,
+}
+
+impl ActiveSequencer {
+    pub fn new() -> Self {
+        Self { last_seq: 0 }
+    }
+
+    pub fn admit(&mut self, ticket: &CommandTicket) -> ActiveAdmit {
+        if ticket.is_cancelled() {
+            return ActiveAdmit::Cancelled;
+        }
+        if ticket.seq <= self.last_seq {
+            return ActiveAdmit::Stale;
+        }
+        self.last_seq = ticket.seq;
+        ActiveAdmit::Apply
+    }
+}
+
+/// True only while a route open may still deliver its new capture:
+/// cancellation or a dropped caller keeps the backend's old capture.
+pub fn route_reply_open(
+    ticket: &CommandTicket,
+    reply: &oneshot::Sender<Option<CaptureRoute>>,
+) -> bool {
+    !ticket.is_cancelled() && !reply.is_closed()
+}
+
+/// Pure generation-admission state for backend route commits: stale packets
+/// from an older route generation are discarded even after a newer route has
+/// committed.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct RouteGenTracker {
+    current: u64,
+}
+
+#[cfg(any(windows, test))]
+impl RouteGenTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_newer(&self, generation: u64) -> bool {
+        generation > self.current
+    }
+
+    pub(crate) fn admit_route(&mut self, generation: u64) -> bool {
+        if generation > self.current {
+            self.current = generation;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn admit_moved(&self, generation: u64) -> bool {
+        generation == self.current
+    }
+}
+
+pub type CaptureCommand = (
+    CommandTicket,
+    CaptureOperation,
+    tokio::sync::OwnedSemaphorePermit,
+);
 
 /// Lock-free startup input from an audio backend: the session rig moves
 /// by value through MediaPump sessions, and the remaining fields are
@@ -91,6 +194,8 @@ pub struct AudioHardware {
     pub outputs: tokio::sync::watch::Receiver<()>,
     pub commands: crate::audio::CommandSender,
     pub command_slots: Arc<tokio::sync::Semaphore>,
+    pub backend_closed: Arc<AtomicBool>,
+    pub loaded: LoadedSettings,
     pub trusted_override: Option<bool>,
     pub ui: Arc<UiState>,
 }
@@ -125,14 +230,17 @@ pub fn claim() -> Result<Claim> {
 
 /// Saved startup settings through DesktopStore (v3 with v2 migration and
 /// corrupt-file quarantine), so backends never import the legacy
-/// settings module.
+/// settings module. Called once per backend serve and moved into
+/// AudioHardware so server startup never reloads disk.
 pub fn load_startup_settings(claim: &Claim) -> LoadedSettings {
     let store = DesktopStore::open(claim.dir().to_path_buf());
     let settings = store.load_settings();
-    let paired_empty = store.load_trust().map(|t| t.is_empty()).unwrap_or(false);
+    let trust = store.load_trust();
+    let paired_empty = trust.as_ref().is_ok_and(|t| t.is_empty());
     LoadedSettings {
         settings,
         paired_empty,
+        trust,
     }
 }
 
@@ -206,14 +314,18 @@ fn state_voice_runtime(runtime: omamic_core::protocol::VoiceRuntime) -> StateVoi
     }
 }
 
+const CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct Network {
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<transport::Result<()>>>,
+    backend_closed: Arc<AtomicBool>,
 }
 
 impl Network {
     /// Stops the engine and returns why it ended, if it failed first.
     pub fn finish(mut self) -> Result<()> {
+        self.backend_closed.store(true, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -227,6 +339,7 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
+        self.backend_closed.store(true, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -262,6 +375,399 @@ impl<F: FnOnce()> Drop for FailureCallback<F> {
     }
 }
 
+#[derive(Debug, Default)]
+struct ActiveGate {
+    session_op: Option<OpId>,
+    mic_gen: u64,
+    playback_gen: u64,
+    route_gen: u64,
+    unconfirmed_routes: BTreeSet<u64>,
+    active_route_ticket: Option<CommandTicket>,
+    next_seq: u64,
+}
+
+#[derive(Clone)]
+struct ActiveControl {
+    gate: Arc<Mutex<ActiveGate>>,
+    commands: Arc<crate::audio::CommandSender>,
+    command_slots: Arc<tokio::sync::Semaphore>,
+    backend_closed: Arc<AtomicBool>,
+}
+
+enum ActiveEnqueue {
+    Sent {
+        ticket: CommandTicket,
+        reply: oneshot::Receiver<bool>,
+    },
+    Superseded,
+    Closed,
+    PermitTimedOut,
+}
+
+enum RouteCommandOutcome {
+    Replied {
+        seq: u64,
+        capture: Option<CaptureRoute>,
+    },
+    TimedOut,
+    Superseded,
+    Closed,
+}
+
+impl ActiveControl {
+    fn bump_mic_gen(&self) -> u64 {
+        let mut gate = lock(&self.gate);
+        gate.mic_gen += 1;
+        gate.mic_gen
+    }
+
+    fn bump_playback_gen(&self) -> u64 {
+        let mut gate = lock(&self.gate);
+        gate.playback_gen += 1;
+        gate.playback_gen
+    }
+
+    fn bump_route_gen(&self) -> u64 {
+        let mut gate = lock(&self.gate);
+        gate.route_gen += 1;
+        if let Some(ticket) = gate.active_route_ticket.take() {
+            ticket.cancel();
+        }
+        gate.route_gen
+    }
+
+    fn compare_and_bump_playback_gen(&self, expected: u64) -> Option<u64> {
+        let mut gate = lock(&self.gate);
+        if gate.playback_gen == expected {
+            gate.playback_gen += 1;
+            Some(gate.playback_gen)
+        } else {
+            None
+        }
+    }
+
+    fn compare_and_bump_mic_gen(&self, expected: u64) -> Option<u64> {
+        let mut gate = lock(&self.gate);
+        if gate.mic_gen == expected {
+            gate.mic_gen += 1;
+            Some(gate.mic_gen)
+        } else {
+            None
+        }
+    }
+
+    fn bump_generations(&self) {
+        let mut gate = lock(&self.gate);
+        gate.mic_gen += 1;
+        gate.playback_gen += 1;
+    }
+
+    fn set_session_op(&self, session_op: Option<OpId>) {
+        lock(&self.gate).session_op = session_op;
+    }
+
+    fn current_mic_gen(&self) -> u64 {
+        lock(&self.gate).mic_gen
+    }
+
+    fn current_playback_gen(&self) -> u64 {
+        lock(&self.gate).playback_gen
+    }
+
+    fn current_route_gen(&self) -> u64 {
+        lock(&self.gate).route_gen
+    }
+
+    fn is_route_dirty(&self) -> bool {
+        !lock(&self.gate).unconfirmed_routes.is_empty()
+    }
+
+    fn confirm_route_rejected(&self, seq: u64) {
+        lock(&self.gate).unconfirmed_routes.remove(&seq);
+    }
+
+    fn confirm_route_installed(&self, seq: u64) {
+        lock(&self.gate).unconfirmed_routes.retain(|&s| s > seq);
+    }
+
+    fn clear_active_route_ticket(&self, seq: u64) {
+        let mut gate = lock(&self.gate);
+        if gate
+            .active_route_ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.seq == seq)
+        {
+            gate.active_route_ticket = None;
+        }
+    }
+
+    fn is_backend_closed(&self) -> bool {
+        self.backend_closed.load(Ordering::Acquire)
+    }
+
+    async fn acquire_permit(&self, timeout: Duration) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.is_backend_closed() {
+            return None;
+        }
+        match tokio::time::timeout(timeout, self.command_slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => None,
+        }
+    }
+
+    async fn inventory_command(
+        &self,
+    ) -> CommandOutcome<std::result::Result<Vec<Endpoint>, String>> {
+        if self.is_backend_closed() {
+            return CommandOutcome::Closed;
+        }
+        let deadline = tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(permit) = self.acquire_permit(remaining).await else {
+            return if self.is_backend_closed() {
+                CommandOutcome::Closed
+            } else {
+                CommandOutcome::TimedOut
+            };
+        };
+        let ticket = {
+            let mut gate = lock(&self.gate);
+            if self.is_backend_closed() {
+                drop(permit);
+                return CommandOutcome::Closed;
+            }
+            gate.next_seq += 1;
+            let ticket = CommandTicket::new(gate.next_seq);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if self
+                .commands
+                .send((
+                    ticket.clone(),
+                    CaptureOperation::Inventory(reply_tx),
+                    permit,
+                ))
+                .is_err()
+            {
+                ticket.cancel();
+                return CommandOutcome::Closed;
+            }
+            (ticket, reply_rx)
+        };
+        let (ticket, reply_rx) = ticket;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, reply_rx).await {
+            Ok(Ok(value)) => CommandOutcome::Replied(value),
+            Ok(Err(_)) => CommandOutcome::Closed,
+            Err(_) => {
+                ticket.cancel();
+                CommandOutcome::TimedOut
+            }
+        }
+    }
+
+    async fn route_command_if_gen(
+        &self,
+        expected_route_gen: u64,
+        route: Route,
+    ) -> RouteCommandOutcome {
+        {
+            let gate = lock(&self.gate);
+            if self.is_backend_closed() {
+                return RouteCommandOutcome::Closed;
+            }
+            if gate.route_gen != expected_route_gen {
+                return RouteCommandOutcome::Superseded;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(permit) = self.acquire_permit(remaining).await else {
+            return if self.is_backend_closed() {
+                RouteCommandOutcome::Closed
+            } else {
+                RouteCommandOutcome::TimedOut
+            };
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let ticket = {
+            let mut gate = lock(&self.gate);
+            if self.is_backend_closed() {
+                drop(permit);
+                return RouteCommandOutcome::Closed;
+            }
+            if gate.route_gen != expected_route_gen {
+                drop(permit);
+                return RouteCommandOutcome::Superseded;
+            }
+            gate.next_seq += 1;
+            let ticket = CommandTicket::new(gate.next_seq);
+            if let Some(previous) = gate.active_route_ticket.take() {
+                previous.cancel();
+            }
+            gate.active_route_ticket = Some(ticket.clone());
+            if self
+                .commands
+                .send((
+                    ticket.clone(),
+                    CaptureOperation::Route(route, reply_tx),
+                    permit,
+                ))
+                .is_err()
+            {
+                ticket.cancel();
+                gate.active_route_ticket = None;
+                return RouteCommandOutcome::Closed;
+            }
+            gate.unconfirmed_routes.insert(ticket.seq);
+            ticket
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, reply_rx).await {
+            Ok(Ok(value)) => {
+                self.clear_active_route_ticket(ticket.seq);
+                if value.is_none() {
+                    self.confirm_route_rejected(ticket.seq);
+                }
+                RouteCommandOutcome::Replied {
+                    seq: ticket.seq,
+                    capture: value,
+                }
+            }
+            Ok(Err(_)) => {
+                self.clear_active_route_ticket(ticket.seq);
+                RouteCommandOutcome::Closed
+            }
+            Err(_) => {
+                ticket.cancel();
+                self.clear_active_route_ticket(ticket.seq);
+                RouteCommandOutcome::TimedOut
+            }
+        }
+    }
+
+    /// Enqueue Active only if playback generation still matches;
+    /// seq allocation and send happen atomically under ActiveGate.
+    async fn enqueue_active_if_gen(
+        &self,
+        expected_gen: u64,
+        active: bool,
+        deadline: tokio::time::Instant,
+    ) -> ActiveEnqueue {
+        {
+            let gate = lock(&self.gate);
+            if self.is_backend_closed() {
+                return ActiveEnqueue::Closed;
+            }
+            if gate.playback_gen != expected_gen {
+                return ActiveEnqueue::Superseded;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(permit) = self.acquire_permit(remaining).await else {
+            return if self.is_backend_closed() {
+                ActiveEnqueue::Closed
+            } else {
+                ActiveEnqueue::PermitTimedOut
+            };
+        };
+        let mut gate = lock(&self.gate);
+        if self.is_backend_closed() {
+            drop(permit);
+            return ActiveEnqueue::Closed;
+        }
+        if gate.playback_gen != expected_gen {
+            drop(permit);
+            return ActiveEnqueue::Superseded;
+        }
+        gate.next_seq += 1;
+        let ticket = CommandTicket::new(gate.next_seq);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .commands
+            .send((
+                ticket.clone(),
+                CaptureOperation::Active(active, reply_tx),
+                permit,
+            ))
+            .is_err()
+        {
+            ticket.cancel();
+            return ActiveEnqueue::Closed;
+        }
+        ActiveEnqueue::Sent {
+            ticket,
+            reply: reply_rx,
+        }
+    }
+}
+
+async fn deactivate_if_gen(control: &ActiveControl, generation: u64) {
+    let deadline = tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT;
+    if let ActiveEnqueue::Sent { ticket, reply } = control
+        .enqueue_active_if_gen(generation, false, deadline)
+        .await
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(remaining, reply).await.is_err() {
+            ticket.cancel();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RouteInstall {
+    pump: Arc<Mutex<Option<MediaPumpHandle>>>,
+    rig: Arc<Mutex<Option<SessionAudioRig>>>,
+    resolved_watch: Arc<Mutex<Option<Resolved>>>,
+    resolved_tx: watch::Sender<u64>,
+}
+
+impl RouteInstall {
+    fn install(&self, capture: CaptureRoute) -> bool {
+        let resolved = capture.resolved.clone();
+        // One pump-lock acquisition decides the install target (rig
+        // checked while holding it): no check-then-lock race against
+        // release/attach.
+        let installed = {
+            let slot = lock(&self.pump);
+            match &*slot {
+                Some(handle) => handle.set_capture_route(Some(capture)),
+                None => {
+                    let mut rig = lock(&self.rig);
+                    match &mut *rig {
+                        Some(rig) => {
+                            rig.capture = Some(capture);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+            }
+        };
+        if installed {
+            // Publish only after the route is actually installed, so a
+            // failed open never corrupts the outputs watcher.
+            *lock(&self.resolved_watch) = Some(resolved);
+            let next = self.resolved_tx.borrow().saturating_add(1);
+            let _ = self.resolved_tx.send(next);
+        }
+        installed
+    }
+
+    async fn restore_route_if_gen(&self, control: &ActiveControl, expected_gen: u64, route: Route) {
+        let opened = control.route_command_if_gen(expected_gen, route).await;
+        if let RouteCommandOutcome::Replied {
+            seq,
+            capture: Some(capture),
+        } = opened
+            && control.current_route_gen() == expected_gen
+            && self.install(capture)
+        {
+            control.confirm_route_installed(seq);
+        }
+    }
+}
+
 /// The live CoordinatorRuntime: owns the idle rig, the active pump,
 /// prepared workers, approval prompts, and the backend command channel.
 /// Every Mutex guard is dropped before any await.
@@ -271,8 +777,11 @@ struct LiveCoordinatorRuntime {
     rig_return_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<SessionAudioRig>>>>,
     pending_workers: Arc<Mutex<HashMap<OpId, crate::audio::voice::Worker>>>,
     installed_worker: Arc<Mutex<Option<OpId>>>,
-    playback_active: Arc<AtomicBool>,
+    gate: Arc<Mutex<ActiveGate>>,
+    backend_closed: Arc<AtomicBool>,
     resolved_watch: Arc<Mutex<Option<Resolved>>>,
+    resolved_tx: watch::Sender<u64>,
+    last_committed_route: Arc<Mutex<Route>>,
     fatal_tx: watch::Sender<u64>,
     approvals: Arc<Mutex<HashMap<OpId, oneshot::Sender<()>>>>,
     commands: Arc<crate::audio::CommandSender>,
@@ -281,6 +790,8 @@ struct LiveCoordinatorRuntime {
     resume_tx: watch::Sender<u64>,
     discovery_tx: watch::Sender<u64>,
     active_release: Arc<Mutex<Option<ActiveRelease>>>,
+    release_done: Arc<Mutex<Option<watch::Receiver<bool>>>>,
+    shutting_down: watch::Sender<bool>,
 }
 
 struct ActiveRelease {
@@ -325,33 +836,20 @@ fn install_worker_on(
     }
 }
 
-async fn capture_command<T>(
-    commands: &crate::audio::CommandSender,
-    slots: &Arc<tokio::sync::Semaphore>,
-    build: impl FnOnce(oneshot::Sender<T>) -> CaptureOperation,
-) -> Option<T> {
-    // Bounded end-to-end (permit + reply): a wedged backend must never
-    // hang route opens, inventory, or session release indefinitely.
-    let work = async {
-        let permit = slots.clone().acquire_owned().await.ok()?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        commands.send((build(reply_tx), permit)).ok()?;
-        reply_rx.await.ok()
-    };
-    tokio::time::timeout(Duration::from_secs(3), work)
-        .await
-        .ok()
-        .flatten()
+enum CommandOutcome<T> {
+    Replied(T),
+    TimedOut,
+    Closed,
 }
 
 struct ReleaseParts {
     pump: Arc<Mutex<Option<MediaPumpHandle>>>,
     rig: Arc<Mutex<Option<SessionAudioRig>>>,
     rig_return_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<SessionAudioRig>>>>,
-    commands: Arc<crate::audio::CommandSender>,
-    command_slots: Arc<tokio::sync::Semaphore>,
+    control: ActiveControl,
+    route_install: RouteInstall,
+    last_committed_route: Arc<Mutex<Route>>,
     installed_worker: Arc<Mutex<Option<OpId>>>,
-    playback_active: Arc<AtomicBool>,
     fatal_tx: watch::Sender<u64>,
     active_release: Arc<Mutex<Option<ActiveRelease>>>,
 }
@@ -369,12 +867,23 @@ impl ReleaseParts {
             pump: runtime.pump.clone(),
             rig: runtime.rig.clone(),
             rig_return_rx: runtime.rig_return_rx.clone(),
-            commands: runtime.commands.clone(),
-            command_slots: runtime.command_slots.clone(),
+            control: runtime.active_control(),
+            route_install: runtime.route_install(),
+            last_committed_route: runtime.last_committed_route.clone(),
             installed_worker: runtime.installed_worker.clone(),
-            playback_active: runtime.playback_active.clone(),
             fatal_tx: runtime.fatal_tx.clone(),
             active_release: runtime.active_release.clone(),
+        }
+    }
+}
+
+async fn wait_until_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -384,18 +893,17 @@ async fn release_inner(
     tx: mpsc::UnboundedSender<CoordinatorInput>,
     session_op: OpId,
     mut force_rx: watch::Receiver<bool>,
+    mut shutting_down_rx: watch::Receiver<bool>,
+    release_playback_gen: u64,
+    release_route_gen: u64,
 ) {
     let _ = lock(&parts.installed_worker).take();
-    parts.playback_active.store(false, Ordering::Release);
-    let _ = capture_command::<bool>(&parts.commands, &parts.command_slots, |reply| {
-        CaptureOperation::Active(false, reply)
-    })
-    .await;
+    deactivate_if_gen(&parts.control, release_playback_gen).await;
     let mut rig = None;
     let taken_pump = lock(&parts.pump).take();
     let had_pump = taken_pump.is_some();
     if let Some(mut pump) = taken_pump {
-        if *force_rx.borrow() {
+        if *force_rx.borrow() || *shutting_down_rx.borrow() {
             pump.abort();
             let returned = lock(&parts.rig_return_rx).take();
             if let Some(mut rx) = returned {
@@ -411,11 +919,20 @@ async fn release_inner(
                 tokio::pin!(shutdown);
                 let forced = async {
                     loop {
-                        if *force_rx.borrow() {
+                        if *force_rx.borrow() || *shutting_down_rx.borrow() {
                             return true;
                         }
-                        if force_rx.changed().await.is_err() {
-                            std::future::pending::<()>().await;
+                        tokio::select! {
+                            changed = force_rx.changed() => {
+                                if changed.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                            changed = shutting_down_rx.changed() => {
+                                if changed.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
                         }
                     }
                 };
@@ -476,6 +993,21 @@ async fn release_inner(
         parts.trip_fatal();
         return;
     }
+    if !*shutting_down_rx.borrow()
+        && !parts.control.is_backend_closed()
+        && parts.control.is_route_dirty()
+    {
+        let prev = lock(&parts.last_committed_route).clone();
+        tokio::select! {
+            biased;
+            _ = wait_until_true(&mut shutting_down_rx) => {
+                let _ = parts.control.bump_route_gen();
+            }
+            _ = parts
+                .route_install
+                .restore_route_if_gen(&parts.control, release_route_gen, prev) => {}
+        }
+    }
     {
         let mut active = lock(&parts.active_release);
         if active
@@ -491,23 +1023,29 @@ async fn release_inner(
 }
 
 impl LiveCoordinatorRuntime {
-    async fn capture_command<T>(
-        &self,
-        build: impl FnOnce(oneshot::Sender<T>) -> CaptureOperation,
-    ) -> Option<T> {
-        capture_command(&self.commands, &self.command_slots, build).await
+    fn active_control(&self) -> ActiveControl {
+        ActiveControl {
+            gate: self.gate.clone(),
+            commands: self.commands.clone(),
+            command_slots: self.command_slots.clone(),
+            backend_closed: self.backend_closed.clone(),
+        }
+    }
+
+    fn route_install(&self) -> RouteInstall {
+        RouteInstall {
+            pump: self.pump.clone(),
+            rig: self.rig.clone(),
+            resolved_watch: self.resolved_watch.clone(),
+            resolved_tx: self.resolved_tx.clone(),
+        }
     }
 
     async fn inventory(&self) -> Option<Vec<StateEndpoint>> {
-        let listed = match self
-            .capture_command::<std::result::Result<Vec<Endpoint>, String>>(
-                CaptureOperation::Inventory,
-            )
-            .await
-        {
-            Some(Ok(listed)) => listed,
-            other => {
-                warning!("output inventory failed ({other:?}); keeping previous endpoints");
+        let listed = match self.active_control().inventory_command().await {
+            CommandOutcome::Replied(Ok(listed)) => listed,
+            _ => {
+                warning!("output inventory failed; keeping previous endpoints");
                 return None;
             }
         };
@@ -596,45 +1134,230 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         self.spawn_worker_build(tx, op, voice, true);
     }
 
-    fn start_mic_stream(&self, epoch: Epoch) {
-        if let Some(handle) = &*lock(&self.pump) {
-            handle.start_mic(epoch);
-        }
+    fn start_mic_stream(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        epoch: Epoch,
+    ) {
+        let control = self.active_control();
+        let my_gen = control.bump_mic_gen();
+        let my_pump_tx = lock(&self.pump)
+            .as_ref()
+            .map(MediaPumpHandle::command_sender);
+        let tx = tx.clone();
+        let Some(my_pump_tx) = my_pump_tx else {
+            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
+                op,
+                result: Err(Code::Busy),
+            }));
+            return;
+        };
+        tokio::spawn(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if my_pump_tx
+                .send(MediaPumpCmd::StartMic {
+                    r#gen: my_gen,
+                    epoch,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                if let Some(cleanup_gen) = control.compare_and_bump_mic_gen(my_gen) {
+                    let _ = my_pump_tx.send(MediaPumpCmd::StopMic { r#gen: cleanup_gen });
+                }
+                let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
+                    op,
+                    result: Err(Code::Busy),
+                }));
+                return;
+            }
+            let result = match tokio::time::timeout(Duration::from_secs(4), reply_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    if control.current_mic_gen() == my_gen {
+                        Ok(())
+                    } else {
+                        Err(Code::Busy)
+                    }
+                }
+                Ok(Ok(Err(code))) => Err(code),
+                _ => {
+                    if let Some(cleanup_gen) = control.compare_and_bump_mic_gen(my_gen) {
+                        let _ = my_pump_tx.send(MediaPumpCmd::StopMic { r#gen: cleanup_gen });
+                    }
+                    Err(Code::Busy)
+                }
+            };
+            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
+                op,
+                result,
+            }));
+        });
     }
 
     fn stop_mic_stream(&self) {
-        if let Some(handle) = &*lock(&self.pump) {
-            handle.stop_mic();
+        let control = self.active_control();
+        let stop_gen = control.bump_mic_gen();
+        if let Some(tx) = lock(&self.pump)
+            .as_ref()
+            .map(MediaPumpHandle::command_sender)
+        {
+            let _ = tx.send(MediaPumpCmd::StopMic { r#gen: stop_gen });
         }
     }
 
-    fn start_playback_stream(&self, epoch: Epoch) {
-        self.playback_active.store(true, Ordering::Release);
-        if let Some(handle) = &*lock(&self.pump) {
-            handle.start_playback(epoch);
-        }
-        let commands = self.commands.clone();
-        let command_slots = self.command_slots.clone();
+    fn start_playback_stream(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        epoch: Epoch,
+    ) {
+        let control = self.active_control();
+        let my_gen = control.bump_playback_gen();
+        let _ = control.bump_route_gen();
+        let my_pump_tx = lock(&self.pump)
+            .as_ref()
+            .map(MediaPumpHandle::command_sender);
+        let tx = tx.clone();
+        let Some(my_pump_tx) = my_pump_tx else {
+            let _ = tx.send(CoordinatorInput::Desktop(
+                DesktopEvent::PlaybackStreamStarted {
+                    op,
+                    result: Err(Code::Busy),
+                },
+            ));
+            return;
+        };
         tokio::spawn(async move {
-            let _ = capture_command::<bool>(&commands, &command_slots, |reply| {
-                CaptureOperation::Active(true, reply)
-            })
-            .await;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if my_pump_tx
+                .send(MediaPumpCmd::StartPlayback {
+                    r#gen: my_gen,
+                    epoch,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                if let Some(cleanup_gen) = control.compare_and_bump_playback_gen(my_gen) {
+                    let _ = my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
+                }
+                let _ = tx.send(CoordinatorInput::Desktop(
+                    DesktopEvent::PlaybackStreamStarted {
+                        op,
+                        result: Err(Code::Busy),
+                    },
+                ));
+                return;
+            }
+            match tokio::time::timeout(Duration::from_secs(4), reply_rx).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(code))) => {
+                    let _ = tx.send(CoordinatorInput::Desktop(
+                        DesktopEvent::PlaybackStreamStarted {
+                            op,
+                            result: Err(code),
+                        },
+                    ));
+                    return;
+                }
+                _ => {
+                    if let Some(cleanup_gen) = control.compare_and_bump_playback_gen(my_gen) {
+                        let _ = my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
+                    }
+                    let _ = tx.send(CoordinatorInput::Desktop(
+                        DesktopEvent::PlaybackStreamStarted {
+                            op,
+                            result: Err(Code::Busy),
+                        },
+                    ));
+                    return;
+                }
+            }
+            let deadline = tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT;
+            let (ticket, active_rx) =
+                match control.enqueue_active_if_gen(my_gen, true, deadline).await {
+                    ActiveEnqueue::Superseded => {
+                        let _ = tx.send(CoordinatorInput::Desktop(
+                            DesktopEvent::PlaybackStreamStarted {
+                                op,
+                                result: Err(Code::Busy),
+                            },
+                        ));
+                        return;
+                    }
+                    ActiveEnqueue::Closed | ActiveEnqueue::PermitTimedOut => {
+                        if let Some(cleanup_gen) = control.compare_and_bump_playback_gen(my_gen) {
+                            let _ =
+                                my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
+                        }
+                        let _ = tx.send(CoordinatorInput::Desktop(
+                            DesktopEvent::PlaybackStreamStarted {
+                                op,
+                                result: Err(Code::RouteConflict),
+                            },
+                        ));
+                        return;
+                    }
+                    ActiveEnqueue::Sent { ticket, reply } => (ticket, reply),
+                };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, active_rx).await {
+                Ok(Ok(true)) => {
+                    let result = if control.current_playback_gen() == my_gen {
+                        Ok(())
+                    } else {
+                        Err(Code::Busy)
+                    };
+                    let _ = tx.send(CoordinatorInput::Desktop(
+                        DesktopEvent::PlaybackStreamStarted { op, result },
+                    ));
+                }
+                Ok(Ok(false)) | Ok(Err(_)) => {
+                    let result = if let Some(cleanup_gen) =
+                        control.compare_and_bump_playback_gen(my_gen)
+                    {
+                        let _ = my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
+                        Err(Code::RouteConflict)
+                    } else {
+                        Err(Code::Busy)
+                    };
+                    let _ = tx.send(CoordinatorInput::Desktop(
+                        DesktopEvent::PlaybackStreamStarted { op, result },
+                    ));
+                }
+                Err(_elapsed) => {
+                    ticket.cancel();
+                    let result = if let Some(cleanup_gen) =
+                        control.compare_and_bump_playback_gen(my_gen)
+                    {
+                        let _ = my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
+                        let cleanup_control = control.clone();
+                        tokio::spawn(async move {
+                            deactivate_if_gen(&cleanup_control, cleanup_gen).await;
+                        });
+                        Err(Code::RouteConflict)
+                    } else {
+                        Err(Code::Busy)
+                    };
+                    let _ = tx.send(CoordinatorInput::Desktop(
+                        DesktopEvent::PlaybackStreamStarted { op, result },
+                    ));
+                }
+            }
         });
     }
 
     fn stop_playback_stream(&self) {
-        self.playback_active.store(false, Ordering::Release);
-        if let Some(handle) = &*lock(&self.pump) {
-            handle.stop_playback();
+        let control = self.active_control();
+        let stop_gen = control.bump_playback_gen();
+        if let Some(tx) = lock(&self.pump)
+            .as_ref()
+            .map(MediaPumpHandle::command_sender)
+        {
+            let _ = tx.send(MediaPumpCmd::StopPlayback { r#gen: stop_gen });
         }
-        let commands = self.commands.clone();
-        let command_slots = self.command_slots.clone();
         tokio::spawn(async move {
-            let _ = capture_command::<bool>(&commands, &command_slots, |reply| {
-                CaptureOperation::Active(false, reply)
-            })
-            .await;
+            deactivate_if_gen(&control, stop_gen).await;
         });
     }
 
@@ -691,59 +1414,51 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         op: OpId,
         route: StateRoute,
     ) {
-        let pump = self.pump.clone();
-        let rig_slot = self.rig.clone();
-        let resolved_slot = self.resolved_watch.clone();
-        let playback_active = self.playback_active.clone();
-        let commands = self.commands.clone();
-        let command_slots = self.command_slots.clone();
+        let install = self.route_install();
+        let last_committed = self.last_committed_route.clone();
+        let prev = lock(&last_committed).clone();
+        let control = self.active_control();
+        let my_route_gen = control.bump_route_gen();
         let tx = tx.clone();
         tokio::spawn(async move {
             let core = core_route(&route);
-            let opened =
-                capture_command::<Option<CaptureRoute>>(&commands, &command_slots, |reply| {
-                    CaptureOperation::Route(core, reply)
-                })
+            let opened = control
+                .route_command_if_gen(my_route_gen, core.clone())
                 .await;
-            let result = match opened.flatten() {
-                Some(capture) => {
-                    // Publish the new route's resolved watch first so
-                    // the outputs watcher tracks it immediately.
-                    *lock(&resolved_slot) = Some(capture.resolved.clone());
-                    // One pump-lock acquisition decides the install
-                    // target (rig checked while holding it): no
-                    // check-then-lock race against release/attach.
-                    let installed = {
-                        let slot = lock(&pump);
-                        match &*slot {
-                            Some(handle) => handle.set_capture_route(Some(capture)),
-                            None => {
-                                let mut rig = lock(&rig_slot);
-                                match &mut *rig {
-                                    Some(rig) => {
-                                        rig.capture = Some(capture);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            }
-                        }
-                    };
-                    if installed && playback_active.load(Ordering::Acquire) {
-                        // Mid-playback route change: activate the new
-                        // capture so audio keeps flowing immediately.
-                        let _ = capture_command::<bool>(&commands, &command_slots, |reply| {
-                            CaptureOperation::Active(true, reply)
-                        })
-                        .await;
-                    }
-                    if installed {
+            let result = match opened {
+                RouteCommandOutcome::Replied {
+                    seq,
+                    capture: Some(capture),
+                } => {
+                    if control.current_route_gen() != my_route_gen {
+                        drop(capture);
+                        Err(Code::RouteConflict)
+                    } else if install.install(capture) {
+                        *lock(&last_committed) = core;
+                        control.confirm_route_installed(seq);
                         Ok(())
                     } else {
-                        Err(Code::Invalid)
+                        install
+                            .restore_route_if_gen(&control, my_route_gen, prev)
+                            .await;
+                        Err(Code::RouteConflict)
                     }
                 }
-                None => Err(Code::Invalid),
+                RouteCommandOutcome::Replied { capture: None, .. } => Err(Code::RouteConflict),
+                RouteCommandOutcome::TimedOut => {
+                    // The backend may have raced and committed the new
+                    // route right as we timed out: restore the previous only
+                    // if this generation still owns the backend route.
+                    if control.current_route_gen() == my_route_gen {
+                        install
+                            .restore_route_if_gen(&control, my_route_gen, prev)
+                            .await;
+                    }
+                    Err(Code::RouteConflict)
+                }
+                RouteCommandOutcome::Superseded | RouteCommandOutcome::Closed => {
+                    Err(Code::RouteConflict)
+                }
             };
             let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::RouteOpened {
                 op,
@@ -759,6 +1474,10 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         session_op: OpId,
         quinn_conn: quinn::Connection,
     ) {
+        let control = self.active_control();
+        control.bump_generations();
+        let _ = control.bump_route_gen();
+        control.set_session_op(Some(session_op));
         let rig = lock(&self.rig).take();
         let Some(rig) = rig else {
             crate::log::error!(
@@ -772,6 +1491,7 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         *lock(&self.rig_return_rx) = Some(rig_return_rx);
         let handle = MediaPumpHandle::spawn(MediaPumpArgs {
             conn: quinn_conn,
+            session_op,
             rig,
             rig_return: rig_return_tx,
             ui: self.ui.clone(),
@@ -786,7 +1506,9 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         session_op: OpId,
         force: bool,
     ) {
-        let force_rx = {
+        let control = self.active_control();
+        let shutting_down_rx = self.shutting_down.subscribe();
+        let (release_playback_gen, release_route_gen, force_rx) = {
             let mut active = lock(&self.active_release);
             if let Some(current) = active.as_ref()
                 && current.session_op == session_op
@@ -796,17 +1518,33 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
                 }
                 return;
             }
+            control.bump_mic_gen();
+            let release_playback_gen = control.bump_playback_gen();
+            let release_route_gen = control.bump_route_gen();
+            control.set_session_op(None);
             let (force_tx, force_rx) = watch::channel(force);
             *active = Some(ActiveRelease {
                 session_op,
                 force_tx,
             });
-            force_rx
+            (release_playback_gen, release_route_gen, force_rx)
         };
         let parts = ReleaseParts::from_runtime(self);
+        let (done_tx, done_rx) = watch::channel(false);
+        *lock(&self.release_done) = Some(done_rx);
         let tx = tx.clone();
         tokio::spawn(async move {
-            release_inner(parts, tx, session_op, force_rx).await;
+            release_inner(
+                parts,
+                tx,
+                session_op,
+                force_rx,
+                shutting_down_rx,
+                release_playback_gen,
+                release_route_gen,
+            )
+            .await;
+            let _ = done_tx.send(true);
         });
     }
 
@@ -880,6 +1618,14 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         self.release_session_hardware(tx, session_op, true);
     }
 
+    fn escalate_in_flight_release_for_shutdown(&self) {
+        let _ = self.shutting_down.send_replace(true);
+        let active = lock(&self.active_release);
+        if let Some(active) = active.as_ref() {
+            let _ = active.force_tx.send(true);
+        }
+    }
+
     fn refresh_discovery(&self, _pairing_uri: Option<String>) {
         let next = self.discovery_tx.borrow().saturating_add(1);
         let _ = self.discovery_tx.send(next);
@@ -890,6 +1636,23 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         let _ = self.resume_tx.send(next);
         #[cfg(windows)]
         self.commands.notify_power_resume();
+    }
+
+    fn await_in_flight_release(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let receiver = lock(&self.release_done).clone();
+        Box::pin(async move {
+            let Some(mut rx) = receiver else {
+                return;
+            };
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+        })
     }
 }
 
@@ -905,6 +1668,7 @@ pub fn start(
         .enable_all()
         .build()?;
     let (stop, stopped) = oneshot::channel();
+    let backend_closed = hardware.backend_closed.clone();
     let thread = std::thread::Builder::new()
         .name("omamic-engine".into())
         .spawn(move || {
@@ -919,6 +1683,7 @@ pub fn start(
     Ok(Network {
         stop: Some(stop),
         thread: Some(thread),
+        backend_closed,
     })
 }
 
@@ -990,10 +1755,16 @@ fn current_resolved(watch: &Option<Resolved>) -> Option<EndpointText> {
 async fn resolved_changed(
     watch: &mut Option<Resolved>,
 ) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
-    match watch {
+    let result = match watch {
         Some(watch) => watch.changed().await,
         None => std::future::pending().await,
+    };
+    if result.is_err() {
+        // Never spin on a closed resolved watch: wait for a fresh one
+        // signalled by open_route through resolved_signal.
+        *watch = None;
     }
+    result
 }
 
 async fn listen(
@@ -1005,8 +1776,12 @@ async fn listen(
     let identity: Identity = store
         .load_or_create_identity()
         .map_err(|error| error.to_string())?;
-    let settings = store.load_settings();
-    let trust = store.load_trust()?;
+    let LoadedSettings {
+        settings,
+        trust,
+        paired_empty: _,
+    } = hardware.loaded.clone();
+    let trust = trust?;
     let trusted_mode = hardware.trusted_override.unwrap_or(settings.saved_trusted);
     let desktop_cert = CertDer::new(identity.certificate.clone())
         .ok_or_else(|| "invalid desktop certificate".to_string())?;
@@ -1033,19 +1808,24 @@ async fn listen(
     let (resume_tx, mut resume_rx) = watch::channel(0u64);
     let (discovery_tx, mut discovery_rx) = watch::channel(0u64);
     let (fatal_tx, mut fatal_rx) = watch::channel(0u64);
+    let (resolved_tx, _resolved_rx) = watch::channel(0u64);
     let initial_resolved = hardware
         .rig
         .capture
         .as_ref()
         .map(|capture| capture.resolved.clone());
+    let initial_route = core_route(&hardware.route);
     let runtime = Arc::new(LiveCoordinatorRuntime {
         rig: Arc::new(Mutex::new(Some(hardware.rig))),
         pump: Arc::new(Mutex::new(None)),
         rig_return_rx: Arc::new(Mutex::new(None)),
         pending_workers: Arc::new(Mutex::new(HashMap::new())),
         installed_worker: Arc::new(Mutex::new(None)),
-        playback_active: Arc::new(AtomicBool::new(false)),
+        gate: Arc::new(Mutex::new(ActiveGate::default())),
+        backend_closed: hardware.backend_closed.clone(),
         resolved_watch: Arc::new(Mutex::new(initial_resolved)),
+        resolved_tx,
+        last_committed_route: Arc::new(Mutex::new(initial_route)),
         fatal_tx,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         commands: Arc::new(hardware.commands),
@@ -1054,6 +1834,8 @@ async fn listen(
         resume_tx,
         discovery_tx,
         active_release: Arc::new(Mutex::new(None)),
+        release_done: Arc::new(Mutex::new(None)),
+        shutting_down: watch::channel(false).0,
     });
     let mut persisted = settings;
     persisted.route = hardware.route.clone();
@@ -1107,6 +1889,7 @@ async fn listen(
         // cloning its receiver here lets this task publish the output
         // a Mirror route currently follows, not only the inventory.
         let mut resolved_watch = watcher_runtime.resolved_watch();
+        let mut resolved_signal = watcher_runtime.resolved_tx.subscribe();
         let handle = coordinator_handle.clone();
         async move {
             // Outputs may have been enumerated before this receiver was
@@ -1142,17 +1925,23 @@ async fn listen(
                             );
                         }
                     }
-                    changed = resolved_changed(&mut resolved_watch) => {
+                    changed = resolved_signal.changed() => {
                         if changed.is_err() {
-                            // The watched route was replaced: follow the
-                            // runtime's current resolved watch.
-                            resolved_watch = watcher_runtime.resolved_watch();
-                            continue;
+                            break;
                         }
+                        resolved_watch = watcher_runtime.resolved_watch();
                         handle.on_outputs_changed(
                             endpoints.clone(),
                             current_resolved(&resolved_watch),
                         );
+                    }
+                    changed = resolved_changed(&mut resolved_watch) => {
+                        if changed.is_ok() {
+                            handle.on_outputs_changed(
+                                endpoints.clone(),
+                                current_resolved(&resolved_watch),
+                            );
+                        }
                     }
                 }
             }
@@ -1285,7 +2074,7 @@ async fn listen(
 
     coordinator_handle.shutdown();
     let mut coordinator_task = coordinator_task;
-    if tokio::time::timeout(Duration::from_secs(5), &mut coordinator_task)
+    if tokio::time::timeout(Duration::from_secs(7), &mut coordinator_task)
         .await
         .is_err()
     {
@@ -1319,19 +2108,30 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::AtomicBool as TestAtomicBool;
 
-    fn answer_command((operation, _permit): CaptureCommand) {
-        match operation {
-            CaptureOperation::Active(_, reply) => {
-                let _ = reply.send(true);
+    fn answer_command() -> impl Fn(CaptureCommand) {
+        let active_seq = std::cell::RefCell::new(ActiveSequencer::new());
+        move |(ticket, operation, _permit)| {
+            if ticket.is_cancelled() {
+                return;
             }
-            CaptureOperation::Inventory(reply) => {
-                let _ = reply.send(Ok(vec![Endpoint {
-                    name: "out".into(),
-                    label: "Out".into(),
-                }]));
-            }
-            CaptureOperation::Route(_, reply) => {
-                let _ = reply.send(None);
+            match operation {
+                CaptureOperation::Active(_, reply) => {
+                    let applied = match active_seq.borrow_mut().admit(&ticket) {
+                        ActiveAdmit::Cancelled => return,
+                        ActiveAdmit::Stale => false,
+                        ActiveAdmit::Apply => true,
+                    };
+                    let _ = reply.send(applied);
+                }
+                CaptureOperation::Inventory(reply) => {
+                    let _ = reply.send(Ok(vec![Endpoint {
+                        name: "out".into(),
+                        label: "Out".into(),
+                    }]));
+                }
+                CaptureOperation::Route(_, reply) => {
+                    let _ = reply.send(None);
+                }
             }
         }
     }
@@ -1340,12 +2140,13 @@ mod tests {
     fn fake_commands() -> crate::audio::CommandSender {
         ::pipewire::init();
         let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        let answer = answer_command();
         std::thread::Builder::new()
             .name("test-fake-capture".into())
             .spawn(move || {
                 let mainloop =
                     ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
-                let _attached = receiver.attach(mainloop.loop_(), answer_command);
+                let _attached = receiver.attach(mainloop.loop_(), answer);
                 mainloop.run();
             })
             .expect("fake backend thread");
@@ -1355,12 +2156,13 @@ mod tests {
     #[cfg(windows)]
     fn fake_commands() -> crate::audio::CommandSender {
         let (sender, receiver) = crate::audio::wasapi::CommandSender::channel();
+        let answer = answer_command();
         std::thread::Builder::new()
             .name("test-fake-capture".into())
             .spawn(move || {
                 while let Ok(work) = receiver.recv() {
                     if let crate::audio::wasapi::DeviceWork::Command(command) = work {
-                        answer_command(command);
+                        answer(command);
                     }
                 }
             })
@@ -1397,6 +2199,7 @@ mod tests {
         ui: Arc<UiState>,
         desktop_cert: Vec<u8>,
         reset: Arc<TestAtomicBool>,
+        backend_closed: Arc<AtomicBool>,
         demand_tx: rtrb::Producer<Demand>,
         wake: Wake,
         mic_consumer: PcmConsumer,
@@ -1428,6 +2231,8 @@ mod tests {
         let rig_wake = wake.clone();
         let (outputs_tx, outputs_rx) = watch::channel(());
         let ui = UiState::new(true);
+        let loaded = load_startup_settings(&claim);
+        let backend_closed = Arc::new(AtomicBool::new(false));
         let hardware = AudioHardware {
             rig: SessionAudioRig {
                 mic: mic_producer,
@@ -1441,7 +2246,9 @@ mod tests {
             label: None,
             outputs: outputs_rx,
             commands: fake_commands(),
-            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            backend_closed: backend_closed.clone(),
+            loaded,
             trusted_override: Some(true),
             ui: ui.clone(),
         };
@@ -1452,6 +2259,7 @@ mod tests {
             ui,
             desktop_cert,
             reset,
+            backend_closed,
             demand_tx,
             wake,
             mic_consumer,
@@ -1862,30 +2670,66 @@ mod tests {
         .expect("network finish");
         let _ = std::fs::remove_dir_all(&server.dir);
     }
-    fn fake_capture_route() -> CaptureRoute {
-        let (_producer, consumer) = rtrb::RingBuffer::new(64);
-        let (_sender, resolved) = watch::channel(Some("out".to_string()));
-        CaptureRoute {
-            samples: consumer,
-            fault: Arc::new(AtomicBool::new(false)),
-            resolved,
-        }
+    fn fake_capture_route_keep() -> (CaptureRoute, watch::Sender<Option<String>>) {
+        fake_capture_route_named("out")
     }
 
-    fn recording_answer(log: Arc<Mutex<Vec<bool>>>, give_route: bool) -> impl Fn(CaptureCommand) {
-        move |(operation, _permit)| match operation {
-            CaptureOperation::Active(active, reply) => {
-                lock(&log).push(active);
-                let _ = reply.send(true);
+    fn fake_capture_route_named(id: &str) -> (CaptureRoute, watch::Sender<Option<String>>) {
+        let (_producer, consumer) = rtrb::RingBuffer::new(64);
+        let (sender, resolved) = watch::channel(Some(id.to_string()));
+        (
+            CaptureRoute {
+                samples: consumer,
+                fault: Arc::new(AtomicBool::new(false)),
+                resolved,
+            },
+            sender,
+        )
+    }
+
+    fn recording_answer(
+        log: Arc<Mutex<Vec<bool>>>,
+        give_route: bool,
+        active_answer: bool,
+        notify: Option<mpsc::UnboundedSender<bool>>,
+    ) -> impl Fn(CaptureCommand) {
+        let active_seq = std::cell::RefCell::new(ActiveSequencer::new());
+        let kept_routes = std::cell::RefCell::new(Vec::<watch::Sender<Option<String>>>::new());
+        move |(ticket, operation, _permit)| {
+            if ticket.is_cancelled() {
+                return;
             }
-            CaptureOperation::Inventory(reply) => {
-                let _ = reply.send(Ok(vec![Endpoint {
-                    name: "out".into(),
-                    label: "Out".into(),
-                }]));
-            }
-            CaptureOperation::Route(_, reply) => {
-                let _ = reply.send(give_route.then(fake_capture_route));
+            match operation {
+                CaptureOperation::Active(active, reply) => {
+                    let applied = match active_seq.borrow_mut().admit(&ticket) {
+                        ActiveAdmit::Cancelled => return,
+                        ActiveAdmit::Stale => false,
+                        ActiveAdmit::Apply => {
+                            lock(&log).push(active);
+                            if let Some(notify) = &notify {
+                                let _ = notify.send(active);
+                            }
+                            active_answer
+                        }
+                    };
+                    let _ = reply.send(applied);
+                }
+                CaptureOperation::Inventory(reply) => {
+                    let _ = reply.send(Ok(vec![Endpoint {
+                        name: "out".into(),
+                        label: "Out".into(),
+                    }]));
+                }
+                CaptureOperation::Route(_, reply) => {
+                    let route = if give_route {
+                        let (route, sender) = fake_capture_route_keep();
+                        kept_routes.borrow_mut().push(sender);
+                        Some(route)
+                    } else {
+                        None
+                    };
+                    let _ = reply.send(route);
+                }
             }
         }
     }
@@ -1894,10 +2738,48 @@ mod tests {
     fn recording_commands(
         give_route: bool,
     ) -> (crate::audio::CommandSender, Arc<Mutex<Vec<bool>>>) {
+        recording_commands_answering(give_route, true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recording_commands_notifying(
+        give_route: bool,
+        active_answer: bool,
+    ) -> (
+        crate::audio::CommandSender,
+        Arc<Mutex<Vec<bool>>>,
+        mpsc::UnboundedReceiver<bool>,
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        ::pipewire::init();
+        let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        let answer = recording_answer(log.clone(), give_route, active_answer, Some(notify_tx));
+        std::thread::Builder::new()
+            .name("test-recording-capture".into())
+            .spawn(move || {
+                let mainloop =
+                    ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
+                let _attached = receiver.attach(mainloop.loop_(), answer);
+                mainloop.run();
+            })
+            .expect("fake backend thread");
+        (
+            crate::audio::CommandSender::PipeWire(sender),
+            log,
+            notify_rx,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recording_commands_answering(
+        give_route: bool,
+        active_answer: bool,
+    ) -> (crate::audio::CommandSender, Arc<Mutex<Vec<bool>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         ::pipewire::init();
         let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
-        let answer = recording_answer(log.clone(), give_route);
+        let answer = recording_answer(log.clone(), give_route, active_answer, None);
         std::thread::Builder::new()
             .name("test-recording-capture".into())
             .spawn(move || {
@@ -1914,8 +2796,16 @@ mod tests {
     fn recording_commands(
         give_route: bool,
     ) -> (crate::audio::CommandSender, Arc<Mutex<Vec<bool>>>) {
+        recording_commands_answering(give_route, true)
+    }
+
+    #[cfg(windows)]
+    fn recording_commands_answering(
+        give_route: bool,
+        active_answer: bool,
+    ) -> (crate::audio::CommandSender, Arc<Mutex<Vec<bool>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let answer = recording_answer(log.clone(), give_route);
+        let answer = recording_answer(log.clone(), give_route, active_answer, None);
         let (sender, receiver) = crate::audio::wasapi::CommandSender::channel();
         std::thread::Builder::new()
             .name("test-recording-capture".into())
@@ -1942,6 +2832,35 @@ mod tests {
         }
     }
 
+    async fn loopback_connection() -> quinn::Connection {
+        let (desktop_cert, desktop_key) = generated_identity();
+        let (phone_cert, phone_key) = generated_identity();
+        let server_config =
+            transport::server_v3(desktop_cert.clone(), desktop_key).expect("server config");
+        let server_ep =
+            transport::server_endpoint_v3(server_config, "127.0.0.1:0".parse().expect("addr"))
+                .expect("server endpoint");
+        let addr = server_ep.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming");
+            tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .expect("server connect in time")
+                .expect("server connection")
+        });
+        let mut client_ep =
+            client_endpoint_v3("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+        client_ep.set_default_client_config(
+            client_v3(desktop_cert, phone_cert, phone_key).expect("client config"),
+        );
+        let _client = client_ep
+            .connect(addr, "omamic.local")
+            .expect("connecting")
+            .await
+            .expect("client connection");
+        server_task.await.expect("server task")
+    }
+
     fn test_runtime(
         commands: crate::audio::CommandSender,
         rig: Option<SessionAudioRig>,
@@ -1949,51 +2868,107 @@ mod tests {
         let (resume_tx, _resume_rx) = watch::channel(0u64);
         let (discovery_tx, _discovery_rx) = watch::channel(0u64);
         let (fatal_tx, _fatal_rx) = watch::channel(0u64);
+        let (resolved_tx, _resolved_rx) = watch::channel(0u64);
+        let (shutting_down, _shutting_down_rx) = watch::channel(false);
         Arc::new(LiveCoordinatorRuntime {
             rig: Arc::new(Mutex::new(rig)),
             pump: Arc::new(Mutex::new(None)),
             rig_return_rx: Arc::new(Mutex::new(None)),
             pending_workers: Arc::new(Mutex::new(HashMap::new())),
             installed_worker: Arc::new(Mutex::new(None)),
-            playback_active: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Mutex::new(ActiveGate::default())),
+            backend_closed: Arc::new(AtomicBool::new(false)),
             resolved_watch: Arc::new(Mutex::new(None)),
+            resolved_tx,
+            last_committed_route: Arc::new(Mutex::new(Route::Mirror { name: None })),
             fatal_tx,
             approvals: Arc::new(Mutex::new(HashMap::new())),
             commands: Arc::new(commands),
-            command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             ui: UiState::new(true),
             resume_tx,
             discovery_tx,
             active_release: Arc::new(Mutex::new(None)),
+            release_done: Arc::new(Mutex::new(None)),
+            shutting_down,
         })
     }
 
-    async fn wait_active_log(log: &Arc<Mutex<Vec<bool>>>, expected: &[bool]) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if lock(log).as_slice() == expected {
-                return;
+    fn runtime_with_fake_pump(
+        commands: crate::audio::CommandSender,
+        rig: Option<SessionAudioRig>,
+    ) -> (
+        Arc<LiveCoordinatorRuntime>,
+        mpsc::UnboundedReceiver<MediaPumpCmd>,
+    ) {
+        let runtime = test_runtime(commands, rig);
+        let (handle, pump_rx) = MediaPumpHandle::test_channel();
+        *lock(&runtime.pump) = Some(handle);
+        (runtime, pump_rx)
+    }
+
+    async fn expect_start_playback(
+        pump_rx: &mut mpsc::UnboundedReceiver<MediaPumpCmd>,
+        expected_gen: u64,
+    ) -> oneshot::Sender<std::result::Result<(), Code>> {
+        match pump_rx.recv().await {
+            Some(MediaPumpCmd::StartPlayback { r#gen, reply, .. }) => {
+                assert_eq!(r#gen, expected_gen, "StartPlayback generation");
+                reply
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "active log {:?} never became {expected:?}",
-                lock(log)
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            _ => panic!("expected StartPlayback on pump channel"),
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn custom_commands(
+        handler: impl Fn(CaptureCommand) + Send + 'static,
+    ) -> crate::audio::CommandSender {
+        ::pipewire::init();
+        let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        std::thread::Builder::new()
+            .name("test-custom-capture".into())
+            .spawn(move || {
+                let mainloop =
+                    ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
+                let _attached = receiver.attach(mainloop.loop_(), handler);
+                mainloop.run();
+            })
+            .expect("fake backend thread");
+        crate::audio::CommandSender::PipeWire(sender)
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn start_and_stop_playback_stream_sends_active_true_and_false() {
-        let (commands, log) = recording_commands(true);
+        let (commands, log, mut active_rx) = recording_commands_notifying(true, true);
         let reset = Arc::new(TestAtomicBool::new(false));
-        let runtime = test_runtime(commands, Some(test_rig(reset)));
-
-        runtime.start_playback_stream(Epoch::new(1).expect("epoch"));
-        wait_active_log(&log, &[true]).await;
-        assert!(runtime.playback_active.load(Ordering::Acquire));
-
+        let mut rig = test_rig(reset);
+        let (initial_capture, _initial_resolved) = fake_capture_route_keep();
+        rig.capture = Some(initial_capture);
+        let runtime = test_runtime(commands, Some(rig));
         let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.attach_session_hardware(&tx, ConnId(1), OpId(1), loopback_connection().await);
+        let op = OpId(2);
+        runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("playback start in time")
+            .expect("coordinator event");
+        match started {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Ok(()), "playback stream start result");
+            }
+            _other => panic!("expected PlaybackStreamStarted"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), active_rx.recv())
+                .await
+                .expect("active in time")
+                .expect("active notification")
+        );
+
         runtime.open_route(&tx, OpId(41), StateRoute::Mirror { name: None });
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -2005,18 +2980,229 @@ mod tests {
             }
             _other => panic!("expected RouteOpened Ok"),
         }
-        // Installing the route re-sends Active(true) for live playback.
-        wait_active_log(&log, &[true, true]).await;
-        assert!(
-            lock(&runtime.rig)
-                .as_ref()
-                .is_some_and(|rig| rig.capture.is_some()),
-            "new capture route must be installed into the idle rig"
-        );
+        // apply_route forbids active playback, so opening a route must
+        // never re-activate capture behind the core's back.
+        assert_eq!(lock(&log).as_slice(), &[true]);
+        // The pump owns the rig while attached; route installation
+        // succeeded on the pump, proven by RouteOpened.
+        assert!(lock(&runtime.rig).is_none());
 
         runtime.stop_playback_stream();
-        wait_active_log(&log, &[true, true, false]).await;
-        assert!(!runtime.playback_active.load(Ordering::Acquire));
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(5), active_rx.recv())
+                .await
+                .expect("active in time")
+                .expect("active notification")
+        );
+        assert_eq!(lock(&log).as_slice(), &[true, false]);
+    }
+
+    #[tokio::test]
+    async fn playback_start_without_capture_fails_route_conflict() {
+        let (commands, log) = recording_commands(true);
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let runtime = test_runtime(commands, Some(test_rig(reset)));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.attach_session_hardware(&tx, ConnId(1), OpId(1), loopback_connection().await);
+        let op = OpId(2);
+        runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("playback event in time")
+            .expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Err(Code::RouteConflict));
+            }
+            _other => panic!("expected PlaybackStreamStarted"),
+        }
+        assert!(lock(&log).is_empty(), "no capture activation on refusal");
+    }
+
+    #[tokio::test]
+    async fn playback_start_rolls_back_when_active_returns_false() {
+        let (commands, log) = recording_commands_answering(true, false);
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let mut rig = test_rig(reset);
+        let (initial_capture, _initial_resolved) = fake_capture_route_keep();
+        rig.capture = Some(initial_capture);
+        let runtime = test_runtime(commands, Some(rig));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.attach_session_hardware(&tx, ConnId(1), OpId(1), loopback_connection().await);
+        let op = OpId(2);
+        runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("playback event in time")
+            .expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Err(Code::RouteConflict));
+            }
+            _other => panic!("expected PlaybackStreamStarted"),
+        }
+        assert_eq!(lock(&log).as_slice(), &[true]);
+    }
+
+    #[tokio::test]
+    async fn mic_start_without_pump_reports_busy() {
+        let runtime = test_runtime(fake_commands(), None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let op = OpId(7);
+        runtime.start_mic_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("mic event in time")
+            .expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Err(Code::Busy));
+            }
+            _other => panic!("expected MicStreamStarted"),
+        }
+    }
+
+    #[test]
+    fn active_sequencer_rejects_stale_and_cancelled_across_iterations() {
+        let mut seq = ActiveSequencer::new();
+        for round in 1u64..6 {
+            let base = round * 10;
+            assert_eq!(seq.admit(&CommandTicket::new(base)), ActiveAdmit::Apply);
+            assert_eq!(seq.admit(&CommandTicket::new(base)), ActiveAdmit::Stale);
+            assert_eq!(seq.admit(&CommandTicket::new(base - 1)), ActiveAdmit::Stale);
+            let cancelled = CommandTicket::new(base + 5);
+            cancelled.cancel();
+            assert_eq!(seq.admit(&cancelled), ActiveAdmit::Cancelled);
+            assert_eq!(seq.admit(&CommandTicket::new(base + 2)), ActiveAdmit::Apply);
+            assert_eq!(seq.admit(&CommandTicket::new(base + 2)), ActiveAdmit::Stale);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_capture_command_cancels_ticket_and_backend_skips_it() {
+        use std::sync::mpsc as std_mpsc;
+        ::pipewire::init();
+        let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        let (ticket_tx, mut ticket_rx) = mpsc::unbounded_channel();
+        let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+        let gate_rx = std::cell::RefCell::new(gate_rx);
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<&'static str>();
+        let executed = Arc::new(TestAtomicBool::new(false));
+        let executed_in_backend = executed.clone();
+        let answer = move |(ticket, operation, _permit): CaptureCommand| {
+            let _ = ticket_tx.send(ticket.clone());
+            let _ = gate_rx.borrow().recv();
+            if ticket.is_cancelled() {
+                let _ = done_tx.send("skipped");
+            } else {
+                executed_in_backend.store(true, Ordering::Release);
+                if let CaptureOperation::Route(_, reply) = operation {
+                    let _ = reply.send(None);
+                }
+                let _ = done_tx.send("executed");
+            }
+        };
+        std::thread::Builder::new()
+            .name("test-gated-capture".into())
+            .spawn(move || {
+                let mainloop =
+                    ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
+                let _attached = receiver.attach(mainloop.loop_(), answer);
+                mainloop.run();
+            })
+            .expect("fake backend thread");
+        let commands = crate::audio::CommandSender::PipeWire(sender);
+        let control = ActiveControl {
+            gate: Arc::new(Mutex::new(ActiveGate::default())),
+            commands: Arc::new(commands),
+            command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            backend_closed: Arc::new(AtomicBool::new(false)),
+        };
+        let route = core_route(&StateRoute::Mirror { name: None });
+        let command = control.route_command_if_gen(0, route);
+        let advance = async {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(4)).await;
+        };
+        let (result, ()) = tokio::join!(command, advance);
+        assert!(
+            matches!(result, RouteCommandOutcome::TimedOut),
+            "timed out route command returns TimedOut"
+        );
+        let ticket = ticket_rx.recv().await.expect("backend received ticket");
+        assert!(ticket.is_cancelled(), "timeout must cancel the ticket");
+        gate_tx.send(()).expect("open backend gate");
+        let outcome = done_rx.recv().await.expect("backend decision");
+        assert_eq!(outcome, "skipped");
+        assert!(!executed.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn await_in_flight_release_waits_for_release_task() {
+        use std::sync::mpsc as std_mpsc;
+        ::pipewire::init();
+        let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel::<()>();
+        let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+        let gate_rx = std::cell::RefCell::new(gate_rx);
+        let answer = move |(ticket, operation, _permit): CaptureCommand| {
+            if ticket.is_cancelled() {
+                return;
+            }
+            let _ = got_tx.send(());
+            let _ = gate_rx.borrow().recv();
+            if let CaptureOperation::Active(_, reply) = operation {
+                let _ = reply.send(true);
+            }
+        };
+        std::thread::Builder::new()
+            .name("test-release-capture".into())
+            .spawn(move || {
+                let mainloop =
+                    ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
+                let _attached = receiver.attach(mainloop.loop_(), answer);
+                mainloop.run();
+            })
+            .expect("fake backend thread");
+        let commands = crate::audio::CommandSender::PipeWire(sender);
+        let runtime = test_runtime(commands, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.release_session_hardware(&tx, OpId(9), false);
+        got_rx
+            .recv()
+            .await
+            .expect("release command reached backend");
+        let waiter = runtime.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let wait_task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            waiter.await_in_flight_release().await;
+        });
+        started_rx.await.expect("waiter started");
+        assert!(
+            !wait_task.is_finished(),
+            "await must wait for the in-flight release task"
+        );
+        gate_tx.send(()).expect("open backend gate");
+        tokio::time::timeout(Duration::from_secs(5), wait_task)
+            .await
+            .expect("release wait finished")
+            .expect("wait task");
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("release event in time")
+            .expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::AudioHardwareReleased { session_op }) => {
+                assert_eq!(session_op, OpId(9));
+            }
+            _other => panic!("expected AudioHardwareReleased"),
+        }
     }
 
     #[tokio::test]
@@ -2056,6 +3242,7 @@ mod tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
         let handle = MediaPumpHandle::spawn(MediaPumpArgs {
             conn: server_conn,
+            session_op: OpId(1),
             rig,
             rig_return: rig_return_tx,
             ui: UiState::new(true),
@@ -2065,7 +3252,17 @@ mod tests {
             crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
                 .expect("worker");
         assert!(handle.install_voice_worker(OpId(5), Some(Box::new(worker))));
-        assert!(handle.start_mic(Epoch::new(1).expect("epoch")));
+        let (reply, _reply_rx) = oneshot::channel();
+        assert!(
+            handle
+                .command_sender()
+                .send(MediaPumpCmd::StartMic {
+                    r#gen: 1,
+                    epoch: Epoch::new(1).expect("epoch"),
+                    reply,
+                })
+                .is_ok()
+        );
         // StopMic (the bug) would set reset; wait for StartMic's own set,
         // then clear it so the stale-retire effect is observable.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2116,5 +3313,902 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delayed_start_playback_cannot_overtake_stop_playback_active_false() {
+        let (commands, log, mut active_rx) = recording_commands_notifying(true, true);
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let mut rig = test_rig(reset);
+        let (initial_capture, _initial_resolved) = fake_capture_route_keep();
+        rig.capture = Some(initial_capture);
+        let runtime = test_runtime(commands, Some(rig));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.attach_session_hardware(&tx, ConnId(1), OpId(1), loopback_connection().await);
+
+        let op = OpId(2);
+        runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        // Stop synchronously before the delayed start task gets a chance
+        // to enqueue Active(true).
+        runtime.stop_playback_stream();
+
+        let event = rx.recv().await.expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Err(Code::Busy));
+            }
+            _other => panic!("expected PlaybackStreamStarted Busy"),
+        }
+        let active = active_rx.recv().await.expect("active notification");
+        assert!(!active, "stop must enqueue Active(false)");
+        // Backend drain barrier: the FIFO command channel guarantees every
+        // Active command enqueued before this Inventory has been processed.
+        let barrier = runtime.active_control().inventory_command().await;
+        assert!(matches!(barrier, CommandOutcome::Replied(Ok(_))));
+        assert_eq!(
+            lock(&log).as_slice(),
+            &[false],
+            "delayed start must never send Active(true) after stop"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backend_closed_short_circuits_capture_command_and_release_without_timeout() {
+        let (commands, log) = recording_commands(true);
+        let runtime = test_runtime(commands, None);
+        runtime.backend_closed.store(true, Ordering::Release);
+        let began = tokio::time::Instant::now();
+        assert!(matches!(
+            runtime.active_control().inventory_command().await,
+            CommandOutcome::Closed
+        ));
+        assert_eq!(began.elapsed(), Duration::ZERO);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.release_session_hardware(&tx, OpId(9), false);
+        tokio::time::timeout(Duration::from_secs(5), runtime.await_in_flight_release())
+            .await
+            .expect("release completes without timeout");
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        match rx.try_recv().expect("release event") {
+            CoordinatorInput::Desktop(DesktopEvent::AudioHardwareReleased { session_op }) => {
+                assert_eq!(session_op, OpId(9));
+            }
+            _other => panic!("expected AudioHardwareReleased"),
+        }
+        assert!(
+            lock(&log).is_empty(),
+            "closed backend must skip Active(false) entirely"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn route_open_cancelled_after_open_keeps_previous_capture() {
+        use std::sync::mpsc as std_mpsc;
+        ::pipewire::init();
+        let (sender, receiver) = ::pipewire::channel::channel::<CaptureCommand>();
+        let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<()>();
+        let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+        let gate_rx = std::cell::RefCell::new(gate_rx);
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+        let kept = std::cell::RefCell::new(Vec::new());
+        let swapped = Arc::new(TestAtomicBool::new(false));
+        let swapped_backend = swapped.clone();
+        let answer = move |(ticket, operation, _permit): CaptureCommand| {
+            if let CaptureOperation::Route(_, reply) = operation {
+                let _ = opened_tx.send(());
+                let _ = gate_rx.borrow().recv();
+                if route_reply_open(&ticket, &reply) {
+                    let (route, sender) = fake_capture_route_keep();
+                    kept.borrow_mut().push(sender);
+                    if reply.send(Some(route)).is_ok() {
+                        swapped_backend.store(true, Ordering::Release);
+                    }
+                }
+                let _ = done_tx.send(());
+            }
+        };
+        std::thread::Builder::new()
+            .name("test-route-capture".into())
+            .spawn(move || {
+                let mainloop =
+                    ::pipewire::main_loop::MainLoopRc::new(None).expect("fake backend mainloop");
+                let _attached = receiver.attach(mainloop.loop_(), answer);
+                mainloop.run();
+            })
+            .expect("fake backend thread");
+        let commands = crate::audio::CommandSender::PipeWire(sender);
+        let control = ActiveControl {
+            gate: Arc::new(Mutex::new(ActiveGate::default())),
+            commands: Arc::new(commands),
+            command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            backend_closed: Arc::new(AtomicBool::new(false)),
+        };
+        let route = core_route(&StateRoute::Mirror { name: None });
+        let command = control.route_command_if_gen(0, route);
+        tokio::pin!(command);
+        tokio::select! {
+            _ = opened_rx.recv() => {}
+            _ = &mut command => panic!("route command completed before timeout"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut command)
+            .await
+            .expect("route command timed out");
+        assert!(matches!(result, RouteCommandOutcome::TimedOut));
+        gate_tx.send(()).expect("open backend gate");
+        done_rx.recv().await.expect("backend finished");
+        assert!(
+            !swapped.load(Ordering::Acquire),
+            "cancelled route must not replace the previous capture"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stale_stop_playback_cannot_deactivate_newer_start_playback() {
+        {
+            let (commands, log, _active_rx) = recording_commands_notifying(true, true);
+            let control = ActiveControl {
+                gate: Arc::new(Mutex::new(ActiveGate::default())),
+                commands: Arc::new(commands),
+                command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                backend_closed: Arc::new(AtomicBool::new(false)),
+            };
+            let stale_stop_gen = control.bump_playback_gen();
+            let start_gen = control.bump_playback_gen();
+            let deadline = tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT;
+            let started = control
+                .enqueue_active_if_gen(start_gen, true, deadline)
+                .await;
+            let ActiveEnqueue::Sent { reply, .. } = started else {
+                panic!("fresh start must be enqueued");
+            };
+            assert!(reply.await.expect("active reply"));
+            assert_eq!(lock(&log).as_slice(), &[true]);
+            let superseded = control
+                .enqueue_active_if_gen(
+                    stale_stop_gen,
+                    false,
+                    tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT,
+                )
+                .await;
+            assert!(
+                matches!(superseded, ActiveEnqueue::Superseded),
+                "stale stop must be superseded by newer generation"
+            );
+            assert_eq!(
+                lock(&log).as_slice(),
+                &[true],
+                "stale stop must not send Active(false)"
+            );
+        }
+
+        let (commands, log, mut active_rx) = recording_commands_notifying(true, true);
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let mut rig = test_rig(reset);
+        let (capture, _keep) = fake_capture_route_keep();
+        rig.capture = Some(capture);
+        let runtime = test_runtime(commands, Some(rig));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.attach_session_hardware(&tx, ConnId(1), OpId(1), loopback_connection().await);
+        let control = runtime.active_control();
+        let stale_stop_gen = control.bump_playback_gen();
+        let op = OpId(2);
+        runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        let event = rx.recv().await.expect("playback event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Ok(()));
+            }
+            _other => panic!("expected PlaybackStreamStarted Ok"),
+        }
+        assert!(active_rx.recv().await.expect("active notification"));
+        let superseded = control
+            .enqueue_active_if_gen(
+                stale_stop_gen,
+                false,
+                tokio::time::Instant::now() + CAPTURE_COMMAND_TIMEOUT,
+            )
+            .await;
+        assert!(
+            matches!(superseded, ActiveEnqueue::Superseded),
+            "stale runtime stop must be superseded"
+        );
+        let barrier = runtime.active_control().inventory_command().await;
+        assert!(matches!(barrier, CommandOutcome::Replied(Ok(_))));
+        assert_eq!(
+            lock(&log).as_slice(),
+            &[true],
+            "stale stop must not deactivate the newer playback stream"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stale_start_playback_task_cannot_stop_newer_stream() {
+        let (commands, log, mut active_rx) = recording_commands_notifying(true, true);
+        let (runtime, mut pump_rx) = runtime_with_fake_pump(commands, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let op1 = OpId(2);
+        let op2 = OpId(3);
+        runtime.start_playback_stream(&tx, op1, Epoch::new(1).expect("epoch"));
+        let reply1 = expect_start_playback(&mut pump_rx, 1).await;
+
+        runtime.stop_playback_stream();
+        runtime.start_playback_stream(&tx, op2, Epoch::new(2).expect("epoch"));
+        match pump_rx.recv().await {
+            Some(MediaPumpCmd::StopPlayback { r#gen }) => assert_eq!(r#gen, 2),
+            _ => panic!("expected StopPlayback gen 2"),
+        }
+        let reply2 = expect_start_playback(&mut pump_rx, 3).await;
+        reply2.send(Ok(())).expect("pump ack Start #2");
+        let event2 = rx.recv().await.expect("playback event for op2");
+        match event2 {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op, result }) => {
+                assert_eq!(op, op2);
+                assert_eq!(result, Ok(()));
+            }
+            _other => panic!("expected PlaybackStreamStarted Ok for op2"),
+        }
+        assert!(active_rx.recv().await.expect("active notification"));
+
+        reply1.send(Ok(())).expect("pump ack Start #1");
+        let event1 = rx.recv().await.expect("playback event for op1");
+        match event1 {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op, result }) => {
+                assert_eq!(op, op1);
+                assert_eq!(result, Err(Code::Busy));
+            }
+            _other => panic!("expected PlaybackStreamStarted Busy for op1"),
+        }
+        let barrier = runtime.active_control().inventory_command().await;
+        assert!(matches!(barrier, CommandOutcome::Replied(Ok(_))));
+        assert!(
+            matches!(pump_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "stale start task must not send StopPlayback"
+        );
+        assert_eq!(
+            lock(&log).as_slice(),
+            &[true],
+            "stale start task must not send Active(false)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn activation_timeout_reconciles_with_fenced_deactivate() {
+        let (active_tx, mut active_rx) =
+            mpsc::unbounded_channel::<(CommandTicket, bool, oneshot::Sender<bool>)>();
+        let commands =
+            custom_commands(
+                move |(ticket, operation, _permit): CaptureCommand| match operation {
+                    CaptureOperation::Active(active, reply) => {
+                        if !ticket.is_cancelled() {
+                            let _ = active_tx.send((ticket, active, reply));
+                        }
+                    }
+                    CaptureOperation::Inventory(reply) => {
+                        let _ = reply.send(Ok(vec![]));
+                    }
+                    CaptureOperation::Route(_, reply) => {
+                        let _ = reply.send(None);
+                    }
+                },
+            );
+        let (runtime, mut pump_rx) = runtime_with_fake_pump(commands, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let op = OpId(2);
+        runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
+        let start_reply = expect_start_playback(&mut pump_rx, 1).await;
+        start_reply.send(Ok(())).expect("StartPlayback ack");
+        let (ticket1, active1, reply1) = active_rx.recv().await.expect("Active(true)");
+        assert!(active1);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        let event = rx.recv().await.expect("playback event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted { op: got, result }) => {
+                assert_eq!(got, op);
+                assert_eq!(result, Err(Code::RouteConflict));
+            }
+            _other => panic!("expected PlaybackStreamStarted RouteConflict"),
+        }
+        match pump_rx.recv().await {
+            Some(MediaPumpCmd::StopPlayback { r#gen }) => assert_eq!(r#gen, 2),
+            _ => panic!("expected StopPlayback cleanup"),
+        }
+        let (ticket2, active2, reply2) = active_rx.recv().await.expect("Active(false)");
+        assert!(!active2, "timeout cleanup must enqueue Active(false)");
+        assert!(
+            ticket1.is_cancelled(),
+            "timed-out Active(true) ticket must be cancelled"
+        );
+        assert!(
+            ticket2.seq > ticket1.seq,
+            "cleanup deactivate must be fenced after Active(true)"
+        );
+        drop(reply2);
+        drop(reply1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn route_timeout_restores_last_committed_route() {
+        let (route_tx, mut route_rx) =
+            mpsc::unbounded_channel::<(Route, oneshot::Sender<Option<CaptureRoute>>)>();
+        let commands =
+            custom_commands(
+                move |(ticket, operation, _permit): CaptureCommand| match operation {
+                    CaptureOperation::Route(route, reply) => {
+                        if !ticket.is_cancelled() {
+                            let _ = route_tx.send((route, reply));
+                        }
+                    }
+                    CaptureOperation::Active(_, reply) => {
+                        let _ = reply.send(false);
+                    }
+                    CaptureOperation::Inventory(reply) => {
+                        let _ = reply.send(Ok(vec![]));
+                    }
+                },
+            );
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let runtime = test_runtime(commands, Some(test_rig(reset)));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let op = OpId(7);
+        runtime.open_route(
+            &tx,
+            op,
+            StateRoute::Mirror {
+                name: Some(EndpointText::new("B").expect("route B")),
+            },
+        );
+        let (first_route, first_reply) = route_rx.recv().await.expect("route B command");
+        assert_eq!(
+            first_route,
+            Route::Mirror {
+                name: Some("B".to_string())
+            }
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        let (restored_route, restored_reply) =
+            route_rx.recv().await.expect("restored route command");
+        assert_eq!(
+            restored_route,
+            Route::Mirror { name: None },
+            "timeout must restore the last committed route first"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "RouteOpened must not be emitted before restore command"
+        );
+        let (capture, _keep) = fake_capture_route_keep();
+        assert!(
+            restored_reply.send(Some(capture)).is_ok(),
+            "route restore reply"
+        );
+        drop(first_reply);
+        let event = rx.recv().await.expect("route opened event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::RouteOpened {
+                op: got,
+                result: Err(Code::RouteConflict),
+            }) => assert_eq!(got, op),
+            _other => panic!("expected RouteOpened RouteConflict"),
+        }
+    }
+
+    #[test]
+    fn route_gen_tracker_discards_stale_moved_after_route_commit() {
+        let mut tracker = RouteGenTracker::new();
+        assert!(tracker.admit_moved(0), "generation 0 is current initially");
+        assert!(tracker.admit_route(1), "route B commits at generation 1");
+        assert!(
+            !tracker.admit_moved(0),
+            "stale Ready::Moved(0) after route gen 1 must be discarded"
+        );
+        assert!(
+            tracker.admit_moved(1),
+            "Moved for committed generation 1 is accepted"
+        );
+        assert!(tracker.is_newer(2), "route C reaches generation 2");
+        // Route C is rejected before admission; current generation stays 1.
+        assert!(
+            tracker.admit_moved(1),
+            "rejected route C must leave current generation at 1"
+        );
+        assert!(
+            !tracker.admit_moved(2),
+            "rejected route C must not advance current generation"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stale_session_route_timeout_restore_cannot_clobber_newer_session() {
+        let (route_tx, mut route_rx) =
+            mpsc::unbounded_channel::<(Route, oneshot::Sender<Option<CaptureRoute>>)>();
+        let routes = Arc::new(Mutex::new(Vec::<Route>::new()));
+        let routes_in_backend = routes.clone();
+        let kept = std::cell::RefCell::new(Vec::<watch::Sender<Option<String>>>::new());
+        let commands =
+            custom_commands(
+                move |(ticket, operation, _permit): CaptureCommand| match operation {
+                    CaptureOperation::Route(route, reply) => {
+                        lock(&routes_in_backend).push(route.clone());
+                        if !route_reply_open(&ticket, &reply) {
+                            return;
+                        }
+                        if route
+                            == (Route::Mirror {
+                                name: Some("A".to_string()),
+                            })
+                        {
+                            let _ = route_tx.send((route, reply));
+                        } else {
+                            let id = match &route {
+                                Route::Mirror { name: Some(name) } => format!("capture-{name}"),
+                                Route::Mirror { name: None } => "capture-O".to_string(),
+                            };
+                            let (capture, sender) = fake_capture_route_named(&id);
+                            kept.borrow_mut().push(sender);
+                            let _ = reply.send(Some(capture));
+                        }
+                    }
+                    CaptureOperation::Active(_, reply) => {
+                        let _ = reply.send(false);
+                    }
+                    CaptureOperation::Inventory(reply) => {
+                        let _ = reply.send(Ok(vec![]));
+                    }
+                },
+            );
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let runtime = test_runtime(commands, Some(test_rig(reset)));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+
+        // Session A opens route A; backend holds the Route A reply.
+        let route_a_op = OpId(10);
+        runtime.open_route(
+            &tx,
+            route_a_op,
+            StateRoute::Mirror {
+                name: Some(EndpointText::new("A").expect("route A")),
+            },
+        );
+        let (_held_a_route, _held_a_reply) = route_rx.recv().await.expect("route A command");
+        assert_eq!(
+            lock(&routes).as_slice(),
+            &[Route::Mirror {
+                name: Some("A".to_string())
+            }]
+        );
+
+        // Session A releases while its route open is still in flight.
+        let session_a = OpId(11);
+        runtime.release_session_hardware(&tx, session_a, false);
+        runtime.await_in_flight_release().await;
+        match rx.recv().await.expect("release A event") {
+            CoordinatorInput::Desktop(DesktopEvent::AudioHardwareReleased { session_op }) => {
+                assert_eq!(session_op, session_a);
+            }
+            _other => panic!("expected AudioHardwareReleased for session A"),
+        }
+
+        // Session B attaches a fresh pump and opens route B successfully.
+        let control = runtime.active_control();
+        control.bump_generations();
+        let _ = control.bump_route_gen();
+        control.set_session_op(Some(OpId(12)));
+        let _rig_b = lock(&runtime.rig).take();
+        let (handle_b, mut pump_b_rx) = MediaPumpHandle::test_channel();
+        *lock(&runtime.pump) = Some(handle_b);
+        runtime.open_route(
+            &tx,
+            OpId(13),
+            StateRoute::Mirror {
+                name: Some(EndpointText::new("B").expect("route B")),
+            },
+        );
+        match rx.recv().await.expect("route B opened event") {
+            CoordinatorInput::Desktop(DesktopEvent::RouteOpened { op, result }) => {
+                assert_eq!(op, OpId(13));
+                assert_eq!(result, Ok(()), "session B route open succeeds");
+            }
+            _other => panic!("expected RouteOpened Ok for session B"),
+        }
+        let capture_b = match pump_b_rx.recv().await.expect("pump B route install") {
+            MediaPumpCmd::SetCaptureRoute(Some(capture)) => capture,
+            _other => panic!("expected SetCaptureRoute on pump B"),
+        };
+        assert_eq!(
+            (*capture_b.resolved.borrow()).as_deref(),
+            Some("capture-B"),
+            "pump B captures route B"
+        );
+        let resolved_b = runtime.resolved_watch().expect("resolved watch");
+        assert_eq!(
+            (*resolved_b.borrow()).as_deref(),
+            Some("capture-B"),
+            "resolved watch publishes route B"
+        );
+        assert_eq!(
+            *lock(&runtime.last_committed_route),
+            Route::Mirror {
+                name: Some("B".to_string())
+            }
+        );
+
+        // A's held route command reaches its 3 s deadline after B committed.
+        let routes_before_stale_timeout = lock(&routes).clone();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::resume();
+        match rx.recv().await.expect("route A timeout event") {
+            CoordinatorInput::Desktop(DesktopEvent::RouteOpened { op, result }) => {
+                assert_eq!(op, route_a_op);
+                assert_eq!(result, Err(Code::RouteConflict));
+            }
+            _other => panic!("expected RouteOpened conflict for session A"),
+        }
+        assert_eq!(
+            *lock(&routes),
+            routes_before_stale_timeout,
+            "stale session A timeout must not send another route command"
+        );
+        assert!(
+            matches!(pump_b_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "stale session A timeout must not replace pump B's capture"
+        );
+        let resolved_after = runtime.resolved_watch().expect("resolved watch");
+        assert_eq!(
+            (*resolved_after.borrow()).as_deref(),
+            Some("capture-B"),
+            "resolved watch must still point at route B"
+        );
+        assert_eq!(
+            *lock(&runtime.last_committed_route),
+            Route::Mirror {
+                name: Some("B".to_string())
+            },
+            "last_committed_route must remain route B"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn duplicate_force_release_does_not_invalidate_in_flight_deactivate() {
+        let (active_tx, mut active_rx) =
+            mpsc::unbounded_channel::<(CommandTicket, bool, oneshot::Sender<bool>)>();
+        let commands =
+            custom_commands(
+                move |(ticket, operation, _permit): CaptureCommand| match operation {
+                    CaptureOperation::Active(active, reply) => {
+                        if !ticket.is_cancelled() {
+                            let _ = active_tx.send((ticket, active, reply));
+                        }
+                    }
+                    CaptureOperation::Inventory(reply) => {
+                        let _ = reply.send(Ok(vec![]));
+                    }
+                    CaptureOperation::Route(_, reply) => {
+                        let _ = reply.send(None);
+                    }
+                },
+            );
+        let runtime = test_runtime(commands, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let session_op = OpId(9);
+        runtime.release_session_hardware(&tx, session_op, false);
+        let playback_gen = runtime.active_control().current_playback_gen();
+        runtime.release_session_hardware(&tx, session_op, true);
+        assert_eq!(
+            runtime.active_control().current_playback_gen(),
+            playback_gen,
+            "duplicate ForceReset must not bump playback_gen again"
+        );
+        let (ticket, active, reply) =
+            tokio::time::timeout(Duration::from_secs(5), active_rx.recv())
+                .await
+                .expect("in-flight deactivate must still be delivered")
+                .expect("Active(false) command");
+        assert!(!active, "release deactivates capture");
+        assert!(
+            !ticket.is_cancelled(),
+            "duplicate force release must not cancel in-flight Active(false)"
+        );
+        let mut seq = ActiveSequencer::new();
+        assert_eq!(
+            seq.admit(&ticket),
+            ActiveAdmit::Apply,
+            "Active(false) must not be superseded"
+        );
+        let _ = reply.send(false);
+        runtime.await_in_flight_release().await;
+        match rx.recv().await.expect("release event") {
+            CoordinatorInput::Desktop(DesktopEvent::AudioHardwareReleased { session_op: got }) => {
+                assert_eq!(got, session_op);
+            }
+            _other => panic!("expected AudioHardwareReleased"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn superseded_open_route_tracks_dirty_across_playback_and_clean_overwrite() {
+        type RouteRequest = (CommandTicket, oneshot::Sender<Option<CaptureRoute>>);
+        let make_commands = || {
+            let (route_tx, route_rx) = mpsc::unbounded_channel::<RouteRequest>();
+            let commands = custom_commands(move |(ticket, operation, _permit): CaptureCommand| {
+                if ticket.is_cancelled() {
+                    return;
+                }
+                match operation {
+                    CaptureOperation::Active(_, reply) => {
+                        let _ = reply.send(false);
+                    }
+                    CaptureOperation::Inventory(reply) => {
+                        let _ = reply.send(Ok(vec![]));
+                    }
+                    CaptureOperation::Route(_, reply) => {
+                        let _ = route_tx.send((ticket, reply));
+                    }
+                }
+            });
+            (commands, route_rx)
+        };
+
+        // Part A (P2-4a): a clean release restore supersedes an open
+        // route even before its reply arrives; the stale task stays quiet.
+        {
+            let (commands, mut route_rx) = make_commands();
+            let reset = Arc::new(TestAtomicBool::new(false));
+            let runtime = test_runtime(commands, Some(test_rig(reset)));
+            let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+            let op_a = OpId(10);
+            runtime.open_route(
+                &tx,
+                op_a,
+                StateRoute::Mirror {
+                    name: Some(EndpointText::new("A").expect("route A")),
+                },
+            );
+            let (ticket_a, reply_a) = route_rx.recv().await.expect("route A command");
+            assert_eq!(ticket_a.seq, 1);
+            let control = runtime.active_control();
+            assert!(
+                control.is_route_dirty(),
+                "route is dirty before any reply is handled"
+            );
+
+            runtime.release_session_hardware(&tx, OpId(11), false);
+            let (ticket_restore, reply_restore) =
+                route_rx.recv().await.expect("release restore command");
+            assert!(ticket_restore.seq > ticket_a.seq);
+            let (capture, _keep) = fake_capture_route_keep();
+            assert!(
+                reply_restore.send(Some(capture)).is_ok(),
+                "restore route reply"
+            );
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("release event in time")
+                .expect("coordinator event")
+            {
+                CoordinatorInput::Desktop(DesktopEvent::AudioHardwareReleased { session_op }) => {
+                    assert_eq!(session_op, OpId(11))
+                }
+                _other => panic!("expected AudioHardwareReleased"),
+            }
+            assert!(
+                !control.is_route_dirty(),
+                "clean restore supersedes the earlier unconfirmed route"
+            );
+
+            let (capture_a, _keep_a) = fake_capture_route_keep();
+            assert!(reply_a.send(Some(capture_a)).is_ok(), "stale route A reply");
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("route A event in time")
+                .expect("coordinator event")
+            {
+                CoordinatorInput::Desktop(DesktopEvent::RouteOpened {
+                    op,
+                    result: Err(Code::RouteConflict),
+                }) => assert_eq!(op, op_a),
+                _other => panic!("expected RouteOpened conflict for stale route A"),
+            }
+            assert!(
+                !control.is_route_dirty(),
+                "stale route task must not re-dirty the clean restore"
+            );
+        }
+
+        // Part B (P2-4b): playback start supersedes route A while the
+        // session is still attached; its sequence stays unconfirmed until
+        // a clean newer route installs.
+        {
+            let (commands, mut route_rx) = make_commands();
+            let reset = Arc::new(TestAtomicBool::new(false));
+            let runtime = test_runtime(commands, Some(test_rig(reset)));
+            let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+            let control = runtime.active_control();
+            control.set_session_op(Some(OpId(1)));
+            let op_a = OpId(20);
+            runtime.open_route(
+                &tx,
+                op_a,
+                StateRoute::Mirror {
+                    name: Some(EndpointText::new("A").expect("route A")),
+                },
+            );
+            let (ticket_a, reply_a) = route_rx.recv().await.expect("route A command");
+            assert_eq!(ticket_a.seq, 1);
+            assert!(control.is_route_dirty());
+
+            runtime.start_playback_stream(&tx, OpId(2), Epoch::new(1).expect("epoch"));
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("playback event in time")
+                .expect("coordinator event")
+            {
+                CoordinatorInput::Desktop(DesktopEvent::PlaybackStreamStarted {
+                    op,
+                    result: Err(Code::Busy),
+                }) => assert_eq!(op, OpId(2)),
+                _other => panic!("expected PlaybackStreamStarted Busy without pump"),
+            }
+
+            let (capture_a, _keep_a) = fake_capture_route_keep();
+            assert!(
+                reply_a.send(Some(capture_a)).is_ok(),
+                "superseded route A reply"
+            );
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("route A event in time")
+                .expect("coordinator event")
+            {
+                CoordinatorInput::Desktop(DesktopEvent::RouteOpened {
+                    op,
+                    result: Err(Code::RouteConflict),
+                }) => assert_eq!(op, op_a),
+                _other => panic!("expected RouteOpened conflict for superseded route A"),
+            }
+            assert!(
+                control.is_route_dirty(),
+                "superseded route stays dirty across playback while session is attached"
+            );
+
+            let op_b = OpId(21);
+            runtime.open_route(
+                &tx,
+                op_b,
+                StateRoute::Mirror {
+                    name: Some(EndpointText::new("B").expect("route B")),
+                },
+            );
+            let (ticket_b, reply_b) = route_rx.recv().await.expect("route B command");
+            assert_eq!(ticket_b.seq, 2);
+            let (capture_b, _keep_b) = fake_capture_route_keep();
+            assert!(reply_b.send(Some(capture_b)).is_ok(), "route B reply");
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("route B event in time")
+                .expect("coordinator event")
+            {
+                CoordinatorInput::Desktop(DesktopEvent::RouteOpened { op, result: Ok(()) }) => {
+                    assert_eq!(op, op_b)
+                }
+                _other => panic!("expected RouteOpened Ok for route B"),
+            }
+            assert!(
+                !control.is_route_dirty(),
+                "clean newer route install confirms all older routes"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shutdown_escalation_aborts_in_flight_dirty_restore_and_forces_non_forced_release() {
+        type RouteRequest = (CommandTicket, oneshot::Sender<Option<CaptureRoute>>);
+        let (route_tx, mut route_rx) = mpsc::unbounded_channel::<RouteRequest>();
+        let commands = custom_commands(move |(ticket, operation, _permit): CaptureCommand| {
+            if ticket.is_cancelled() {
+                return;
+            }
+            match operation {
+                CaptureOperation::Active(_, reply) => {
+                    let _ = reply.send(false);
+                }
+                CaptureOperation::Inventory(reply) => {
+                    let _ = reply.send(Ok(vec![]));
+                }
+                CaptureOperation::Route(_, reply) => {
+                    let _ = route_tx.send((ticket, reply));
+                }
+            }
+        });
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let runtime = test_runtime(commands, Some(test_rig(reset)));
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let control = runtime.active_control();
+        let route_gen = control.current_route_gen();
+        let opener = {
+            let control = control.clone();
+            tokio::spawn(async move {
+                control
+                    .route_command_if_gen(route_gen, Route::Mirror { name: None })
+                    .await
+            })
+        };
+        let (ticket_dirty, reply_dirty) = route_rx.recv().await.expect("dirty setup route command");
+        assert_eq!(ticket_dirty.seq, 1);
+        let (capture, _keep) = fake_capture_route_keep();
+        assert!(
+            reply_dirty.send(Some(capture)).is_ok(),
+            "dirty setup route reply"
+        );
+        match opener.await.expect("dirty setup task") {
+            RouteCommandOutcome::Replied {
+                seq,
+                capture: Some(_),
+            } => assert_eq!(seq, 1),
+            _other => panic!("expected Replied route for dirty setup"),
+        }
+        assert!(
+            control.is_route_dirty(),
+            "unconfirmed route must mark dirty"
+        );
+
+        runtime.release_session_hardware(&tx, OpId(9), false);
+        let (ticket_restore, _reply_restore) =
+            route_rx.recv().await.expect("dirty restore route command");
+        assert!(ticket_restore.seq > ticket_dirty.seq);
+        assert!(
+            !ticket_restore.is_cancelled(),
+            "restore is in flight before shutdown"
+        );
+
+        runtime.escalate_in_flight_release_for_shutdown();
+        match tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("release must not wait for the 3s restore timeout")
+            .expect("coordinator event")
+        {
+            CoordinatorInput::Desktop(DesktopEvent::AudioHardwareReleased { session_op }) => {
+                assert_eq!(session_op, OpId(9))
+            }
+            _other => panic!("expected AudioHardwareReleased"),
+        }
+        assert!(
+            ticket_restore.is_cancelled(),
+            "shutdown escalation must cancel the in-flight restore ticket"
+        );
+        runtime.await_in_flight_release().await;
+    }
+
+    #[tokio::test]
+    async fn network_drop_sets_backend_closed_before_engine_shutdown() {
+        let server = start_test_server("network-drop");
+        let backend_closed = server.backend_closed.clone();
+        let StartedServer { network, dir, .. } = server;
+        assert!(!backend_closed.load(Ordering::Acquire));
+        drop(network);
+        assert!(
+            backend_closed.load(Ordering::Acquire),
+            "dropping Network must mark the backend closed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

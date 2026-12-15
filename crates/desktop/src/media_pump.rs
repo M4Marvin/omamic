@@ -4,8 +4,8 @@
 //! reads or writes control frames, never owns session revisions or
 //! epochs beyond the stream configs it was told to start, and never
 //! touches persisted settings. Control-plane decisions stay in
-//! DesktopCore; the pump reports capture faults back as
-//! CoordinatorInput::CaptureFaulted and nothing else.
+//! DesktopCore; the pump reports typed faults back as
+//! CoordinatorInput::PumpFault and nothing else.
 use crate::audio::voice::Worker;
 use crate::coordinator::CoordinatorInput;
 use crate::log::warning;
@@ -17,12 +17,17 @@ use omamic_core::pcm::{self, PcmProducer};
 use omamic_core::protocol::{Config, FRAME, MAX_DATAGRAM, Stream};
 use omamic_core::transport::MediaSender;
 use omamic_core::wake::{Wake, WakeListener};
-use omamic_state::types::{Epoch, OpId};
+use omamic_state::types::{Code, Epoch, OpId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+/// Drops a heavy stream resource off the async runtime without joining it.
+fn drop_off_thread<T: Send + 'static>(value: T) {
+    drop(tokio::task::spawn_blocking(move || drop(value)));
+}
 
 /// Detach-drops a voice worker off the async runtime: dropping it inline
 /// would join its thread on a tokio worker.
@@ -60,8 +65,7 @@ fn push_mic_samples(ui: &UiState, mic: &mut PcmProducer, slice: &mut [f32]) -> u
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PumpFault {
     WakeListener,
-    MicReceiver,
-    PlaybackEncoder,
+    CaptureFault,
 }
 
 pub struct SessionAudioRig {
@@ -74,13 +78,21 @@ pub struct SessionAudioRig {
 
 pub enum MediaPumpCmd {
     StartMic {
+        r#gen: u64,
         epoch: Epoch,
+        reply: oneshot::Sender<Result<(), Code>>,
     },
-    StopMic,
+    StopMic {
+        r#gen: u64,
+    },
     StartPlayback {
+        r#gen: u64,
         epoch: Epoch,
+        reply: oneshot::Sender<Result<(), Code>>,
     },
-    StopPlayback,
+    StopPlayback {
+        r#gen: u64,
+    },
     InstallVoiceWorker {
         op: OpId,
         worker: Option<Box<Worker>>,
@@ -96,6 +108,8 @@ pub enum MediaPumpCmd {
 
 pub struct MediaPumpArgs {
     pub conn: quinn::Connection,
+    /// The lease session this pump belongs to; every fault carries it.
+    pub session_op: OpId,
     /// The session audio hardware, moved in by value.
     pub rig: SessionAudioRig,
     /// If the pump task aborts or panics before Shutdown, the Drop guard
@@ -114,15 +128,10 @@ pub struct MediaPumpHandle {
 impl MediaPumpHandle {
     pub fn spawn(args: MediaPumpArgs) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        // Construct synchronously so the rig-return Drop guard already
+        // owns the rig even if the task is aborted before its first poll.
+        let mut pump = Pump::new(args);
         let task = tokio::spawn(async move {
-            let wake_listener = match WakeListener::try_new(args.rig.wake.clone()) {
-                Ok(listener) => Some(listener),
-                Err(error) => {
-                    warning!("media pump wake listener unavailable: {error}");
-                    None
-                }
-            };
-            let mut pump = Pump::new(args, wake_listener);
             pump.run(&mut rx).await;
         });
         Self {
@@ -135,20 +144,8 @@ impl MediaPumpHandle {
         self.tx.send(cmd).is_ok()
     }
 
-    pub fn start_mic(&self, epoch: Epoch) -> bool {
-        self.send(MediaPumpCmd::StartMic { epoch })
-    }
-
-    pub fn stop_mic(&self) -> bool {
-        self.send(MediaPumpCmd::StopMic)
-    }
-
-    pub fn start_playback(&self, epoch: Epoch) -> bool {
-        self.send(MediaPumpCmd::StartPlayback { epoch })
-    }
-
-    pub fn stop_playback(&self) -> bool {
-        self.send(MediaPumpCmd::StopPlayback)
+    pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<MediaPumpCmd> {
+        self.tx.clone()
     }
 
     pub fn install_voice_worker(&self, op: OpId, worker: Option<Box<Worker>>) -> bool {
@@ -207,6 +204,14 @@ impl MediaPumpHandle {
     }
 }
 
+#[cfg(test)]
+impl MediaPumpHandle {
+    pub(crate) fn test_channel() -> (Self, mpsc::UnboundedReceiver<MediaPumpCmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx, task: None }, rx)
+    }
+}
+
 /// Decoded microphone audio not yet written to the ring:
 /// samples[offset..len].
 struct MicBlock {
@@ -239,15 +244,17 @@ struct Pump {
     mic: Option<PcmProducer>,
     demand: Option<rtrb::Consumer<Demand>>,
     wake: Option<Wake>,
-    wake_listener: Option<WakeListener>,
+    session_op: OpId,
     reset: Arc<AtomicBool>,
     rig_return: Option<mpsc::UnboundedSender<SessionAudioRig>>,
     ui: Arc<UiState>,
     events: mpsc::UnboundedSender<CoordinatorInput>,
     receiver: Option<Receiver>,
+    mic_gen: u64,
     voice: Option<Worker>,
     voice_op: Option<OpId>,
     encoder: Option<Encoder>,
+    playback_gen: u64,
     capture: Option<CaptureRoute>,
     sender: MediaSender,
     packet: [u8; MAX_DATAGRAM],
@@ -297,7 +304,7 @@ impl Pump {
         })
     }
 
-    fn new(args: MediaPumpArgs, wake_listener: Option<WakeListener>) -> Self {
+    fn new(args: MediaPumpArgs) -> Self {
         let last_muted = args.ui.is_muted();
         let SessionAudioRig {
             mic,
@@ -311,15 +318,17 @@ impl Pump {
             mic: Some(mic),
             demand: Some(demand),
             wake: Some(wake),
-            wake_listener,
+            session_op: args.session_op,
             reset,
             rig_return: Some(args.rig_return),
             ui: args.ui,
             events: args.events,
             receiver: None,
+            mic_gen: 0,
             voice: None,
             voice_op: None,
             encoder: None,
+            playback_gen: 0,
             capture,
             sender: MediaSender::default(),
             packet: [0; MAX_DATAGRAM],
@@ -335,10 +344,25 @@ impl Pump {
     }
 
     fn fault(&self, fault: PumpFault) {
-        let _ = self.events.send(CoordinatorInput::PumpFault(fault));
+        let _ = self.events.send(CoordinatorInput::PumpFault {
+            session_op: self.session_op,
+            fault,
+        });
     }
 
     async fn run(&mut self, rx: &mut mpsc::UnboundedReceiver<MediaPumpCmd>) {
+        let Some(wake) = self.wake.clone() else {
+            self.fault(PumpFault::WakeListener);
+            return;
+        };
+        let wake_listener = match WakeListener::try_new(wake) {
+            Ok(listener) => listener,
+            Err(error) => {
+                warning!("media pump wake listener unavailable: {error}");
+                self.fault(PumpFault::WakeListener);
+                return;
+            }
+        };
         loop {
             tokio::select! {
                 biased;
@@ -382,9 +406,7 @@ impl Pump {
                         }
                     }
                 }
-                ready = omamic_core::optional(
-                    self.wake_listener.as_ref().map(|listener| listener.wait()),
-                ) => {
+                ready = wake_listener.wait() => {
                     if ready.is_ok() {
                         self.audio_ready().await;
                     } else {
@@ -406,69 +428,129 @@ impl Pump {
 
     async fn command(&mut self, cmd: MediaPumpCmd) {
         match cmd {
-            MediaPumpCmd::StartMic { epoch } => {
-                self.last_demand_at = None;
-                self.mic_block.clear();
-                if let Some(voice) = &mut self.voice
-                    && let Err(error) = voice.reset()
-                {
-                    warning!("voice reset on mic start failed: {error}");
+            MediaPumpCmd::StartMic {
+                r#gen,
+                epoch,
+                reply,
+            } => {
+                if r#gen <= self.mic_gen {
+                    let _ = reply.send(Err(Code::Busy));
+                    return;
+                }
+                if reply.is_closed() {
+                    return;
                 }
                 let config = Config {
                     stream: Stream::Mic,
                     epoch: epoch.get(),
                 };
                 match tokio::task::spawn_blocking(move || Receiver::try_new(config)).await {
-                    Ok(Ok(receiver)) => self.receiver = Some(receiver),
+                    Ok(Ok(new_rx)) => {
+                        if reply.is_closed() {
+                            drop_off_thread(new_rx);
+                            return;
+                        }
+                        if reply.send(Ok(())).is_err() {
+                            drop_off_thread(new_rx);
+                            return;
+                        }
+                        // Commit only after the caller accepted ownership.
+                        self.mic_gen = r#gen;
+                        self.last_demand_at = None;
+                        self.mic_block.clear();
+                        if let Some(voice) = &mut self.voice
+                            && let Err(error) = voice.reset()
+                        {
+                            warning!("voice reset on mic start failed: {error}");
+                        }
+                        if let Some(old) = self.receiver.replace(new_rx) {
+                            drop_off_thread(old);
+                        }
+                        self.reset.store(true, Ordering::Release);
+                    }
                     Ok(Err(error)) => {
                         warning!("microphone receiver setup failed: {error}");
-                        self.receiver = None;
-                        self.fault(PumpFault::MicReceiver);
+                        let _ = reply.send(Err(Code::Busy));
                     }
                     Err(error) => {
                         warning!("microphone receiver task failed: {error}");
-                        self.receiver = None;
-                        self.fault(PumpFault::MicReceiver);
+                        let _ = reply.send(Err(Code::Busy));
                     }
                 }
-                self.reset.store(true, Ordering::Release);
             }
-            MediaPumpCmd::StopMic => {
-                self.receiver = None;
+            MediaPumpCmd::StopMic { r#gen } => {
+                if r#gen <= self.mic_gen {
+                    return;
+                }
+                self.mic_gen = r#gen;
+                if let Some(old) = self.receiver.take() {
+                    drop_off_thread(old);
+                }
                 self.mic_block.clear();
                 self.last_demand_at = None;
                 self.reset.store(true, Ordering::Release);
             }
-            MediaPumpCmd::StartPlayback { epoch } => {
-                self.captured_frames = 0;
+            MediaPumpCmd::StartPlayback {
+                r#gen,
+                epoch,
+                reply,
+            } => {
+                if r#gen <= self.playback_gen {
+                    let _ = reply.send(Err(Code::Busy));
+                    return;
+                }
+                if reply.is_closed() {
+                    return;
+                }
+                if self.capture.is_none() {
+                    warning!("playback start requested without a capture route");
+                    let _ = reply.send(Err(Code::RouteConflict));
+                    return;
+                }
                 let config = Config {
                     stream: Stream::Playback,
                     epoch: epoch.get(),
                 };
                 // Opus allocates native encoder state off the async runtime.
                 match tokio::task::spawn_blocking(move || Encoder::try_new(config)).await {
-                    Ok(Ok(encoder)) => {
-                        self.encoder = Some(encoder);
-                        // Drain queued capture samples immediately
-                        // instead of waiting for the next callback.
+                    Ok(Ok(new_enc)) => {
+                        if reply.is_closed() || self.capture.is_none() {
+                            drop_off_thread(new_enc);
+                            return;
+                        }
+                        if reply.send(Ok(())).is_err() {
+                            drop_off_thread(new_enc);
+                            return;
+                        }
+                        self.playback_gen = r#gen;
+                        self.captured_frames = 0;
+                        if let Some(old) = self.encoder.replace(new_enc) {
+                            drop_off_thread(old);
+                        }
                         if let Some(wake) = &self.wake {
+                            // Drain queued capture samples immediately
+                            // instead of waiting for the next callback.
                             wake.signal();
                         }
                     }
                     Ok(Err(error)) => {
                         warning!("playback encoder setup failed: {error}");
-                        self.encoder = None;
-                        self.fault(PumpFault::PlaybackEncoder);
+                        let _ = reply.send(Err(Code::Busy));
                     }
                     Err(error) => {
                         warning!("playback encoder task failed: {error}");
-                        self.encoder = None;
-                        self.fault(PumpFault::PlaybackEncoder);
+                        let _ = reply.send(Err(Code::Busy));
                     }
                 }
             }
-            MediaPumpCmd::StopPlayback => {
-                self.encoder = None;
+            MediaPumpCmd::StopPlayback { r#gen } => {
+                if r#gen <= self.playback_gen {
+                    return;
+                }
+                self.playback_gen = r#gen;
+                if let Some(old) = self.encoder.take() {
+                    drop_off_thread(old);
+                }
                 self.captured_frames = 0;
             }
             MediaPumpCmd::InstallVoiceWorker { op, worker } => {
@@ -501,12 +583,13 @@ impl Pump {
     }
 
     /// A faulted capture source or a closed resolved watch ends the route;
-    /// DesktopCore decides what happens to the streams from CaptureFaulted.
+    /// DesktopCore decides what happens to the streams from StreamFaulted.
     fn capture_faulted(&mut self) {
         warning!("capture route faulted; notifying the coordinator");
         self.capture = None;
         self.captured_frames = 0;
-        let _ = self.events.send(CoordinatorInput::CaptureFaulted);
+        self.encoder = None;
+        self.fault(PumpFault::CaptureFault);
     }
 
     fn datagram(&mut self, packet: &[u8]) {
@@ -749,6 +832,7 @@ mod tests {
     use super::*;
     use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
     use std::sync::atomic::AtomicBool as TestAtomicBool;
+    use tokio::sync::watch;
 
     fn identity() -> (Vec<u8>, Vec<u8>) {
         let generated =
@@ -822,6 +906,7 @@ mod tests {
         let (rig_return_tx, _rig_return_rx) = mpsc::unbounded_channel::<SessionAudioRig>();
         let handle = MediaPumpHandle::spawn(MediaPumpArgs {
             conn: server_conn,
+            session_op: OpId(1),
             rig: SessionAudioRig {
                 mic: mic_producer,
                 demand: demand_consumer,
@@ -863,5 +948,247 @@ mod tests {
             .await
             .expect("pump exits after ack")
             .expect("pump task");
+    }
+
+    async fn loopback_conn() -> quinn::Connection {
+        let (desktop_cert, desktop_key) = identity();
+        let (phone_cert, phone_key) = identity();
+        let server_config = server_v3(desktop_cert.clone(), desktop_key).expect("server config");
+        let server_ep = server_endpoint_v3(server_config, "127.0.0.1:0".parse().expect("addr"))
+            .expect("server endpoint");
+        let addr = server_ep.local_addr().expect("server addr");
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming");
+            tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .expect("server connect in time")
+                .expect("server connection")
+        });
+        let mut client_ep =
+            client_endpoint_v3("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+        client_ep.set_default_client_config(
+            client_v3(desktop_cert, phone_cert, phone_key).expect("client config"),
+        );
+        let _client = client_ep
+            .connect(addr, "omamic.local")
+            .expect("connecting")
+            .await
+            .expect("client connection");
+        server_task.await.expect("server task")
+    }
+
+    #[tokio::test]
+    async fn abort_before_first_poll_still_returns_session_audio_rig() {
+        let conn = loopback_conn().await;
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let (mic_producer, _mic_consumer) = pcm::channel();
+        let (_demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
+        let (rig_return_tx, mut rig_return_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut handle = MediaPumpHandle::spawn(MediaPumpArgs {
+            conn,
+            session_op: OpId(1),
+            rig: SessionAudioRig {
+                mic: mic_producer,
+                demand: demand_rx,
+                wake: Wake::try_new().expect("wake"),
+                reset: reset.clone(),
+                capture: None,
+            },
+            rig_return: rig_return_tx,
+            ui: UiState::new(true),
+            events: events_tx,
+        });
+        handle.abort();
+        let returned = tokio::time::timeout(Duration::from_secs(5), rig_return_rx.recv())
+            .await
+            .expect("rig return in time")
+            .expect("rig returned after abort");
+        assert!(Arc::ptr_eq(&returned.reset, &reset));
+    }
+
+    #[tokio::test]
+    async fn closed_reply_on_start_mic_and_playback_does_not_commit_stream() {
+        let conn = loopback_conn().await;
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let (mic_producer, _mic_consumer) = pcm::channel();
+        let (_demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
+        let (_producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (resolved_tx, resolved) = tokio::sync::watch::channel(Some("out".to_string()));
+        let capture = CaptureRoute {
+            samples,
+            fault: Arc::new(TestAtomicBool::new(false)),
+            resolved,
+        };
+        let (rig_return_tx, _rig_return_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut pump = Pump::new(MediaPumpArgs {
+            conn,
+            session_op: OpId(1),
+            rig: SessionAudioRig {
+                mic: mic_producer,
+                demand: demand_rx,
+                wake: Wake::try_new().expect("wake"),
+                reset: reset.clone(),
+                capture: Some(capture),
+            },
+            rig_return: rig_return_tx,
+            ui: UiState::new(true),
+            events: events_tx,
+        });
+        let epoch = Epoch::new(1).expect("epoch");
+        let (reply, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        pump.command(MediaPumpCmd::StartMic {
+            r#gen: 1,
+            epoch,
+            reply,
+        })
+        .await;
+        assert!(pump.receiver.is_none());
+        assert!(
+            !reset.load(Ordering::Acquire),
+            "closed StartMic reply must not set reset"
+        );
+        let (reply, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        pump.command(MediaPumpCmd::StartPlayback {
+            r#gen: 1,
+            epoch,
+            reply,
+        })
+        .await;
+        assert!(pump.encoder.is_none());
+        assert_eq!(pump.captured_frames, 0);
+        drop(resolved_tx);
+    }
+
+    fn test_capture() -> (CaptureRoute, watch::Sender<Option<String>>) {
+        let (_producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (resolved_tx, resolved) = watch::channel(Some("out".to_string()));
+        (
+            CaptureRoute {
+                samples,
+                fault: Arc::new(TestAtomicBool::new(false)),
+                resolved,
+            },
+            resolved_tx,
+        )
+    }
+
+    fn test_pump(conn: quinn::Connection, capture: CaptureRoute) -> Pump {
+        let reset = Arc::new(TestAtomicBool::new(false));
+        let (mic_producer, _mic_consumer) = pcm::channel();
+        let (_demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
+        let (rig_return_tx, _rig_return_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        Pump::new(MediaPumpArgs {
+            conn,
+            session_op: OpId(1),
+            rig: SessionAudioRig {
+                mic: mic_producer,
+                demand: demand_rx,
+                wake: Wake::try_new().expect("wake"),
+                reset,
+                capture: Some(capture),
+            },
+            rig_return: rig_return_tx,
+            ui: UiState::new(true),
+            events: events_tx,
+        })
+    }
+
+    #[tokio::test]
+    async fn stale_stop_generation_does_not_clear_newer_stream() {
+        let conn = loopback_conn().await;
+        let (capture, resolved_tx) = test_capture();
+        let mut pump = test_pump(conn, capture);
+        let epoch = Epoch::new(1).expect("epoch");
+        for generation in [1, 2] {
+            let (reply, reply_rx) = oneshot::channel();
+            pump.command(MediaPumpCmd::StartPlayback {
+                r#gen: generation,
+                epoch,
+                reply,
+            })
+            .await;
+            assert_eq!(
+                reply_rx.await.expect("start reply"),
+                Ok(()),
+                "generation {generation} start commits"
+            );
+        }
+        assert!(pump.encoder.is_some());
+        assert_eq!(pump.playback_gen, 2);
+        pump.command(MediaPumpCmd::StopPlayback { r#gen: 1 }).await;
+        assert!(
+            pump.encoder.is_some(),
+            "stale StopPlayback must not clear the newer encoder"
+        );
+        assert_eq!(pump.playback_gen, 2);
+        drop(resolved_tx);
+    }
+
+    #[tokio::test]
+    async fn closed_reply_on_restart_preserves_existing_stream() {
+        let conn = loopback_conn().await;
+        let (capture, resolved_tx) = test_capture();
+        let mut pump = test_pump(conn, capture);
+        let epoch = Epoch::new(1).expect("epoch");
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartMic {
+            r#gen: 1,
+            epoch,
+            reply,
+        })
+        .await;
+        assert_eq!(reply_rx.await.expect("mic start reply"), Ok(()));
+        assert!(pump.receiver.is_some());
+        assert_eq!(pump.mic_gen, 1);
+        pump.reset.store(false, Ordering::Release);
+        let (reply, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        pump.command(MediaPumpCmd::StartMic {
+            r#gen: 2,
+            epoch,
+            reply,
+        })
+        .await;
+        assert!(
+            pump.receiver.is_some(),
+            "closed mic restart reply must keep the existing receiver"
+        );
+        assert_eq!(pump.mic_gen, 1);
+        assert!(
+            !pump.reset.load(Ordering::Acquire),
+            "closed mic restart must not touch reset or stream state"
+        );
+
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartPlayback {
+            r#gen: 1,
+            epoch,
+            reply,
+        })
+        .await;
+        assert_eq!(reply_rx.await.expect("playback start reply"), Ok(()));
+        assert!(pump.encoder.is_some());
+        assert_eq!(pump.playback_gen, 1);
+        pump.captured_frames = 7;
+        let (reply, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        pump.command(MediaPumpCmd::StartPlayback {
+            r#gen: 2,
+            epoch,
+            reply,
+        })
+        .await;
+        assert!(
+            pump.encoder.is_some(),
+            "closed playback restart reply must keep the existing encoder"
+        );
+        assert_eq!(pump.playback_gen, 1);
+        assert_eq!(pump.captured_frames, 7);
+        drop(resolved_tx);
     }
 }

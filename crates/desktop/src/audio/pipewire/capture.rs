@@ -267,6 +267,18 @@ fn roundtrip(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> R
 pub struct Capture {
     _listener: pw::stream::StreamListener<rtrb::Producer<Captured>>,
     pub stream: pw::stream::StreamRc,
+    pending_watch: Option<Watched>,
+}
+
+impl Capture {
+    /// Installs the graph watch for this capture; call only after the
+    /// route reply has been accepted so a cancelled open never replaces
+    /// the active capture's watch.
+    pub fn commit_watch(&mut self, graph: &Graph) {
+        if let Some(watched) = self.pending_watch.take() {
+            graph.state.borrow_mut().watched = Some(watched);
+        }
+    }
 }
 
 impl Drop for Capture {
@@ -299,15 +311,16 @@ pub fn open(
     let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
     stream.connect(spa::utils::Direction::Input, None, flags, &mut [pod])?;
     let (resolved, output) = watch::channel(output);
-    graph.state.borrow_mut().watched = Some(Watched {
+    let pending_watch = Watched {
         target,
         fault: fault.clone(),
         wake,
         resolved,
-    });
+    };
     let capture = Capture {
         _listener: listener,
         stream,
+        pending_watch: Some(pending_watch),
     };
     let route = CaptureRoute {
         samples,

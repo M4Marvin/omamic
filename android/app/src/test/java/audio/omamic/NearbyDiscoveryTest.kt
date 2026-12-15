@@ -73,7 +73,7 @@ class NearbyDiscoveryTest {
     @Test
     fun a_computer_on_another_protocol_version_is_shown_as_needing_an_update() {
         discovery.start()
-        val later = info().apply { setAttribute("v", "3") }
+        val later = info().apply { setAttribute("v", "4") }
         listener().onServiceFound(later)
         drain()
         resolver(later).onServiceResolved(later)
@@ -103,6 +103,31 @@ class NearbyDiscoveryTest {
         drain()
         assertTrue(computers.isEmpty())
         discovery.stop()
+    }
+
+    @Test
+    fun nearbyDiscoveryStopDoesNotLoopWhenBackgrounded() {
+        var callbacks = 0
+        var visible = false
+        lateinit var looping: NearbyDiscovery
+        looping =
+            NearbyDiscovery(context, Handler(Looper.getMainLooper())) {
+                callbacks++
+                if (callbacks > 10) throw AssertionError("stop() looped discovery callbacks")
+                // Mirrors a backgrounded controller reacting to every update.
+                if (!visible) looping.stop()
+            }
+        looping.start()
+        val service = info()
+        listener().onServiceFound(service)
+        drain()
+        resolver(service).onServiceResolved(service)
+        drain()
+        // One computer update and one empty clear, then stop becomes idempotent.
+        assertEquals(2, callbacks)
+        looping.stop()
+        drain()
+        assertEquals(2, callbacks)
     }
 
     @Test

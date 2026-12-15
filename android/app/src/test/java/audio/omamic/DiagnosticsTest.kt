@@ -26,8 +26,7 @@ class DiagnosticsTest {
     fun theScreenFollowsThePhoneButTheCopiedReportIsEnglish() {
         val session = Snapshot(view())
         val shown = diagnosticText(diagnostics(spanish, UiStateInit(), session))
-        val copied =
-            diagnosticText(diagnostics(spanish.inEnglish(), UiStateInit(), session))
+        val copied = diagnosticText(diagnostics(spanish.inEnglish(), UiStateInit(), session))
         assertTrue(shown, shown.contains("Conexión"))
         assertTrue(copied, copied.contains("Connection\n  Status: Connected"))
     }

@@ -50,8 +50,7 @@ class NearbyUpdatesTest {
         val nsd =
             Shadow.extract<UpdatingNsdManager>(context.getSystemService(NsdManager::class.java))
         var computers = emptyList<NearbyComputer>()
-        val discovery =
-            NearbyDiscovery(context, Handler(Looper.getMainLooper())) { computers = it }
+        val discovery = NearbyDiscovery(context, Handler(Looper.getMainLooper())) { computers = it }
         val service =
             NsdServiceInfo().apply {
                 serviceName = "Studio"

@@ -1,6 +1,8 @@
 package audio.omamic
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsbRoutesTest {
@@ -21,8 +23,9 @@ class UsbRoutesTest {
     @Test
     fun subnet_match_rejects_unrelated_or_non_ipv4_endpoints() {
         val subnet = UsbSubnet(0xc0a82a81.toInt(), 24)
-        assertEquals(true, subnet.contains("192.168.42.2:47165"))
-        assertEquals(false, subnet.contains("192.168.43.2:47165"))
-        assertEquals(false, subnet.contains("[fe80::1]:47165"))
+        assertTrue(subnet.contains("192.168.42.2:47165"))
+        assertTrue(subnet.contains("192.168.42.2"))
+        assertFalse(subnet.contains("192.168.43.2:47165"))
+        assertFalse(subnet.contains("[fe80::1]:47165"))
     }
 }

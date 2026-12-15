@@ -10,16 +10,29 @@ use std::{sync::Arc, time::Duration};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub fn server_endpoint(
-    config: quinn::ServerConfig,
-    address: std::net::SocketAddr,
-) -> Result<quinn::Endpoint> {
-    endpoint(Some(config), address)
+/// Control-stream read classification: distinguishes a clean peer FIN at a
+/// record boundary from truncation mid-record and protocol/framing faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    /// Clean stream FIN at a record boundary (`filled == 0`).
+    Closed,
+    /// Stream FIN mid-record (`filled > 0`: truncated length prefix or payload).
+    Truncated,
+    /// Rate limit or framing error.
+    Protocol(&'static str),
 }
 
-pub fn client_endpoint(address: std::net::SocketAddr) -> Result<quinn::Endpoint> {
-    endpoint(None, address)
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("control closed"),
+            Self::Truncated => f.write_str("control truncated"),
+            Self::Protocol(reason) => f.write_str(reason),
+        }
+    }
 }
+
+impl std::error::Error for ControlError {}
 
 pub fn server_endpoint_v3(
     config: quinn::ServerConfig,
@@ -30,6 +43,31 @@ pub fn server_endpoint_v3(
 
 pub fn client_endpoint_v3(address: std::net::SocketAddr) -> Result<quinn::Endpoint> {
     endpoint(None, address)
+}
+
+/// A v3 client endpoint pinned to one desktop certificate (ALPN omamic/3).
+pub fn client_endpoint_v3_pinned(
+    address: std::net::SocketAddr,
+    desktop: Vec<u8>,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+) -> Result<quinn::Endpoint> {
+    let mut endpoint = client_endpoint_v3(address)?;
+    endpoint.set_default_client_config(client_v3(desktop, cert, key)?);
+    Ok(endpoint)
+}
+
+/// A v3 client endpoint accepting any single self-signed desktop certificate
+/// provisionally (ALPN omamic/3); the caller pins the exact certificate
+/// after the handshake before sending pairing secrets.
+pub fn client_endpoint_v3_provisional(
+    address: std::net::SocketAddr,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+) -> Result<quinn::Endpoint> {
+    let mut endpoint = client_endpoint_v3(address)?;
+    endpoint.set_default_client_config(provisional_client_v3(cert, key)?);
+    Ok(endpoint)
 }
 fn endpoint(
     server: Option<quinn::ServerConfig>,
@@ -220,15 +258,7 @@ impl ClientCertVerifier for PhoneVerifier {
     }
 }
 
-pub fn server(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ServerConfig> {
-    server_with_alpn(cert, key, ALPN)
-}
-
 pub fn server_v3(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ServerConfig> {
-    server_with_alpn(cert, key, omamic_state::wire::ALPN)
-}
-
-fn server_with_alpn(cert: Vec<u8>, key: Vec<u8>, alpn: &[u8]) -> Result<quinn::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(PhoneVerifier))
@@ -236,7 +266,7 @@ fn server_with_alpn(cert: Vec<u8>, key: Vec<u8>, alpn: &[u8]) -> Result<quinn::S
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
@@ -303,19 +333,7 @@ impl ServerCertVerifier for ProvisionalDesktopVerifier {
     }
 }
 
-pub fn provisional_client(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
-    provisional_client_with_alpn(cert, key, ALPN)
-}
-
 pub fn provisional_client_v3(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
-    provisional_client_with_alpn(cert, key, omamic_state::wire::ALPN)
-}
-
-fn provisional_client_with_alpn(
-    cert: Vec<u8>,
-    key: Vec<u8>,
-    alpn: &[u8],
-) -> Result<quinn::ClientConfig> {
     let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -324,7 +342,7 @@ fn provisional_client_with_alpn(
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    quic_client_with_alpn(tls, alpn)
+    quic_client_with_alpn(tls, ALPN)
 }
 
 /// Trusts exactly the pinned desktop certificate and nothing else. The bytes
@@ -372,20 +390,7 @@ impl ServerCertVerifier for PinnedDesktopVerifier {
     }
 }
 
-pub fn client(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
-    client_with_alpn(desktop, cert, key, ALPN)
-}
-
 pub fn client_v3(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
-    client_with_alpn(desktop, cert, key, omamic_state::wire::ALPN)
-}
-
-fn client_with_alpn(
-    desktop: Vec<u8>,
-    cert: Vec<u8>,
-    key: Vec<u8>,
-    alpn: &[u8],
-) -> Result<quinn::ClientConfig> {
     let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -394,7 +399,7 @@ fn client_with_alpn(
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    quic_client_with_alpn(tls, alpn)
+    quic_client_with_alpn(tls, ALPN)
 }
 
 fn quic_client_with_alpn(
@@ -474,7 +479,7 @@ impl Control {
     /// `MAX_CONTROL` are rejected locally before anything is written.
     pub async fn write_frame(&mut self, payload: &[u8]) -> Result<()> {
         if self.poisoned {
-            return Err("control stream poisoned".into());
+            return Err(Box::new(ControlError::Protocol("control stream poisoned")));
         }
         if payload.len() > MAX_CONTROL {
             return Err("control too large".into());
@@ -540,7 +545,7 @@ impl Control {
         first_byte: Option<tokio::time::Instant>,
     ) -> Result<Vec<u8>> {
         if self.poisoned {
-            return Err("control stream poisoned".into());
+            return Err(Box::new(ControlError::Protocol("control stream poisoned")));
         }
         // Preserve partial input across select! cancellation (read_exact would
         // otherwise lose partial framing when media/destination demand wins).
@@ -549,7 +554,7 @@ impl Control {
             u32::from_be_bytes(self.input[..4].try_into().expect("four-byte prefix")) as usize;
         if size == 0 || size > MAX_CONTROL {
             self.poison();
-            return Err("control length".into());
+            return Err(Box::new(ControlError::Protocol("control length")));
         }
         self.fill_to(size + 4, first_byte).await?;
         let payload = self.input[4..size + 4].to_vec();
@@ -590,8 +595,13 @@ impl Control {
                     return Err(error.into());
                 }
                 Ok(Ok(None)) => {
+                    let partial = self.filled > 0;
                     self.poison();
-                    return Err("control closed".into());
+                    return Err(Box::new(if partial {
+                        ControlError::Truncated
+                    } else {
+                        ControlError::Closed
+                    }));
                 }
                 Ok(Ok(Some(n))) => n,
             };
@@ -607,7 +617,7 @@ impl Control {
                 self.count += 1;
                 if self.count > 32 {
                     self.poison();
-                    return Err("control rate".into());
+                    return Err(Box::new(ControlError::Protocol("control rate")));
                 }
                 self.started = Some(now);
             }

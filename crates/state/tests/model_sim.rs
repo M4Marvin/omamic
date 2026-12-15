@@ -14,7 +14,7 @@ use omamic_state::registry::{PhoneRegistry, SavedDesktop};
 use omamic_state::trust::TrustStore;
 use omamic_state::types::{
     CertDer, CloseCode, Code, ConnId, DeviceId, DisplayName, Endpoint, EndpointList, EndpointText,
-    Epoch, Failure, Fingerprint, GainDb, Generation, MonoMs, OpId, PairToken, PersistedSettings,
+    Epoch, Failure, Fingerprint, Generation, MonoMs, OpId, PairToken, PersistedSettings,
     PlatformText, ReqId, Revision, Route, Stream, Suppression, SuppressionList, UnixSecs,
     VoiceRuntime, VoiceSettings,
 };
@@ -62,6 +62,19 @@ enum Action {
     },
     UserConnect {
         phone: usize,
+    },
+    UserDisconnect {
+        phone: usize,
+    },
+    UserCancelPair {
+        phone: usize,
+    },
+    AudioPathChange {
+        phone: usize,
+        input: i32,
+        source: i32,
+        output: i32,
+        raw_supported: bool,
     },
     UserSelect {
         phone: usize,
@@ -178,22 +191,24 @@ struct Sim {
     acked_persists: BTreeMap<OpId, PersistedSettings>,
     mic_worker_ops: BTreeSet<OpId>,
     last_revision: Revision,
-    initially_paired: Vec<bool>,
-    last_pairing_failure: Vec<Option<PairFinalOutcome>>,
-    pairing_failure_applies: Vec<bool>,
+    untrusted_pair_in_progress: Vec<bool>,
     open_connection_log: Vec<(usize, SocketAddr)>,
     open_audio_counts: Vec<usize>,
     last_connect_op: Vec<OpId>,
+    conn_connect_op: BTreeMap<ConnId, OpId>,
     prepare_ops: Vec<OpId>,
     fault_next_worker_failed: bool,
     drop_next_audio_opened: bool,
     drop_next_audio_closed: bool,
+    drop_next_pair_final: bool,
     partial_next_audio_open: bool,
     shadow_persisted: Option<PersistedSettings>,
     initial_persisted: PersistedSettings,
     hw_owner_session: Option<OpId>,
-    hw_owner_phone: Option<usize>,
+    hw_owner_conn: Option<ConnId>,
     phone_hw: Vec<HwShadow>,
+    real_phone_hw: Vec<HwShadow>,
+    pending_hw_open: BTreeMap<(usize, OpId), (bool, bool)>,
     last_blob: Vec<Option<Vec<u8>>>,
     persist_seqs: Vec<Vec<u64>>,
     wire_log: Vec<(usize, ClientMessage)>,
@@ -211,11 +226,12 @@ struct Sim {
     last_snap_version: Vec<u64>,
     last_generation: u64,
     close_codes_seen: BTreeSet<u32>,
+    desktop_close_codes_seen: BTreeSet<u32>,
     saw_audio_fault: bool,
     saw_settings_persist_err: bool,
     saw_trust_persist_err: bool,
     saw_handover_timeout: bool,
-    saw_pairing_abort: bool,
+    saw_pairing_decline_or_expire: bool,
     sim_mic_running: Option<Epoch>,
     sim_playback_running: Option<Epoch>,
 }
@@ -312,22 +328,24 @@ impl Sim {
             acked_persists: BTreeMap::new(),
             mic_worker_ops: BTreeSet::new(),
             last_revision: Revision(0),
-            initially_paired: paired.to_vec(),
-            last_pairing_failure: vec![None; phone_count],
-            pairing_failure_applies: vec![false; phone_count],
+            untrusted_pair_in_progress: vec![false; phone_count],
             open_connection_log: Vec::new(),
             open_audio_counts: vec![0; phone_count],
             last_connect_op: vec![OpId(0); phone_count],
+            conn_connect_op: BTreeMap::new(),
             prepare_ops: Vec::new(),
             fault_next_worker_failed: false,
             drop_next_audio_opened: false,
             drop_next_audio_closed: false,
+            drop_next_pair_final: false,
             partial_next_audio_open: false,
             shadow_persisted: None,
             initial_persisted: persisted,
             hw_owner_session: None,
-            hw_owner_phone: None,
+            hw_owner_conn: None,
             phone_hw: vec![HwShadow::default(); phone_count],
+            real_phone_hw: vec![HwShadow::default(); phone_count],
+            pending_hw_open: BTreeMap::new(),
             last_blob: vec![None; phone_count],
             persist_seqs: vec![Vec::new(); phone_count],
             wire_log: Vec::new(),
@@ -356,11 +374,12 @@ impl Sim {
             last_snap_version: vec![0; phone_count],
             last_generation: 0,
             close_codes_seen: BTreeSet::new(),
+            desktop_close_codes_seen: BTreeSet::new(),
             saw_audio_fault: false,
             saw_settings_persist_err: false,
             saw_trust_persist_err: false,
             saw_handover_timeout: false,
-            saw_pairing_abort: false,
+            saw_pairing_decline_or_expire: false,
             sim_mic_running: None,
             sim_playback_running: None,
         }
@@ -400,10 +419,15 @@ impl Sim {
                     PhoneEvent::Disconnected { conn, code },
                 ));
             } else {
+                let op = self
+                    .conn_connect_op
+                    .get(&conn)
+                    .copied()
+                    .unwrap_or(self.last_connect_op[phone]);
                 self.queue.push_back(Delivery::ToPhone(
                     phone,
                     PhoneEvent::ConnectionFailed {
-                        op: self.last_connect_op[phone],
+                        op,
                         failure: omamic_state::types::Failure::Cancelled,
                     },
                 ));
@@ -417,16 +441,20 @@ impl Sim {
         for effect in effects {
             match effect {
                 DesktopEffect::Send { conn, record } => {
-                    if let ServerRecord::Reply {
-                        message: ServerReply::Ownership(ownership),
-                        ..
-                    } = &record
-                        && ownership.owned_by_self()
-                        && let Some(&phone) = self.conn_phone.get(&conn)
-                    {
+                    let owned_by_self = match &record {
+                        ServerRecord::Reply {
+                            message: ServerReply::Ownership(ownership),
+                            ..
+                        } => ownership.owned_by_self(),
+                        ServerRecord::Push {
+                            message: ServerPush::Ownership(ownership),
+                        } => ownership.owned_by_self(),
+                        _ => false,
+                    };
+                    if owned_by_self {
                         assert_eq!(
-                            self.hw_owner_phone,
-                            Some(phone),
+                            self.hw_owner_conn,
+                            Some(conn),
                             "OwnedBySelf sent while deposed owner's hardware is unreleased"
                         );
                     }
@@ -441,6 +469,7 @@ impl Sim {
                     }
                 }
                 DesktopEffect::CloseConnection { conn, code } => {
+                    self.desktop_close_codes_seen.insert(code.wire_value());
                     self.desktop_closes.push((conn, code));
                     self.close_conn_both_sides(conn, code)
                 }
@@ -543,10 +572,6 @@ impl Sim {
                 }
                 DesktopEffect::ForceResetAudioHardware { session_op } => {
                     self.saw_handover_timeout = true;
-                    if self.hw_owner_session == Some(session_op) {
-                        self.hw_owner_session = None;
-                        self.hw_owner_phone = None;
-                    }
                     self.queue.push_back(Delivery::ToDesktop(
                         DesktopEvent::AudioHardwareReleased { session_op },
                     ));
@@ -598,9 +623,7 @@ impl Sim {
                     );
                     self.hw_owner_session = Some(session_op);
                     let snapshot = self.desktop.snapshot();
-                    self.hw_owner_phone = snapshot
-                        .lease_owner
-                        .and_then(|conn| self.conn_phone.get(&conn).copied());
+                    self.hw_owner_conn = snapshot.lease_owner;
                 }
                 DesktopEffect::ReleaseAudioHardware { session_op } => {
                     self.queue.push_back(Delivery::ToDesktop(
@@ -631,6 +654,7 @@ impl Sim {
                     self.last_connect_op[phone] = op;
                     let conn = self.alloc_conn();
                     self.conn_phone.insert(conn, phone);
+                    self.conn_connect_op.insert(conn, op);
                     self.queue
                         .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionOpened {
                             conn,
@@ -670,8 +694,12 @@ impl Sim {
                     } else {
                         want_mic
                     };
-                    self.phone_hw[phone].open_mic = has_mic;
-                    self.phone_hw[phone].open_playback = want_playback;
+                    self.pending_hw_open
+                        .insert((phone, op), (has_mic, want_playback));
+                    self.real_phone_hw[phone] = HwShadow {
+                        open_mic: has_mic,
+                        open_playback: want_playback,
+                    };
                     self.queue.push_back(Delivery::ToPhone(
                         phone,
                         PhoneEvent::AudioOpened {
@@ -682,7 +710,6 @@ impl Sim {
                     ));
                 }
                 PhoneEffect::CloseAudio { op } => {
-                    self.phone_hw[phone] = HwShadow::default();
                     self.queue
                         .push_back(Delivery::ToPhone(phone, PhoneEvent::AudioClosed { op }));
                 }
@@ -718,7 +745,7 @@ impl Sim {
                     DesktopEvent::AudioHardwareReleased { session_op } => {
                         if self.hw_owner_session == Some(*session_op) {
                             self.hw_owner_session = None;
-                            self.hw_owner_phone = None;
+                            self.hw_owner_conn = None;
                         }
                     }
                     DesktopEvent::MicWorkerReady { op } => {
@@ -760,6 +787,12 @@ impl Sim {
                     self.acked_persists.remove(&op);
                 }
                 self.process_desktop_effects(effects);
+                let trusted = self.desktop.snapshot().trusted_fingerprints;
+                for (index, cert) in self.phone_certs.iter().enumerate() {
+                    if trusted.contains(&cert.fingerprint()) {
+                        self.untrusted_pair_in_progress[index] = false;
+                    }
+                }
             }
             Delivery::ToPhone(phone, event) => {
                 // A Connected for a connection the simulator already closed
@@ -773,6 +806,26 @@ impl Sim {
                         if self.conn_phone.contains_key(conn)
                             && !self.closing_conns.contains(conn)
                 ) {
+                    return;
+                }
+                if matches!(event, PhoneEvent::AudioClosed { .. }) {
+                    // The actor executes the close before delivering AudioClosed;
+                    // even a dropped callback leaves the hardware closed.
+                    self.real_phone_hw[phone] = HwShadow::default();
+                }
+                if let PhoneEvent::RpcReply { record, .. } = &event
+                    && matches!(
+                        record,
+                        ServerRecord::Reply {
+                            message: ServerReply::PairFinal { .. },
+                            ..
+                        } | ServerRecord::Push {
+                            message: ServerPush::PairFinal { .. }
+                        }
+                    )
+                    && self.drop_next_pair_final
+                {
+                    self.drop_next_pair_final = false;
                     return;
                 }
                 match &event {
@@ -806,12 +859,25 @@ impl Sim {
                         ..
                     } => {
                         self.established.insert(*conn);
-                        self.last_pairing_failure[phone] = None;
                         let fingerprint = verified_cert.fingerprint();
                         self.verified[phone]
                             .entry(fingerprint)
                             .or_default()
                             .insert(*endpoint);
+                    }
+                    PhoneEvent::AudioOpened {
+                        op,
+                        has_mic,
+                        has_playback,
+                    } => {
+                        self.pending_hw_open.remove(&(phone, *op));
+                        self.phone_hw[phone] = HwShadow {
+                            open_mic: *has_mic,
+                            open_playback: *has_playback,
+                        };
+                    }
+                    PhoneEvent::AudioClosed { .. } => {
+                        self.phone_hw[phone] = HwShadow::default();
                     }
                     _ => {}
                 }
@@ -840,14 +906,18 @@ impl Sim {
         };
         if let Some(outcome) = outcome {
             if outcome == PairFinalOutcome::Committed {
-                self.last_pairing_failure[phone] = None;
+                self.untrusted_pair_in_progress[phone] = false;
                 self.verified[phone]
                     .entry(self.desktop_cert.fingerprint())
                     .or_default()
                     .insert(self.desktop_endpoint);
-            } else {
-                self.saw_pairing_abort = true;
-                self.last_pairing_failure[phone] = Some(outcome);
+            } else if matches!(
+                outcome,
+                PairFinalOutcome::Declined
+                    | PairFinalOutcome::Expired
+                    | PairFinalOutcome::Cancelled
+            ) {
+                self.saw_pairing_decline_or_expire = true;
             }
         }
     }
@@ -864,27 +934,39 @@ impl Sim {
         if self.queue.is_empty() {
             return false;
         }
-        // Random reordering is only across independent streams: deliveries
-        // for one connection (or one phone) stay FIFO, as on a real wire.
-        fn stream_key(delivery: &Delivery) -> Option<u64> {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        enum StreamKey {
+            DesktopConn(ConnId),
+            PhoneConn(usize, ConnId),
+            PhoneAudio(usize),
+            DesktopPersist,
+            DesktopHardware,
+        }
+        fn stream_key(delivery: &Delivery) -> Option<StreamKey> {
             match delivery {
                 Delivery::ToDesktop(event) => match event {
                     DesktopEvent::ConnectionOpened { conn, .. }
                     | DesktopEvent::ConnectionAuthenticated { conn }
                     | DesktopEvent::WireIn { conn, .. }
-                    | DesktopEvent::Disconnected { conn } => Some(conn.0),
+                    | DesktopEvent::Disconnected { conn } => Some(StreamKey::DesktopConn(*conn)),
+                    DesktopEvent::TrustPersisted { .. }
+                    | DesktopEvent::TrustTouchPersisted { .. }
+                    | DesktopEvent::SettingsPersisted { .. } => Some(StreamKey::DesktopPersist),
+                    DesktopEvent::AudioHardwareReleased { .. } => Some(StreamKey::DesktopHardware),
                     _ => None,
                 },
-                Delivery::ToPhone(phone, event) => {
-                    let conn = match event {
-                        PhoneEvent::Connected { conn, .. }
-                        | PhoneEvent::HandoffConnected { conn, .. }
-                        | PhoneEvent::Disconnected { conn, .. }
-                        | PhoneEvent::RpcReply { conn, .. } => Some(conn.0),
-                        _ => None,
-                    };
-                    conn.map_or_else(|| Some(1_000_000 + *phone as u64), Some)
-                }
+                Delivery::ToPhone(phone, event) => match event {
+                    PhoneEvent::Connected { conn, .. }
+                    | PhoneEvent::HandoffConnected { conn, .. }
+                    | PhoneEvent::Disconnected { conn, .. }
+                    | PhoneEvent::RpcReply { conn, .. } => {
+                        Some(StreamKey::PhoneConn(*phone, *conn))
+                    }
+                    PhoneEvent::AudioOpened { .. }
+                    | PhoneEvent::AudioOpenFailed { .. }
+                    | PhoneEvent::AudioClosed { .. } => Some(StreamKey::PhoneAudio(*phone)),
+                    _ => None,
+                },
             }
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -934,8 +1016,6 @@ impl Sim {
                         muted,
                         playback,
                         config: AudioRouteConfig {
-                            voice: VoiceSettings::default(),
-                            gain: GainDb::default(),
                             path: AudioPathPrefs::default(),
                         },
                     },
@@ -958,6 +1038,58 @@ impl Sim {
                 self.handled[phone] = true;
                 let now = self.now();
                 let fx = self.phones[phone].handle(now, PhoneEvent::UserConnect);
+                self.process_phone_effects(phone, fx);
+            }
+            Action::UserDisconnect { phone } => {
+                self.handled[phone] = true;
+                let now = self.now();
+                let fx = self.phones[phone].handle(now, PhoneEvent::UserDisconnect);
+                self.process_phone_effects(phone, fx);
+            }
+            Action::UserCancelPair { phone } => {
+                self.handled[phone] = true;
+                let now = self.now();
+                let fx = self.phones[phone].handle(now, PhoneEvent::UserCancelPair);
+                self.process_phone_effects(phone, fx);
+            }
+            Action::AudioPathChange {
+                phone,
+                input,
+                source,
+                output,
+                raw_supported,
+            } => {
+                self.handled[phone] = true;
+                let now = self.now();
+                let (mic, muted, playback, takeover) = match self.phones[phone].snapshot().intent {
+                    AudioIntent::Stopped => (true, false, false, None),
+                    AudioIntent::Active {
+                        directions,
+                        takeover,
+                        ..
+                    } => match directions {
+                        ActiveDirections::MicOnly { muted } => (true, muted, false, takeover),
+                        ActiveDirections::PlaybackOnly => (false, false, true, takeover),
+                        ActiveDirections::Duplex { muted } => (true, muted, true, takeover),
+                    },
+                };
+                let fx = self.phones[phone].handle(
+                    now,
+                    PhoneEvent::UserStart {
+                        takeover,
+                        mic,
+                        muted,
+                        playback,
+                        config: AudioRouteConfig {
+                            path: AudioPathPrefs {
+                                input,
+                                source,
+                                output,
+                                raw_supported,
+                            },
+                        },
+                    },
+                );
                 self.process_phone_effects(phone, fx);
             }
             Action::UserSelect { phone, fingerprint } => {
@@ -1050,8 +1182,7 @@ impl Sim {
                 // PairStart arriving mid-attempt is ignored by the phone
                 // and must not rewrite the in-flight attempt's tracking.
                 if matches!(self.phones[phone].snapshot().pairing, PairingView::Idle) {
-                    self.last_pairing_failure[phone] = None;
-                    self.pairing_failure_applies[phone] = !self
+                    self.untrusted_pair_in_progress[phone] = !self
                         .desktop
                         .snapshot()
                         .trusted_fingerprints
@@ -1064,7 +1195,7 @@ impl Sim {
                 }
                 self.event_trace.push(format!(
                     "pairstart p{phone} applies={} ever={} saved={}",
-                    self.pairing_failure_applies[phone],
+                    self.untrusted_pair_in_progress[phone],
                     self.desktop
                         .snapshot()
                         .trusted_fingerprints
@@ -1107,8 +1238,7 @@ impl Sim {
             }
             Action::PairStartTofu { phone } => {
                 if matches!(self.phones[phone].snapshot().pairing, PairingView::Idle) {
-                    self.last_pairing_failure[phone] = None;
-                    self.pairing_failure_applies[phone] = !self
+                    self.untrusted_pair_in_progress[phone] = !self
                         .desktop
                         .snapshot()
                         .trusted_fingerprints
@@ -1373,7 +1503,7 @@ impl Sim {
         assert!(snapshot.persisted.check_updates, "check_updates clobbered");
         assert!(snapshot.persisted.saved_trusted, "saved_trusted clobbered");
         if let Some(owner_conn) = snapshot.lease_owner {
-            let owner_phone = self
+            let _owner_phone = self
                 .conn_phone
                 .get(&owner_conn)
                 .copied()
@@ -1389,9 +1519,13 @@ impl Sim {
                     )
                 });
             assert_eq!(
-                self.hw_owner_phone,
-                Some(owner_phone),
+                self.hw_owner_conn,
+                Some(owner_conn),
                 "lease owner does not hold the audio hardware"
+            );
+            assert!(
+                self.hw_owner_session.is_some(),
+                "lease owner has no hardware session"
             );
         }
         for (index, phone) in self.phones.iter().enumerate() {
@@ -1407,7 +1541,7 @@ impl Sim {
             self.last_snap_version[index] = snap.version;
             if snap.mic == DirectionView::Running {
                 assert!(
-                    self.phone_hw[index].open_mic,
+                    self.real_phone_hw[index].open_mic,
                     "phone {index} mic Running without hardware mic"
                 );
                 // The phone's folded view can lag a desktop transition
@@ -1429,11 +1563,7 @@ impl Sim {
                         | ActiveDirections::Duplex { muted: true },
                     ..
                 } => {
-                    let owns_lease = snapshot
-                        .lease_owner
-                        .and_then(|owner| self.conn_phone.get(&owner))
-                        .copied()
-                        == Some(index);
+                    let owns_lease = snapshot.lease_owner == phone.active_conn();
                     if self.queue.is_empty() && owns_lease {
                         assert!(
                             snapshot.running.mic.is_none(),
@@ -1448,14 +1578,16 @@ impl Sim {
                     }
                 }
                 AudioIntent::Stopped => {
-                    assert!(
-                        !self.phone_hw[index].open_mic,
-                        "phone {index} stopped but hardware mic open"
-                    );
-                    assert!(
-                        !self.phone_hw[index].open_playback,
-                        "phone {index} stopped but hardware playback open"
-                    );
+                    if self.queue.is_empty() {
+                        assert!(
+                            !self.real_phone_hw[index].open_mic,
+                            "phone {index} stopped but hardware mic open"
+                        );
+                        assert!(
+                            !self.real_phone_hw[index].open_playback,
+                            "phone {index} stopped but hardware playback open"
+                        );
+                    }
                 }
                 AudioIntent::Active { .. } => {}
             }
@@ -1471,21 +1603,12 @@ impl Sim {
                         .cloned()
                         .collect::<Vec<_>>()
                 );
-                if !self.initially_paired[index]
-                    && self.pairing_failure_applies[index]
-                    && let Some(outcome) = self.last_pairing_failure[index]
-                    && outcome != PairFinalOutcome::Committed
-                {
+                if self.untrusted_pair_in_progress[index] {
                     assert!(
                         !snapshot
                             .trusted_fingerprints
                             .contains(&self.phone_certs[index].fingerprint()),
-                        "desktop still trusts declined phone {index} applies={} ever={} failure={:?} peers={:?} trace={:?}",
-                        self.pairing_failure_applies[index],
-                        snapshot
-                            .trusted_fingerprints
-                            .contains(&self.phone_certs[index].fingerprint()),
-                        self.last_pairing_failure[index],
+                        "desktop still trusts phone {index} after unfinished pairing peers={:?} trace={:?}",
                         snapshot.peers,
                         self.worker_trace
                             .iter()
@@ -1499,7 +1622,12 @@ impl Sim {
                             .saved
                             .iter()
                             .any(|saved| saved.fingerprint == self.desktop_fp()),
-                        "phone {index} saved desktop after failed pairing"
+                        "phone {index} saved desktop after unfinished pairing"
+                    );
+                    assert!(
+                        matches!(snap.pairing, PairingView::Idle),
+                        "phone {index} pairing not Idle after unfinished pairing: {:?}",
+                        snap.pairing
                     );
                 }
             }
@@ -1580,6 +1708,22 @@ impl Sim {
         }
         for (index, phone) in self.phones.iter().enumerate() {
             let snap = phone.snapshot();
+            if matches!(snap.intent, AudioIntent::Stopped) {
+                assert!(
+                    !self.real_phone_hw[index].open_mic,
+                    "at quiescence phone {index} stopped but hardware mic open"
+                );
+                assert!(
+                    !self.real_phone_hw[index].open_playback,
+                    "at quiescence phone {index} stopped but hardware playback open"
+                );
+            }
+            if snap.mic == DirectionView::Running {
+                assert!(
+                    self.real_phone_hw[index].open_mic,
+                    "at quiescence phone {index} mic Running without hardware mic"
+                );
+            }
             let seqs = &self.persist_seqs[index];
             assert!(
                 seqs.windows(2).all(|pair| pair[1] > pair[0]),
@@ -2183,32 +2327,98 @@ use proptest::prelude::*;
 
 #[derive(Clone, Debug)]
 enum FuzzAction {
-    Start { phone: usize },
-    Stop { phone: usize },
-    SetMuted { phone: usize, muted: bool },
-    Connect { phone: usize },
-    Select { phone: usize },
-    ForgetDesktop { phone: usize },
-    Discover { phone: usize, which: u8 },
-    ApplyVoice { phone: usize, deep: bool },
-    ApplyRoute { phone: usize },
-    Refresh { phone: usize },
-    Advance { ms: u64 },
-    Disconnect { phone: usize },
-    DesktopForget { which: u8 },
-    Pair { phone: usize },
-    PairConfirm { phone: usize, accepted: bool },
-    AudioFault { phone: usize, mic: bool },
-    DeviceChanged { phone: usize },
-    ConnFail { phone: usize },
-    HandoffFail { phone: usize },
-    DisconnectCode { phone: usize, kind: u8 },
+    Start {
+        phone: usize,
+    },
+    Stop {
+        phone: usize,
+    },
+    SetMuted {
+        phone: usize,
+        muted: bool,
+    },
+    Connect {
+        phone: usize,
+    },
+    UserDisconnect {
+        phone: usize,
+    },
+    UserCancelPair {
+        phone: usize,
+    },
+    AudioPathChange {
+        phone: usize,
+        input: i32,
+        source: i32,
+        output: i32,
+        raw_supported: bool,
+    },
+    Select {
+        phone: usize,
+    },
+    ForgetDesktop {
+        phone: usize,
+    },
+    Discover {
+        phone: usize,
+        which: u8,
+    },
+    ApplyVoice {
+        phone: usize,
+        deep: bool,
+    },
+    ApplyRoute {
+        phone: usize,
+    },
+    Refresh {
+        phone: usize,
+    },
+    Advance {
+        ms: u64,
+    },
+    Disconnect {
+        phone: usize,
+    },
+    DesktopForget {
+        which: u8,
+    },
+    Pair {
+        phone: usize,
+    },
+    PairStartTofu {
+        phone: usize,
+    },
+    PairConfirm {
+        phone: usize,
+        accepted: bool,
+    },
+    AudioFault {
+        phone: usize,
+        mic: bool,
+    },
+    DeviceChanged {
+        phone: usize,
+    },
+    ConnFail {
+        phone: usize,
+    },
+    HandoffFail {
+        phone: usize,
+    },
+    DisconnectCode {
+        phone: usize,
+        kind: u8,
+    },
     StorageFail,
     ForgetAll,
     QrClear,
-    Rtt { phone: usize },
+    Rtt {
+        phone: usize,
+    },
     Outputs,
-    MicAvail { available: bool },
+    MicAvail {
+        available: bool,
+    },
     VoiceRuntime,
     CaptureFault,
     PowerSuspend,
@@ -2233,6 +2443,17 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
         (phone_index(), any::<bool>())
             .prop_map(|(phone, muted)| FuzzAction::SetMuted { phone, muted }),
         phone_index().prop_map(|phone| FuzzAction::Connect { phone }),
+        phone_index().prop_map(|phone| FuzzAction::UserDisconnect { phone }),
+        phone_index().prop_map(|phone| FuzzAction::UserCancelPair { phone }),
+        (phone_index(), 0u8..2, 0u8..3, 0u8..2, any::<bool>()).prop_map(
+            |(phone, input, source, output, raw_supported)| FuzzAction::AudioPathChange {
+                phone,
+                input: input as i32,
+                source: [0, 6, 9][source as usize],
+                output: output as i32,
+                raw_supported,
+            },
+        ),
         phone_index().prop_map(|phone| FuzzAction::Select { phone }),
         phone_index().prop_map(|phone| FuzzAction::ForgetDesktop { phone }),
         (phone_index(), 0u8..2).prop_map(|(phone, which)| FuzzAction::Discover { phone, which }),
@@ -2245,6 +2466,7 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
         phone_index().prop_map(|phone| FuzzAction::Disconnect { phone }),
         (0u8..3).prop_map(|which| FuzzAction::DesktopForget { which }),
         Just(FuzzAction::Pair { phone: 2 }),
+        phone_index().prop_map(|phone| FuzzAction::PairStartTofu { phone }),
         any::<bool>().prop_map(|accepted| FuzzAction::PairConfirm { phone: 2, accepted }),
         (phone_index(), any::<bool>())
             .prop_map(|(phone, mic)| FuzzAction::AudioFault { phone, mic }),
@@ -2275,9 +2497,9 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
 fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
     match action {
         FuzzAction::Start { phone } => {
-            let takeover = match sim.rng_next() % 3 {
+            let takeover = match sim.rng_next() % 4 {
                 0 => None,
-                value => Some(Generation(value)),
+                _ => Some(sim.desktop.snapshot().generation),
             };
             let mic = !sim.rng_next().is_multiple_of(4);
             let muted = sim.rng_next().is_multiple_of(4);
@@ -2293,6 +2515,21 @@ fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
         FuzzAction::Stop { phone } => sim.act(Action::UserStop { phone }),
         FuzzAction::SetMuted { phone, muted } => sim.act(Action::UserSetMuted { phone, muted }),
         FuzzAction::Connect { phone } => sim.act(Action::UserConnect { phone }),
+        FuzzAction::UserDisconnect { phone } => sim.act(Action::UserDisconnect { phone }),
+        FuzzAction::UserCancelPair { phone } => sim.act(Action::UserCancelPair { phone }),
+        FuzzAction::AudioPathChange {
+            phone,
+            input,
+            source,
+            output,
+            raw_supported,
+        } => sim.act(Action::AudioPathChange {
+            phone,
+            input,
+            source,
+            output,
+            raw_supported,
+        }),
         FuzzAction::Select { phone } => {
             let fingerprint = sim.desktop_fp();
             sim.act(Action::UserSelect { phone, fingerprint });
@@ -2332,6 +2569,7 @@ fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
             sim.act(Action::DesktopForget { cert });
         }
         FuzzAction::Pair { phone } => sim.act(Action::PairStart { phone }),
+        FuzzAction::PairStartTofu { phone } => sim.act(Action::PairStartTofu { phone }),
         FuzzAction::PairConfirm { phone, accepted } => {
             sim.act(Action::PairConfirm { phone, accepted })
         }
@@ -3031,133 +3269,94 @@ fn apply_route_conflicts_while_playback_running_then_succeeds_after_stop() {
 }
 fn rng_fuzz_action(sim: &mut Sim) -> FuzzAction {
     let phone = (sim.rng_next() % 3) as usize;
-    match sim.rng_next() % 34 {
-        0 => FuzzAction::Start { phone },
-        1 => FuzzAction::Stop { phone },
-        2 => FuzzAction::Select { phone },
-        3 => FuzzAction::ForgetDesktop { phone },
-        4 => FuzzAction::Discover {
+    match sim.rng_next() % 125 {
+        0..=24 => FuzzAction::Start { phone },
+        25..=27 => FuzzAction::Stop { phone },
+        28..=30 => FuzzAction::SetMuted {
+            phone,
+            muted: sim.rng_next().is_multiple_of(2),
+        },
+        31..=40 => FuzzAction::Connect { phone },
+        41..=42 => FuzzAction::UserDisconnect { phone },
+        43 => FuzzAction::UserCancelPair { phone },
+        44..=47 => FuzzAction::AudioPathChange {
+            phone,
+            input: (sim.rng_next() % 2) as i32,
+            source: [0, 6, 9][(sim.rng_next() % 3) as usize],
+            output: (sim.rng_next() % 2) as i32,
+            raw_supported: sim.rng_next().is_multiple_of(2),
+        },
+        48 => FuzzAction::Select { phone },
+        49 => FuzzAction::ForgetDesktop { phone },
+        50 => FuzzAction::Discover {
             phone,
             which: (sim.rng_next() % 2) as u8,
         },
-        5 => FuzzAction::ApplyVoice {
+        51..=54 => FuzzAction::ApplyVoice {
             phone,
             deep: sim.rng_next().is_multiple_of(2),
         },
-        6 => FuzzAction::ApplyRoute { phone },
-        7 => FuzzAction::Refresh { phone },
-        8 => FuzzAction::Advance {
+        55 => FuzzAction::ApplyRoute { phone },
+        56 => FuzzAction::Refresh { phone },
+        57..=68 => FuzzAction::Advance {
             ms: [0, 500, 6_000, 61_000][(sim.rng_next() % 4) as usize],
         },
-        9 => FuzzAction::Disconnect { phone },
-        10 => FuzzAction::DesktopForget {
+        69..=70 => FuzzAction::Disconnect { phone },
+        71 => FuzzAction::DesktopForget {
             which: (sim.rng_next() % 3) as u8,
         },
-        11 => FuzzAction::Pair { phone: 2 },
-        12 => FuzzAction::PairConfirm {
+        72..=75 => FuzzAction::Pair { phone: 2 },
+        76 => FuzzAction::PairStartTofu { phone: 2 },
+        77..=80 => FuzzAction::PairConfirm {
             phone: 2,
             accepted: sim.rng_next().is_multiple_of(2),
         },
-        13 => FuzzAction::AudioFault {
+        81..=85 => FuzzAction::AudioFault {
             phone,
             mic: sim.rng_next().is_multiple_of(2),
         },
-        14 => FuzzAction::DeviceChanged { phone },
-        15 => FuzzAction::ConnFail { phone },
-        16 => FuzzAction::HandoffFail { phone },
-        17 => FuzzAction::DisconnectCode {
+        86 => FuzzAction::DeviceChanged { phone },
+        87 => FuzzAction::ConnFail { phone },
+        88 => FuzzAction::HandoffFail { phone },
+        89..=90 => FuzzAction::DisconnectCode {
             phone,
             kind: (sim.rng_next() % 5) as u8,
         },
-        18 => FuzzAction::StorageFail,
-        19 => FuzzAction::ForgetAll,
-        20 => FuzzAction::QrClear,
-        21 => FuzzAction::Rtt { phone },
-        22 => FuzzAction::Outputs,
-        23 => FuzzAction::MicAvail {
+        91 => FuzzAction::StorageFail,
+        92 => FuzzAction::ForgetAll,
+        93 => FuzzAction::QrClear,
+        94 => FuzzAction::Rtt { phone },
+        95 => FuzzAction::Outputs,
+        96 => FuzzAction::MicAvail {
             available: sim.rng_next().is_multiple_of(2),
         },
-        24 => FuzzAction::VoiceRuntime,
-        25 => FuzzAction::CaptureFault,
-        26 => FuzzAction::PowerSuspend,
-        27 => FuzzAction::PowerResume,
-        28 => FuzzAction::FaultSettings,
-        29 => FuzzAction::FaultTrust,
-        30 => FuzzAction::FaultWorker,
-        31 => FuzzAction::DropOpened,
-        32 => FuzzAction::DropClosed,
+        97 => FuzzAction::VoiceRuntime,
+        98 => FuzzAction::CaptureFault,
+        99 => FuzzAction::PowerSuspend,
+        100 => FuzzAction::PowerResume,
+        101..=104 => FuzzAction::FaultSettings,
+        105..=108 => FuzzAction::FaultTrust,
+        109 => FuzzAction::FaultWorker,
+        110 => FuzzAction::DropOpened,
+        111 => FuzzAction::DropClosed,
+        112 => FuzzAction::PartialOpen,
         _ => FuzzAction::PairDeclineToggle,
     }
 }
 
 #[test]
 fn coverage_counters_fire_across_seeded_runs() {
-    let mut seen_codes = BTreeSet::new();
+    let mut desktop_close_codes = BTreeSet::new();
     let mut audio_fault = false;
     let mut settings_err = false;
     let mut trust_err = false;
     let mut handover_timeout = false;
-    let mut pairing_abort = false;
+    let mut pairing_decline_or_expire = false;
     for seed in 1..=128u64 {
         let mut sim = Sim::new(3, &[true, true, false], 0);
         sim.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         sim.pair_tokens[2] = Some(PairToken::new("0123456789abcdef0123456789abcdef").unwrap());
-        sim.start_phone(0);
-        sim.act(Action::DisconnectCode {
-            phone: 0,
-            kind: (seed % 5) as u8,
-        });
-        sim.deliver_all();
-        sim.act(Action::AudioFault {
-            phone: 0,
-            mic: true,
-        });
-        sim.deliver_all();
-        sim.act(Action::UserStart {
-            phone: 0,
-            takeover: None,
-            mic: true,
-            muted: false,
-            playback: false,
-        });
-        sim.deliver_all();
-        sim.fault_next_settings = true;
-        sim.act(Action::ApplyVoice {
-            phone: 0,
-            voice: VoiceSettings {
-                suppression: Suppression::DeepFilterNet,
-                ..Default::default()
-            },
-        });
-        sim.deliver_all();
-        sim.fault_next_trust = true;
-        sim.act(Action::PairStart { phone: 2 });
-        sim.deliver_all();
-        sim.act(Action::UserStart {
-            phone: 0,
-            takeover: None,
-            mic: true,
-            muted: false,
-            playback: false,
-        });
-        sim.deliver_all();
-        let generation = sim.desktop.snapshot().generation;
-        sim.act(Action::UserStart {
-            phone: 1,
-            takeover: Some(generation),
-            mic: true,
-            muted: false,
-            playback: false,
-        });
-        sim.deliver_except(|d| {
-            matches!(
-                d,
-                Delivery::ToDesktop(DesktopEvent::AudioHardwareReleased { .. })
-            )
-        });
-        sim.act(Action::Advance { ms: 3_001 });
-        sim.deliver_all();
-        for _ in 0..16 {
+        for _ in 0..128 {
             let action = rng_fuzz_action(&mut sim);
             run_fuzz_action(&mut sim, action);
             for _ in 0..3 {
@@ -3168,29 +3367,87 @@ fn coverage_counters_fire_across_seeded_runs() {
         }
         sim.deliver_all();
         sim.quiescence_oracle();
-        seen_codes.extend(sim.close_codes_seen.iter().copied());
+        desktop_close_codes.extend(sim.desktop_close_codes_seen.iter().copied());
         audio_fault |= sim.saw_audio_fault;
         settings_err |= sim.saw_settings_persist_err;
         trust_err |= sim.saw_trust_persist_err;
         handover_timeout |= sim.saw_handover_timeout;
-        pairing_abort |= sim.saw_pairing_abort;
+        pairing_decline_or_expire |= sim.saw_pairing_decline_or_expire;
     }
-    for code in [
+    // DesktopCore only emits CloseConnection with these four codes; CloseCode::Failed is
+    // coordinator/transport-owned (stalled outbound queue or wire failure, covered by the
+    // coordinator stalled-outbound test), never a DesktopEffect::CloseConnection code.
+    let expected_core_codes: BTreeSet<u32> = [
+        CloseCode::Ended,
         CloseCode::Moved,
         CloseCode::Forgotten,
         CloseCode::Storage,
-        CloseCode::Failed,
-    ] {
-        assert!(
-            seen_codes.contains(&code.wire_value()),
-            "coverage: close code {code:?} never fired in 128 seeded runs"
-        );
-    }
+    ]
+    .into_iter()
+    .map(CloseCode::wire_value)
+    .collect();
+    assert_eq!(
+        desktop_close_codes, expected_core_codes,
+        "coverage: DesktopCore CloseConnection codes diverged from the four core codes"
+    );
+    assert!(
+        !desktop_close_codes.contains(&CloseCode::Failed.wire_value()),
+        "coverage: CloseCode::Failed is coordinator-owned, not a DesktopCore CloseConnection code"
+    );
     assert!(audio_fault, "coverage: AudioFault never fired");
     assert!(settings_err, "coverage: PersistSettings(Err) never fired");
     assert!(trust_err, "coverage: PersistTrust(Err) never fired");
     assert!(handover_timeout, "coverage: handover timeout never fired");
-    assert!(pairing_abort, "coverage: pairing abort never fired");
+    assert!(
+        pairing_decline_or_expire,
+        "coverage: pairing decline/expire/cancel never fired"
+    );
+}
+
+#[test]
+fn dropped_pair_final_before_close_still_clears_pairing_and_trusts_nothing() {
+    let mut sim = Sim::new(3, &[true, true, false], 0);
+    sim.act(Action::PairStart { phone: 2 });
+    for _ in 0..80 {
+        if matches!(
+            sim.phones[2].snapshot().pairing,
+            PairingView::Confirming { .. }
+        ) {
+            break;
+        }
+        assert!(sim.deliver_one(), "pairing queue drained before Confirming");
+    }
+    assert!(matches!(
+        sim.phones[2].snapshot().pairing,
+        PairingView::Confirming { .. }
+    ));
+    sim.drop_next_pair_final = true;
+    sim.act(Action::PairConfirm {
+        phone: 2,
+        accepted: false,
+    });
+    // Drop the PairFinal before the desktop's Ended disconnect arrives.
+    sim.deliver_except(|delivery| {
+        matches!(
+            delivery,
+            Delivery::ToPhone(2, PhoneEvent::Disconnected { .. })
+        )
+    });
+    assert!(
+        !sim.drop_next_pair_final,
+        "PairFinal must have been dropped"
+    );
+    sim.deliver_all();
+    assert_eq!(sim.phones[2].snapshot().pairing, PairingView::Idle);
+    assert!(sim.phones[2].snapshot().saved.is_empty());
+    assert!(
+        !sim.desktop
+            .snapshot()
+            .trusted_fingerprints
+            .contains(&sim.phone_certs[2].fingerprint()),
+        "desktop must trust nothing after a lost declined PairFinal"
+    );
+    sim.quiescence_oracle();
 }
 
 fn manual_pair_request(trust: PairTrust, verified_cert: CertDer) -> Vec<PhoneEffect> {
@@ -3240,8 +3497,6 @@ fn start_streaming(
             muted: false,
             playback: false,
             config: AudioRouteConfig {
-                voice: VoiceSettings::default(),
-                gain: GainDb::default(),
                 path: AudioPathPrefs::default(),
             },
         },
@@ -3819,8 +4074,6 @@ fn audio_open_failed_does_not_hot_loop_reopen() {
             muted: false,
             playback: false,
             config: AudioRouteConfig {
-                voice: VoiceSettings::default(),
-                gain: GainDb::default(),
                 path: AudioPathPrefs::default(),
             },
         },
@@ -3916,8 +4169,6 @@ fn audio_open_failed_does_not_hot_loop_reopen() {
             muted: false,
             playback: false,
             config: AudioRouteConfig {
-                voice: VoiceSettings::default(),
-                gain: GainDb::default(),
                 path: AudioPathPrefs::default(),
             },
         },
@@ -4720,8 +4971,6 @@ fn user_cancel_pair_aborts_any_pairing_phase_without_touching_live_session() {
                 muted: false,
                 playback: false,
                 config: AudioRouteConfig {
-                    voice: VoiceSettings::default(),
-                    gain: GainDb::default(),
                     path: AudioPathPrefs::default(),
                 },
             },

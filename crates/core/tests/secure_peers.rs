@@ -28,12 +28,12 @@ async fn phone_clock_drift_does_not_break_the_handshake() -> Result<()> {
     let cert = phone.self_signed(&key)?;
     let (cert, key) = (cert.der().to_vec(), key.serialize_der());
     let (desktop_cert, desktop_key) = identity();
-    let server = transport::server_endpoint(
-        transport::server(desktop_cert.clone(), desktop_key)?,
+    let server = transport::server_endpoint_v3(
+        transport::server_v3(desktop_cert.clone(), desktop_key)?,
         "127.0.0.1:0".parse()?,
     )?;
-    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(transport::client(desktop_cert, cert, key)?);
+    let mut client = transport::client_endpoint_v3("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client_v3(desktop_cert, cert, key)?);
     round_trip(server, &mut client).await
 }
 
@@ -47,12 +47,12 @@ async fn expired_pinned_desktop_does_not_break_the_handshake() -> Result<()> {
     let cert = desktop.self_signed(&key)?;
     let (desktop_cert, desktop_key) = (cert.der().to_vec(), key.serialize_der());
     let (phone, phone_key) = identity();
-    let server = transport::server_endpoint(
-        transport::server(desktop_cert.clone(), desktop_key)?,
+    let server = transport::server_endpoint_v3(
+        transport::server_v3(desktop_cert.clone(), desktop_key)?,
         "127.0.0.1:0".parse()?,
     )?;
-    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(transport::client(desktop_cert, phone, phone_key)?);
+    let mut client = transport::client_endpoint_v3("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client_v3(desktop_cert, phone, phone_key)?);
     round_trip(server, &mut client).await
 }
 
@@ -97,12 +97,12 @@ async fn round_trip(server: quinn::Endpoint, client: &mut quinn::Endpoint) -> Re
 async fn callback_burst_yields_to_transport_without_dropping_frames() -> Result<()> {
     let (cert, key) = identity();
     let (phone, phone_key) = identity();
-    let server = transport::server_endpoint(
-        transport::server(cert.clone(), key)?,
+    let server = transport::server_endpoint_v3(
+        transport::server_v3(cert.clone(), key)?,
         "127.0.0.1:0".parse()?,
     )?;
-    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(transport::client(cert, phone, phone_key)?);
+    let mut client = transport::client_endpoint_v3("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client_v3(cert, phone, phone_key)?);
     let (incoming, outgoing) = tokio::join!(
         async { server.accept().await.unwrap().await },
         client.connect(server.local_addr()?, "omamic.local")?,
@@ -158,12 +158,12 @@ async fn control_pair() -> Result<(
 )> {
     let (cert, key) = identity();
     let (phone, phone_key) = identity();
-    let server = transport::server_endpoint(
-        transport::server(cert.clone(), key)?,
+    let server = transport::server_endpoint_v3(
+        transport::server_v3(cert.clone(), key)?,
         "127.0.0.1:0".parse()?,
     )?;
-    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(transport::client(cert, phone, phone_key)?);
+    let mut client = transport::client_endpoint_v3("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(transport::client_v3(cert, phone, phone_key)?);
     let addr = server.local_addr()?;
     let (incoming, outgoing) = tokio::join!(
         async { server.accept().await.unwrap().await },
@@ -444,8 +444,8 @@ fn listen(
 }
 
 fn phone_client(desktop: &[u8], phone: Vec<u8>, key: Vec<u8>) -> Result<quinn::Endpoint> {
-    let mut endpoint = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    endpoint.set_default_client_config(transport::client(desktop.to_vec(), phone, key)?);
+    let mut endpoint = transport::client_endpoint_v3("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(transport::client_v3(desktop.to_vec(), phone, key)?);
     Ok(endpoint)
 }
 
@@ -488,8 +488,8 @@ async fn exercise() -> Result<()> {
     let trust = Arc::new(RwLock::new(
         Trust::default().approve(&phone, "Phone", 0, None).unwrap(),
     ));
-    let server = transport::server_endpoint(
-        transport::server(cert.clone(), key)?,
+    let server = transport::server_endpoint_v3(
+        transport::server_v3(cert.clone(), key)?,
         "127.0.0.1:0".parse()?,
     )?;
     let addr = server.local_addr()?;
@@ -602,4 +602,57 @@ async fn serve(
             }
         }
     }
+}
+
+#[test]
+fn protocol_alpn_is_the_wire_alpn() {
+    assert_eq!(omamic_core::protocol::ALPN, omamic_state::wire::ALPN);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_clean_fin_at_record_boundary_is_closed() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.write_frame(b"ok").await?;
+    client.send.finish()?;
+    let mut server = Control::new(server_accept.await??);
+    assert_eq!(server.read_frame().await?, b"ok");
+    let error = server.read_frame().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<transport::ControlError>(),
+        Some(&transport::ControlError::Closed)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_truncated_prefix_is_truncated_not_closed() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    client.send.write_all(&[0u8, 0]).await?;
+    client.send.finish()?;
+    let mut server = Control::new(server_accept.await??);
+    let error = server.read_frame().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<transport::ControlError>(),
+        Some(&transport::ControlError::Truncated)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_truncated_payload_is_truncated_not_closed() -> Result<()> {
+    let ((_client_connection, mut client), (_server_connection, server_accept)) =
+        control_pair().await?;
+    let mut bytes = 10u32.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+    client.send.write_all(&bytes).await?;
+    client.send.finish()?;
+    let mut server = Control::new(server_accept.await??);
+    let error = server.read_frame().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<transport::ControlError>(),
+        Some(&transport::ControlError::Truncated)
+    );
+    Ok(())
 }

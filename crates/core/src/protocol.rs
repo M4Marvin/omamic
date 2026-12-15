@@ -4,8 +4,8 @@ use std::num::NonZeroU32;
 pub mod types;
 pub use types::*;
 
-pub const VERSION: u8 = 2;
-pub const ALPN: &[u8] = b"omamic/2";
+pub const VERSION: u8 = 3;
+pub const ALPN: &[u8] = omamic_state::wire::ALPN;
 pub const PORT: u16 = omamic_state::wire::DEFAULT_PORT;
 pub const HEADER: usize = omamic_state::wire::HEADER;
 pub const MAX_DATAGRAM: usize = omamic_state::wire::MAX_DATAGRAM;
@@ -142,7 +142,7 @@ impl Header {
     }
 }
 
-/// Wire schema: `{"version":2,"request_id":7,"message":{"type":"Start",
+/// Wire schema: `{"version":3,"request_id":7,"message":{"type":"Start",
 /// "payload":{"stream":"mic","epoch":1}}}`. Media is always 48 kHz in
 /// 480-frame Opus packets, mono mic and stereo playback. Status acknowledges
 /// the exact applied Start configuration. A trusted phone opens with GetState.
@@ -551,16 +551,16 @@ mod tests {
     #[test]
     fn unknown_fields_are_skipped_at_every_level() {
         for json in [
-            r#"{"version":2,"request_id":1,"message":{"type":"GetState","payload":{}},"extra":0}"#,
-            r#"{"version":2,"request_id":1,"message":{"type":"GetState","payload":{},"extra":0}}"#,
-            r#"{"version":2,"request_id":1,"message":{"type":"Stop","payload":{"stream":"mic","extra":0}}}"#,
-            r#"{"version":2,"request_id":1,"message":{"type":"Start","payload":{"stream":"mic","epoch":1,"extra":0}}}"#,
-            r#"{"version":2,"request_id":1,"message":{"type":"ApplyVoice","payload":{"expected_revision":1,"voice":{"level":"max","extra":{"nested":[1,2]}}}}}"#,
+            r#"{"version":3,"request_id":1,"message":{"type":"GetState","payload":{}},"extra":0}"#,
+            r#"{"version":3,"request_id":1,"message":{"type":"GetState","payload":{},"extra":0}}"#,
+            r#"{"version":3,"request_id":1,"message":{"type":"Stop","payload":{"stream":"mic","extra":0}}}"#,
+            r#"{"version":3,"request_id":1,"message":{"type":"Start","payload":{"stream":"mic","epoch":1,"extra":0}}}"#,
+            r#"{"version":3,"request_id":1,"message":{"type":"ApplyVoice","payload":{"expected_revision":1,"voice":{"level":"max","extra":{"nested":[1,2]}}}}}"#,
         ] {
             assert!(Record::decode(json.as_bytes()).is_ok(), "{json}");
         }
         let oversized = format!(
-            r#"{{"version":2,"request_id":1,"message":{{"type":"GetState","payload":{{}}}},"extra":"{}"}}"#,
+            r#"{{"version":3,"request_id":1,"message":{{"type":"GetState","payload":{{}}}},"extra":"{}"}}"#,
             "x".repeat(MAX_CONTROL)
         );
         assert!(Record::decode(oversized.as_bytes()).is_err());
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn pair_request_deserializes_without_token_for_v1_compat() {
         let json = format!(
-            r#"{{"version":2,"request_id":1,"message":{{"type":"PairRequest","payload":{{"id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"Phone","commitment":[{}]}}}}}}"#,
+            r#"{{"version":3,"request_id":1,"message":{{"type":"PairRequest","payload":{{"id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"Phone","commitment":[{}]}}}}}}"#,
             vec!["0"; 32].join(",")
         );
         let record = Record::decode(json.as_bytes()).unwrap();
@@ -604,7 +604,7 @@ mod tests {
     fn pairing_names_are_short_and_printable() {
         let request = |name: &str| {
             format!(
-                r#"{{"version":2,"request_id":1,"message":{{"type":"PairRequest","payload":{{"id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":{},"commitment":[{}]}}}}}}"#,
+                r#"{{"version":3,"request_id":1,"message":{{"type":"PairRequest","payload":{{"id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":{},"commitment":[{}]}}}}}}"#,
                 serde_json::to_string(name).unwrap(),
                 vec!["0"; 32].join(",")
             )
@@ -640,7 +640,7 @@ mod tests {
             },
         );
         let wire = record.encode().unwrap();
-        assert_eq!(&wire[4..], br#"{"version":2,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"mic_available":true,"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
+        assert_eq!(&wire[4..], br#"{"version":3,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"mic_available":true,"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
         assert!(Record::decode(&wire[4..]).is_ok());
         let mut oversized: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
         oversized["message"]["payload"]["desktop"]["endpoints"] = serde_json::json!(vec![
@@ -712,7 +712,7 @@ mod tests {
             },
         );
         let wire = record.encode().unwrap();
-        assert_eq!(&wire[4..], br#"{"version":2,"request_id":4,"message":{"type":"ApplySettings","payload":{"expected_revision":3,"route":{"Mirror":{"name":"alsa_output.usb"}}}}}"#);
+        assert_eq!(&wire[4..], br#"{"version":3,"request_id":4,"message":{"type":"ApplySettings","payload":{"expected_revision":3,"route":{"Mirror":{"name":"alsa_output.usb"}}}}}"#);
         assert!(Record::decode(&wire[4..]).is_ok());
     }
     #[test]
@@ -724,12 +724,12 @@ mod tests {
         let wire = Record::new(2, Message::Start(config)).encode().unwrap();
         assert_eq!(
             &wire[4..],
-            br#"{"version":2,"request_id":2,"message":{"type":"Start","payload":{"stream":"playback","epoch":3}}}"#
+            br#"{"version":3,"request_id":2,"message":{"type":"Start","payload":{"stream":"playback","epoch":3}}}"#
         );
         for invalid in [
-            br#"{"version":2,"request_id":2,"message":{"type":"Start","payload":{"stream":2,"epoch":3}}}"#
+            br#"{"version":3,"request_id":2,"message":{"type":"Start","payload":{"stream":2,"epoch":3}}}"#
                 .as_slice(),
-            br#"{"version":2,"request_id":2,"message":{"type":"Start","payload":{"stream":"mic","epoch":0}}}"#,
+            br#"{"version":3,"request_id":2,"message":{"type":"Start","payload":{"stream":"mic","epoch":0}}}"#,
         ] {
             assert!(Record::decode(invalid).is_err());
         }
@@ -739,12 +739,12 @@ mod tests {
         let record = Record::new(7, Message::GetState {});
         assert_eq!(
             &record.encode().unwrap()[4..],
-            br#"{"version":2,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
+            br#"{"version":3,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
         );
         assert!(Record::decode(&vec![b' '; MAX_CONTROL + 1]).is_err());
         assert!(
             Record::decode(
-                br#"{"version":3,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
+                br#"{"version":2,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
             )
             .is_err()
         );
@@ -761,10 +761,14 @@ mod tests {
         }
         .write(&mut packet)
         .unwrap();
+        assert_eq!(packet[0], 3);
         assert_eq!(
             Header::parse(&packet, config, 1100).unwrap().0.sequence,
             u32::MAX
         );
+        packet[0] = 2;
+        assert!(Header::parse(&packet, config, 1100).is_err());
+        packet[0] = 3;
         packet[1] = FLAG_KNOWN + 1;
         assert!(Header::parse(&packet, config, 1100).is_err());
         packet[1] = FLAG_REDUNDANT;

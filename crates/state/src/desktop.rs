@@ -687,6 +687,10 @@ impl DesktopCore {
         }
     }
 
+    pub fn trust(&self) -> &TrustStore {
+        &self.trust
+    }
+
     pub fn next_deadline(&self) -> Option<MonoMs> {
         let slot_deadline = match &self.slot {
             PairingSlot::Idle => None,
@@ -815,6 +819,10 @@ impl DesktopCore {
             PairingSlot::AwaitingConfirm { pending, .. }
             | PairingSlot::AwaitingConfirmHuman { pending, .. } => (pending, None, false),
         };
+        let is_session_conn = self
+            .connections
+            .get(&pending.conn)
+            .is_some_and(|info| info.used_for_session);
         if was_approval {
             fx.push(DesktopEffect::CancelHumanApproval { op: pending.op });
         }
@@ -835,10 +843,12 @@ impl DesktopCore {
                             outcome,
                         },
                     );
-                    fx.push(DesktopEffect::CloseConnection {
-                        conn: pending.conn,
-                        code: CloseCode::Ended,
-                    });
+                    if !is_session_conn {
+                        fx.push(DesktopEffect::CloseConnection {
+                            conn: pending.conn,
+                            code: CloseCode::Ended,
+                        });
+                    }
                 }
                 None => {
                     fx.push(DesktopEffect::Send {
@@ -850,14 +860,16 @@ impl DesktopCore {
                             },
                         },
                     });
-                    fx.push(DesktopEffect::CloseConnection {
-                        conn: pending.conn,
-                        code: CloseCode::Ended,
-                    });
+                    if !is_session_conn {
+                        fx.push(DesktopEffect::CloseConnection {
+                            conn: pending.conn,
+                            code: CloseCode::Ended,
+                        });
+                    }
                 }
             }
         }
-        if outcome.is_some() {
+        if outcome.is_some() && !is_session_conn {
             self.connections.remove(&pending.conn);
             self.peers.remove(&pending.conn);
         }
@@ -1951,7 +1963,20 @@ impl DesktopCore {
                 .take()
                 .expect("pending trust commit matched above");
             if result.is_ok() && commit.trust_gen == self.trust_gen {
-                self.trust = commit.next_trust;
+                let mut merged = commit.next_trust;
+                for existing in self.trust.phones() {
+                    let fp = existing.fingerprint();
+                    if let Some(updated) = merged
+                        .phones()
+                        .iter()
+                        .find(|phone| phone.fingerprint() == fp)
+                        && existing.last_seen().0 > updated.last_seen().0
+                        && let Some(next) = merged.set_last_seen(&fp, existing.last_seen())
+                    {
+                        merged = next;
+                    }
+                }
+                self.trust = merged;
                 self.trust_gen = self.trust_gen.saturating_add(1);
                 if let Some((conn, req, id, cert, name)) = commit.reply_target
                     && self.connections.contains_key(&conn)

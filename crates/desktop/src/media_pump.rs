@@ -187,6 +187,12 @@ impl MediaPumpHandle {
         }
     }
 
+    /// A cloneable handle that can abort the pump task even after the handle
+    /// itself has moved into a consume-on-shutdown future.
+    pub fn abort_handle(&self) -> Option<tokio::task::AbortHandle> {
+        self.task.as_ref().map(|task| task.abort_handle())
+    }
+
     pub async fn shutdown(mut self) -> Option<SessionAudioRig> {
         let (ack, rx) = oneshot::channel();
         let rig = if self.send(MediaPumpCmd::Shutdown { ack }) {

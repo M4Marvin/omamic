@@ -280,6 +280,12 @@ struct LiveCoordinatorRuntime {
     ui: Arc<UiState>,
     resume_tx: watch::Sender<u64>,
     discovery_tx: watch::Sender<u64>,
+    active_release: Arc<Mutex<Option<ActiveRelease>>>,
+}
+
+struct ActiveRelease {
+    session_op: OpId,
+    force_tx: watch::Sender<bool>,
 }
 
 fn retire_worker_blocking(worker: crate::audio::voice::Worker) {
@@ -347,6 +353,7 @@ struct ReleaseParts {
     installed_worker: Arc<Mutex<Option<OpId>>>,
     playback_active: Arc<AtomicBool>,
     fatal_tx: watch::Sender<u64>,
+    active_release: Arc<Mutex<Option<ActiveRelease>>>,
 }
 
 impl ReleaseParts {
@@ -367,6 +374,7 @@ impl ReleaseParts {
             installed_worker: runtime.installed_worker.clone(),
             playback_active: runtime.playback_active.clone(),
             fatal_tx: runtime.fatal_tx.clone(),
+            active_release: runtime.active_release.clone(),
         }
     }
 }
@@ -375,7 +383,7 @@ async fn release_inner(
     parts: ReleaseParts,
     tx: mpsc::UnboundedSender<CoordinatorInput>,
     session_op: OpId,
-    force: bool,
+    mut force_rx: watch::Receiver<bool>,
 ) {
     let _ = lock(&parts.installed_worker).take();
     parts.playback_active.store(false, Ordering::Release);
@@ -387,7 +395,7 @@ async fn release_inner(
     let taken_pump = lock(&parts.pump).take();
     let had_pump = taken_pump.is_some();
     if let Some(mut pump) = taken_pump {
-        if force {
+        if *force_rx.borrow() {
             pump.abort();
             let returned = lock(&parts.rig_return_rx).take();
             if let Some(mut rx) = returned {
@@ -397,13 +405,40 @@ async fn release_inner(
                     .flatten();
             }
         } else {
-            rig = tokio::time::timeout(Duration::from_secs(2), pump.shutdown())
-                .await
-                .ok()
-                .flatten();
-            if rig.is_none() {
-                // Shutdown timed out or the pump task died before its
-                // ack: its Drop guard (or the ack-failure forward)
+            let abort = pump.abort_handle();
+            let forced_now = {
+                let shutdown = tokio::time::timeout(Duration::from_secs(2), pump.shutdown());
+                tokio::pin!(shutdown);
+                let forced = async {
+                    loop {
+                        if *force_rx.borrow() {
+                            return true;
+                        }
+                        if force_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                tokio::pin!(forced);
+                tokio::select! {
+                    biased;
+                    result = &mut shutdown => {
+                        rig = result.ok().flatten();
+                        false
+                    }
+                    is_forced = &mut forced => {
+                        if is_forced && let Some(abort) = &abort {
+                            abort.abort();
+                        }
+                        is_forced
+                    }
+                }
+            };
+            // A force reset mid-shutdown aborts the pump task immediately; the
+            // aborted task's Drop guard returns the rig through the return slot.
+            if forced_now || rig.is_none() {
+                // Shutdown timed out, was forced, or the pump task died before
+                // its ack: its Drop guard (or the ack-failure forward)
                 // returns the rig through the return channel instead.
                 let returned = lock(&parts.rig_return_rx).take();
                 if let Some(mut rx) = returned {
@@ -427,12 +462,28 @@ async fn release_inner(
         }
         drop(slot);
     } else if had_pump {
+        let mut active = lock(&parts.active_release);
+        if active
+            .as_ref()
+            .is_some_and(|release| release.session_op == session_op)
+        {
+            *active = None;
+        }
         // Rig lost: never tell the core the hardware is released (the
         // next grant would run pump-less). Trip the fatal path so the
         // backend restarts the engine cleanly instead.
         warning!("media pump release for {session_op:?} lost the session rig; restarting engine");
         parts.trip_fatal();
         return;
+    }
+    {
+        let mut active = lock(&parts.active_release);
+        if active
+            .as_ref()
+            .is_some_and(|release| release.session_op == session_op)
+        {
+            *active = None;
+        }
     }
     let _ = tx.send(CoordinatorInput::Desktop(
         DesktopEvent::AudioHardwareReleased { session_op },
@@ -735,10 +786,27 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         session_op: OpId,
         force: bool,
     ) {
+        let force_rx = {
+            let mut active = lock(&self.active_release);
+            if let Some(current) = active.as_ref()
+                && current.session_op == session_op
+            {
+                if force {
+                    let _ = current.force_tx.send(true);
+                }
+                return;
+            }
+            let (force_tx, force_rx) = watch::channel(force);
+            *active = Some(ActiveRelease {
+                session_op,
+                force_tx,
+            });
+            force_rx
+        };
         let parts = ReleaseParts::from_runtime(self);
         let tx = tx.clone();
         tokio::spawn(async move {
-            release_inner(parts, tx, session_op, force).await;
+            release_inner(parts, tx, session_op, force_rx).await;
         });
     }
 
@@ -809,11 +877,7 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         session_op: OpId,
     ) {
-        let parts = ReleaseParts::from_runtime(self);
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            release_inner(parts, tx, session_op, true).await;
-        });
+        self.release_session_hardware(tx, session_op, true);
     }
 
     fn refresh_discovery(&self, _pairing_uri: Option<String>) {
@@ -989,6 +1053,7 @@ async fn listen(
         ui: ui.clone(),
         resume_tx,
         discovery_tx,
+        active_release: Arc::new(Mutex::new(None)),
     });
     let mut persisted = settings;
     persisted.route = hardware.route.clone();
@@ -1899,6 +1964,7 @@ mod tests {
             ui: UiState::new(true),
             resume_tx,
             discovery_tx,
+            active_release: Arc::new(Mutex::new(None)),
         })
     }
 

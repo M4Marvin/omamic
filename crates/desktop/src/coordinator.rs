@@ -16,10 +16,10 @@ use omamic_state::desktop::{
 };
 use omamic_state::trust::{SavedPeer, TrustStore};
 use omamic_state::types::{
-    CertDer, CloseCode, ConnId, DisplayName, EndpointList, EndpointText, Epoch, Fingerprint,
+    CertDer, CloseCode, Code, ConnId, DisplayName, EndpointList, EndpointText, Epoch, Fingerprint,
     MonoMs, OpId, PairToken, Route, UnixSecs, VoiceSettings,
 };
-use omamic_state::wire::{self, ServerRecord};
+use omamic_state::wire::{self, ServerPush, ServerRecord, ServerReply};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -258,8 +258,7 @@ pub fn spawn(
     };
     let task = tokio::spawn(run(
         State {
-            core: DesktopCore::new(config, trust.clone()),
-            trust,
+            core: DesktopCore::new(config, trust),
             ui,
             persistence,
             runtime,
@@ -283,23 +282,31 @@ pub fn spawn(
 struct ConnHandle {
     quinn: quinn::Connection,
     remote_addr: std::net::SocketAddr,
-    out_tx: mpsc::Sender<Outbound>,
+    /// Dropping `out_tx` signals a graceful `CloseCode::Ended` close after
+    /// draining every already-queued record.
+    out_tx: mpsc::Sender<ServerRecord>,
+    /// High-priority preemptive close (`Forgotten`, `Storage`, `Moved`, `Failed`).
+    preempt_tx: Option<oneshot::Sender<CloseCode>>,
     task: JoinHandle<()>,
 }
 
-/// Ordered outbound queue for one connection. Close travels through the
-/// same queue as records so a reply queued just before a close (e.g.
-/// Unauthorized) is written to the stream before the connection closes.
-enum Outbound {
-    Record(ServerRecord),
-    Close(CloseCode),
+fn is_terminal_record(record: &ServerRecord) -> bool {
+    match record {
+        ServerRecord::Reply { message, .. } => matches!(
+            message,
+            ServerReply::PairFinal { .. }
+                | ServerReply::Error {
+                    code: Code::Unauthorized
+                }
+        ),
+        ServerRecord::Push { message } => matches!(message, ServerPush::PairFinal { .. }),
+    }
 }
 
 struct State {
     core: DesktopCore,
     desktop_fingerprint: Fingerprint,
     desktop_name: DisplayName,
-    trust: TrustStore,
     ui: Arc<UiState>,
     persistence: PersistenceHandle,
     runtime: Arc<dyn CoordinatorRuntime>,
@@ -366,13 +373,20 @@ impl State {
         for effect in effects {
             match effect {
                 DesktopEffect::Send { conn, record } => {
-                    if let Some(handle) = self.connections.get(&conn)
-                        && handle.out_tx.try_send(Outbound::Record(record)).is_err()
-                    {
+                    let terminal = is_terminal_record(&record);
+                    let stalled = match self.connections.get(&conn) {
+                        Some(handle) if !terminal && handle.out_tx.capacity() <= 1 => true,
+                        Some(handle) => handle.out_tx.try_send(record).is_err(),
+                        None => false,
+                    };
+                    if stalled {
                         // Stalled/full outbound queue: close this one
                         // phone rather than blocking the coordinator.
                         warning!("outbound queue full for conn {}; closing it", conn.0);
-                        if let Some(handle) = self.connections.remove(&conn) {
+                        if let Some(mut handle) = self.connections.remove(&conn) {
+                            if let Some(preempt) = handle.preempt_tx.take() {
+                                let _ = preempt.send(CloseCode::Failed);
+                            }
                             handle
                                 .quinn
                                 .close(CloseCode::Failed.wire_value().into(), b"stalled");
@@ -381,12 +395,18 @@ impl State {
                     }
                 }
                 DesktopEffect::CloseConnection { conn, code } => {
-                    if let Some(handle) = self.connections.remove(&conn) {
-                        // Queue the close behind any pending records
-                        // instead of closing the QUIC connection (or
-                        // aborting the task) before the reply queued
-                        // just ahead of it reaches the stream.
-                        if handle.out_tx.try_send(Outbound::Close(code)).is_err() {
+                    if let Some(mut handle) = self.connections.remove(&conn) {
+                        if code == CloseCode::Ended {
+                            // Graceful close: drop out_tx so run_connection
+                            // drains every queued record before finishing.
+                            drop(handle.out_tx);
+                            let _ = handle.preempt_tx.take();
+                        } else {
+                            // Preemptive close: bypass queued records and any
+                            // blocked write immediately.
+                            if let Some(tx) = handle.preempt_tx.take() {
+                                let _ = tx.send(code);
+                            }
                             handle.quinn.close(code.wire_value().into(), b"closed");
                             handle.task.abort();
                         }
@@ -400,7 +420,8 @@ impl State {
                     replaces,
                 } => {
                     let replaces = replaces.and_then(|fingerprint| {
-                        self.trust
+                        self.core
+                            .trust()
                             .phones()
                             .iter()
                             .find(|peer| peer.fingerprint() == fingerprint)
@@ -432,7 +453,6 @@ impl State {
                     self.runtime.cancel_human_approval(op);
                 }
                 DesktopEffect::PersistTrust { op, trust } => {
-                    self.trust = trust.clone();
                     self.persistence.save_trust(op, trust);
                 }
                 DesktopEffect::PersistSettings { op, settings } => {
@@ -598,12 +618,14 @@ impl State {
                 if let Ok(rtt) = u32::try_from(conn.rtt().as_millis()) {
                     self.ui.set_rtt_ms(Some(rtt));
                 }
-                let (out_tx, out_rx) = mpsc::channel(32);
+                let (out_tx, out_rx) = mpsc::channel::<ServerRecord>(33);
+                let (preempt_tx, preempt_rx) = oneshot::channel::<CloseCode>();
                 let task = tokio::spawn(run_connection(
                     conn_id,
                     conn.clone(),
                     source,
                     out_rx,
+                    preempt_rx,
                     self.input_tx.clone(),
                 ));
                 self.connections.insert(
@@ -612,26 +634,29 @@ impl State {
                         quinn: conn,
                         remote_addr,
                         out_tx,
+                        preempt_tx: Some(preempt_tx),
                         task,
                     },
                 );
             }
             CoordinatorInput::ForgetPeer { query, reply } => {
                 let lowered = query.to_lowercase();
-                let matches: Vec<&SavedPeer> = self
-                    .trust
+                let matches: Vec<(CertDer, String)> = self
+                    .core
+                    .trust()
                     .phones()
                     .iter()
                     .filter(|peer| {
                         peer.name().as_str().eq_ignore_ascii_case(&query)
                             || peer.fingerprint().to_string().starts_with(&lowered)
                     })
+                    .map(|peer| (peer.certificate().clone(), peer.name().to_string()))
                     .collect();
                 let _ = reply.send(match matches.as_slice() {
                     [] => Err(format!("no paired phone matches \u{201c}{query}\u{201d}")),
-                    [peer] => {
-                        let cert = peer.certificate().clone();
-                        let name = peer.name().to_string();
+                    [(cert, name)] => {
+                        let cert = cert.clone();
+                        let name = name.clone();
                         self.step(DesktopEvent::ForgetPhone { cert });
                         Ok(name)
                     }
@@ -642,7 +667,8 @@ impl State {
             }
             CoordinatorInput::ForgetAll { reply } => {
                 let names: Vec<String> = self
-                    .trust
+                    .core
+                    .trust()
                     .phones()
                     .iter()
                     .map(|peer| peer.name().to_string())
@@ -676,7 +702,7 @@ impl State {
                 }
             },
             CoordinatorInput::ListTrusted(reply) => {
-                let _ = reply.send(self.trust.phones().to_vec());
+                let _ = reply.send(self.core.trust().phones().to_vec());
             }
         }
     }
@@ -778,9 +804,12 @@ async fn run_connection(
     conn_id: ConnId,
     conn: quinn::Connection,
     source: PeerSourceId,
-    mut out_rx: mpsc::Receiver<Outbound>,
+    mut out_rx: mpsc::Receiver<ServerRecord>,
+    preempt_rx: oneshot::Receiver<CloseCode>,
     tx: mpsc::UnboundedSender<CoordinatorInput>,
 ) {
+    let mut preempt_open = true;
+    let mut preempt_rx = std::pin::pin!(preempt_rx);
     let _guard = DisconnectGuard {
         tx: tx.clone(),
         conn: conn_id,
@@ -844,37 +873,57 @@ async fn run_connection(
     loop {
         tokio::select! {
             biased;
-            record = out_rx.recv() => {
-                let Some(outbound) = record else { break };
-                let record = match outbound {
-                    Outbound::Close(code) => {
-                        // quinn::Connection::close discards data the
-                        // driver has not transmitted yet, and the reply
-                        // queued ahead of this close is only buffered in
-                        // the send stream. Finish the stream and wait
-                        // (bounded) for the peer to stop it, so the queued
-                        // record is transmitted before CONNECTION_CLOSE.
-                        let _ = control.send.finish();
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            control.send.stopped(),
-                        )
-                        .await;
+            res = &mut preempt_rx, if preempt_open => {
+                match res {
+                    Ok(code) => {
                         conn.close(code.wire_value().into(), b"closed");
                         break;
                     }
-                    Outbound::Record(record) => record,
+                    Err(_) => preempt_open = false,
+                }
+            }
+            record = out_rx.recv() => {
+                let Some(record) = record else {
+                    // Coordinator dropped out_tx for a graceful CloseCode::Ended.
+                    let _ = control.send.finish();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        control.send.stopped(),
+                    )
+                    .await;
+                    conn.close(CloseCode::Ended.wire_value().into(), b"closed");
+                    break;
                 };
                 let framed = match wire::encode_server(&record) {
                     Ok(framed) => framed,
                     Err(_) => continue,
                 };
-                match tokio::time::timeout(WRITE_TIMEOUT, control.write_frame(&framed[4..])).await {
-                    Ok(Ok(())) => {}
-                    _ => {
-                        conn.close(CloseCode::Failed.wire_value().into(), b"write");
-                        break;
+                let write_outcome = tokio::select! {
+                    biased;
+                    res = &mut preempt_rx, if preempt_open => {
+                        match res {
+                            Ok(code) => {
+                                conn.close(code.wire_value().into(), b"closed");
+                                break;
+                            }
+                            Err(_) => {
+                                preempt_open = false;
+                                tokio::time::timeout(
+                                    WRITE_TIMEOUT,
+                                    control.write_frame(&framed[4..]),
+                                )
+                                .await
+                            }
+                        }
                     }
+                    w = tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        control.write_frame(&framed[4..]),
+                    ) => w,
+                };
+                if !matches!(write_outcome, Ok(Ok(()))) {
+                    conn.close(CloseCode::Failed.wire_value().into(), b"write");
+                    break;
                 }
             }
             frame = control.read_frame() => {
@@ -943,6 +992,7 @@ pub(crate) mod test_support {
         pub(crate) spawned: Vec<OpId>,
         pub(crate) acquired: Vec<OpId>,
         pub(crate) released: Vec<OpId>,
+        pub(crate) force_resets: Vec<OpId>,
         pub(crate) retired: Vec<OpId>,
         pub(crate) mic_starts: Vec<Epoch>,
         pub(crate) mic_stops: usize,
@@ -972,6 +1022,7 @@ pub(crate) mod test_support {
                 spawned: records.spawned.clone(),
                 acquired: records.acquired.clone(),
                 released: records.released.clone(),
+                force_resets: records.force_resets.clone(),
                 retired: records.retired.clone(),
                 mic_starts: records.mic_starts.clone(),
                 mic_stops: records.mic_stops,
@@ -1109,9 +1160,15 @@ pub(crate) mod test_support {
             tx: &mpsc::UnboundedSender<CoordinatorInput>,
             session_op: OpId,
         ) {
-            let _ = tx.send(CoordinatorInput::Desktop(
-                DesktopEvent::AudioHardwareReleased { session_op },
-            ));
+            lock(&self.records).force_resets.push(session_op);
+            let tx = tx.clone();
+            let gate = self.release_gate.clone();
+            tokio::spawn(async move {
+                gate.wait().await;
+                let _ = tx.send(CoordinatorInput::Desktop(
+                    DesktopEvent::AudioHardwareReleased { session_op },
+                ));
+            });
         }
 
         fn refresh_discovery(&self, _pairing_uri: Option<String>) {
@@ -1131,11 +1188,12 @@ mod tests {
     use crate::persistence::{DesktopStore, PersistenceHandle};
     use omamic_core::transport::{client_endpoint_v3, client_v3, server_endpoint_v3, server_v3};
     use omamic_state::types::{
-        Code, EndpointList, Epoch, PersistedSettings, PlatformText, ReqId, Revision, Stream,
-        Suppression, SuppressionList, VoiceRuntime,
+        Code, DeviceId, EndpointList, Epoch, PairToken, PersistedSettings, PlatformText, ReqId,
+        Revision, Stream, Suppression, SuppressionList, VoiceRuntime,
     };
     use omamic_state::wire::{
-        ClientMessage, ClientRecord, OwnershipState, RunningStreams, ServerReply,
+        ClientMessage, ClientRecord, OwnershipState, PairFinalOutcome, RunningStreams, ServerPush,
+        ServerReply,
     };
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -1908,6 +1966,414 @@ mod tests {
             records.mic_starts.is_empty(),
             "rejected start must never start the media pump mic: {records:?}"
         );
+        harness.finish().await;
+    }
+
+    async fn local_connection() -> (
+        quinn::Connection,
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+    ) {
+        let (server_cert, server_key) = identity();
+        let (phone_cert, phone_key) = identity();
+        let server = server_endpoint_v3(
+            server_v3(server_cert.clone(), server_key).expect("server config"),
+            "127.0.0.1:0".parse().expect("addr"),
+        )
+        .expect("server endpoint");
+        let mut client =
+            client_endpoint_v3("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+        client.set_default_client_config(
+            client_v3(server_cert, phone_cert, phone_key).expect("client config"),
+        );
+        let addr = server.local_addr().expect("server addr");
+        let (incoming, outgoing) = tokio::join!(
+            async {
+                server
+                    .accept()
+                    .await
+                    .expect("accept")
+                    .await
+                    .expect("server handshake")
+            },
+            client.connect(addr, "omamic.local").expect("connect"),
+        );
+        let client_conn = outgoing.expect("client handshake");
+        (incoming, server, client, client_conn)
+    }
+
+    fn dispatch_state() -> State {
+        let (desktop_cert, _) = identity();
+        let desktop_cert = CertDer::new(desktop_cert).expect("desktop cert");
+        let desktop_fingerprint = desktop_cert.fingerprint();
+        let config = DesktopConfig {
+            desktop_cert,
+            trusted_mode: false,
+            mic_available: true,
+            voice_runtime: VoiceRuntime::Off,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: EndpointText::new("Test PC").expect("name"),
+            endpoints: EndpointList::new(Vec::new()).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression"),
+            persisted: PersistedSettings::default(),
+        };
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let dir = scratch("state-dispatch");
+        let persistence = PersistenceHandle::spawn(DesktopStore::open(dir), input_tx.clone());
+        let runtime: Arc<dyn CoordinatorRuntime> = FakeRuntime::new(true, true);
+        State {
+            core: DesktopCore::new(config, TrustStore::new()),
+            desktop_fingerprint,
+            desktop_name: DisplayName::new("Test PC").expect("name"),
+            ui: UiState::new(true),
+            persistence,
+            runtime,
+            input_tx,
+            connections: BTreeMap::new(),
+            next_conn: 1,
+            synced_names: BTreeMap::new(),
+            active_session: None,
+            workers: BTreeSet::new(),
+            origin: tokio::time::Instant::now(),
+        }
+    }
+
+    fn status_push() -> ServerRecord {
+        ServerRecord::Push {
+            message: ServerPush::Status {
+                revision: Revision(0),
+                running: RunningStreams::default(),
+            },
+        }
+    }
+
+    fn terminal_pair_final() -> ServerRecord {
+        ServerRecord::Push {
+            message: ServerPush::PairFinal {
+                id: DeviceId([1; 16]),
+                outcome: PairFinalOutcome::Busy,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_ended_close_flushes_final_record_even_when_32_records_queued() {
+        let mut state = dispatch_state();
+        let (conn, _server_ep, _client_ep, _client_conn) = local_connection().await;
+        let conn_id = ConnId(1);
+        let (out_tx, mut out_rx) = mpsc::channel::<ServerRecord>(33);
+        let (preempt_tx, preempt_rx) = oneshot::channel::<CloseCode>();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = gate_rx.await;
+            let _ = done_tx.send(());
+        });
+        state.connections.insert(
+            conn_id,
+            ConnHandle {
+                quinn: conn,
+                remote_addr: "127.0.0.1:1".parse().expect("addr"),
+                out_tx,
+                preempt_tx: Some(preempt_tx),
+                task,
+            },
+        );
+        for _ in 0..32 {
+            state.dispatch(vec![DesktopEffect::Send {
+                conn: conn_id,
+                record: status_push(),
+            }]);
+        }
+        state.dispatch(vec![DesktopEffect::Send {
+            conn: conn_id,
+            record: terminal_pair_final(),
+        }]);
+        state.dispatch(vec![DesktopEffect::CloseConnection {
+            conn: conn_id,
+            code: CloseCode::Ended,
+        }]);
+        assert!(state.connections.is_empty());
+        let mut drained = Vec::new();
+        while let Some(record) = out_rx.recv().await {
+            drained.push(record);
+        }
+        assert_eq!(
+            drained.len(),
+            33,
+            "32 queued records plus the reserved terminal record must drain"
+        );
+        assert!(is_terminal_record(drained.last().expect("last record")));
+        assert!(
+            preempt_rx.await.is_err(),
+            "graceful close drops preempt sender without signaling"
+        );
+        let _ = gate_tx.send(());
+        assert!(
+            done_rx.await.is_ok(),
+            "graceful close must not abort the connection task"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_outbound_queue_closes_with_failed() {
+        let mut state = dispatch_state();
+        let (conn, _server_ep, _client_ep, _client_conn) = local_connection().await;
+        let conn_id = ConnId(1);
+        let (out_tx, _out_rx) = mpsc::channel::<ServerRecord>(33);
+        let (preempt_tx, preempt_rx) = oneshot::channel::<CloseCode>();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = gate_rx.await;
+            let _ = done_tx.send(());
+        });
+        state.connections.insert(
+            conn_id,
+            ConnHandle {
+                quinn: conn,
+                remote_addr: "127.0.0.1:1".parse().expect("addr"),
+                out_tx,
+                preempt_tx: Some(preempt_tx),
+                task,
+            },
+        );
+        for _ in 0..32 {
+            state.dispatch(vec![DesktopEffect::Send {
+                conn: conn_id,
+                record: status_push(),
+            }]);
+        }
+        // One slot remains reserved for a terminal record; a normal record
+        // must not consume it and instead fails the stalled connection.
+        state.dispatch(vec![DesktopEffect::Send {
+            conn: conn_id,
+            record: status_push(),
+        }]);
+        assert_eq!(
+            preempt_rx.await.expect("stalled outbound preempt signal"),
+            CloseCode::Failed
+        );
+        assert!(state.connections.is_empty());
+        let _ = gate_tx.send(());
+        assert!(
+            done_rx.await.is_err(),
+            "stalled close aborts the connection task"
+        );
+    }
+
+    #[tokio::test]
+    async fn preemptive_forgotten_close_preempts_queued_records() {
+        let mut state = dispatch_state();
+        let (conn, _server_ep, _client_ep, _client_conn) = local_connection().await;
+        let conn_id = ConnId(1);
+        let (out_tx, _out_rx) = mpsc::channel::<ServerRecord>(33);
+        let (preempt_tx, preempt_rx) = oneshot::channel::<CloseCode>();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = gate_rx.await;
+            let _ = done_tx.send(());
+        });
+        state.connections.insert(
+            conn_id,
+            ConnHandle {
+                quinn: conn,
+                remote_addr: "127.0.0.1:1".parse().expect("addr"),
+                out_tx,
+                preempt_tx: Some(preempt_tx),
+                task,
+            },
+        );
+        for _ in 0..32 {
+            state.dispatch(vec![DesktopEffect::Send {
+                conn: conn_id,
+                record: status_push(),
+            }]);
+        }
+        state.dispatch(vec![DesktopEffect::CloseConnection {
+            conn: conn_id,
+            code: CloseCode::Forgotten,
+        }]);
+        assert_eq!(
+            preempt_rx.await.expect("preemptive close signal"),
+            CloseCode::Forgotten
+        );
+        assert!(state.connections.is_empty());
+        let _ = gate_tx.send(());
+        assert!(
+            done_rx.await.is_err(),
+            "preemptive close aborts the connection task"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_trust_persist_does_not_leak_phone_into_list_trusted_or_forget() {
+        let (cert_phone, key_phone) = identity();
+        let runtime = FakeRuntime::new(true, true);
+        let dir = scratch("trust-fail");
+        std::fs::create_dir(dir.join("trust.json")).expect("block trust.json");
+        let harness = spawn_harness(
+            Vec::new(),
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime,
+        )
+        .await;
+        harness.ui.activate_qr_pairing();
+        wait_until("pairing URI minted", || {
+            harness
+                .ui
+                .pairing_uri()
+                .as_deref()
+                .is_some_and(|uri| uri.contains("&t="))
+        })
+        .await;
+        let uri = harness.ui.pairing_uri().expect("pairing uri");
+        let parsed = omamic_state::pairing_uri::parse(&uri).expect("valid pairing uri");
+        let token = PairToken::new(parsed.token().expect("token").to_hex()).expect("token");
+        let mut phone = TestPhone::connect(&harness, cert_phone, key_phone).await;
+        let id = DeviceId([7; 16]);
+        let phone_nonce = [9u8; 32];
+        let record = phone
+            .call(ClientMessage::PairRequest {
+                id,
+                name: DisplayName::new("Phone").expect("name"),
+                commitment: omamic_state::sas::commitment(&phone_nonce),
+                token: Some(token),
+            })
+            .await;
+        match &record {
+            ServerRecord::Reply {
+                message: ServerReply::PairNonce { nonce },
+                ..
+            } => assert_ne!(*nonce, [0u8; 32]),
+            other => panic!("expected PairNonce, got {other:?}"),
+        }
+        let record = phone
+            .call(ClientMessage::PairReveal { nonce: phone_nonce })
+            .await;
+        match &record {
+            ServerRecord::Reply {
+                message: ServerReply::PairAwaitingConfirm { id: confirmed },
+                ..
+            } => assert_eq!(*confirmed, id),
+            other => panic!("expected PairAwaitingConfirm, got {other:?}"),
+        }
+        let record = phone
+            .call(ClientMessage::PairConfirm { id, accepted: true })
+            .await;
+        match &record {
+            ServerRecord::Reply {
+                message:
+                    ServerReply::PairFinal {
+                        id: final_id,
+                        outcome,
+                    },
+                ..
+            } => {
+                assert_eq!(*final_id, id);
+                assert_eq!(*outcome, PairFinalOutcome::Busy);
+            }
+            other => panic!("expected PairFinal Busy after persist failure, got {other:?}"),
+        }
+        assert!(
+            harness
+                .handle
+                .list_trusted()
+                .await
+                .expect("list trusted")
+                .is_empty(),
+            "failed trust persist must not leak the phone into ListTrusted"
+        );
+        assert!(
+            harness.handle.forget_peer("Phone").await.is_err(),
+            "failed trust persist must not make the phone forgettable"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn handover_timeout_keeps_lease_resetting_until_force_reset_ack() {
+        let (cert_a, key_a) = identity();
+        let (cert_b, key_b) = identity();
+        let runtime = FakeRuntime::new(true, false);
+        let dir = scratch("handover-timeout");
+        let harness = spawn_harness(
+            vec![trusted(&cert_a, "Phone A"), trusted(&cert_b, "Phone B")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime.clone(),
+        )
+        .await;
+        let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
+        acquire_and_start_a(&mut phone_a).await;
+        let session_op = *runtime
+            .snapshot()
+            .acquired
+            .first()
+            .expect("A acquired hardware");
+        let mut phone_b = TestPhone::connect(&harness, cert_b, key_b).await;
+        let record = phone_b.call(ClientMessage::GetOwnership {}).await;
+        let generation = ownership_of(&record).generation;
+        let acquire_id = phone_b
+            .send_msg(ClientMessage::Acquire {
+                expected_generation: Some(generation),
+            })
+            .await;
+        phone_a.wait_closed(0x20).await;
+        wait_until("force reset issued after handover timeout", || {
+            runtime.snapshot().force_resets.contains(&session_op)
+        })
+        .await;
+        let record = phone_b.await_reply(acquire_id).await;
+        match &record {
+            ServerRecord::Reply {
+                message: ServerReply::Error { code: Code::Busy },
+                ..
+            } => {}
+            other => panic!("expected Busy after handover timeout, got {other:?}"),
+        }
+        let record = phone_b
+            .call(ClientMessage::Acquire {
+                expected_generation: None,
+            })
+            .await;
+        match &record {
+            ServerRecord::Reply {
+                message: ServerReply::Error { code: Code::Busy },
+                ..
+            } => {}
+            other => panic!("expected Busy while Resetting, got {other:?}"),
+        }
+        runtime.release_gate.open();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let record = phone_b
+                .call(ClientMessage::Acquire {
+                    expected_generation: None,
+                })
+                .await;
+            match &record {
+                ServerRecord::Reply {
+                    message: ServerReply::Ownership(ownership),
+                    ..
+                } if ownership.owned_by_self() => break,
+                ServerRecord::Reply {
+                    message: ServerReply::Error { code: Code::Busy },
+                    ..
+                } => {}
+                other => panic!("expected Busy or OwnedBySelf while settling, got {other:?}"),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "B acquires after force-reset ack"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runtime.snapshot().force_resets, vec![session_op]);
         harness.finish().await;
     }
 }

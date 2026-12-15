@@ -1,12 +1,14 @@
 use crate::platform::Device;
 use omamic_core::media::receiver::{CHUNK, Receiver};
 use omamic_core::protocol::MAX_DATAGRAM;
-use omamic_core::wake::{Wake, WakeListener};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -88,7 +90,7 @@ struct Render {
 struct Bridge {
     capture: UnsafeCell<Capture>,
     render: UnsafeCell<Render>,
-    wake: Wake,
+    silenced: Arc<AtomicBool>,
     origin: Instant,
     active: AtomicBool,
     gain: AtomicU32,
@@ -97,6 +99,7 @@ struct Bridge {
     concealed: AtomicU64,
     buffer_us: AtomicU64,
     dropped_packets: AtomicU64,
+    capture_drops: AtomicU64,
     push_errors: AtomicU64,
     render_errors: AtomicU64,
 }
@@ -126,7 +129,7 @@ impl Ends {
 }
 
 impl Bridge {
-    fn try_new() -> std::io::Result<(Box<Self>, Ends)> {
+    fn try_new(silenced: Arc<AtomicBool>) -> std::io::Result<(Box<Self>, Ends)> {
         let (samples_tx, samples) = RingBuffer::new(CAPTURE_SAMPLES);
         let (blocks_tx, blocks) = RingBuffer::new(CAPTURE_MS);
         let (packets, packets_rx) = RingBuffer::new(PACKETS);
@@ -147,7 +150,7 @@ impl Bridge {
                 offset: CHUNK,
                 level: GainLimiter::new(1.0),
             }),
-            wake: Wake::try_new()?,
+            silenced,
             origin: Instant::now(),
             active: AtomicBool::new(false),
             gain: AtomicU32::new(1.0f32.to_bits()),
@@ -156,6 +159,7 @@ impl Bridge {
             concealed: AtomicU64::new(0),
             buffer_us: AtomicU64::new(0),
             dropped_packets: AtomicU64::new(0),
+            capture_drops: AtomicU64::new(0),
             push_errors: AtomicU64::new(0),
             render_errors: AtomicU64::new(0),
         });
@@ -200,7 +204,6 @@ pub struct Audio {
     device: Device,
     bridge: Box<Bridge>,
     ends: Ends,
-    pub wake: WakeListener,
 }
 impl Audio {
     pub fn open(
@@ -209,9 +212,9 @@ impl Audio {
         input: i32,
         output: i32,
         source: i32,
+        silenced: Arc<AtomicBool>,
     ) -> omamic_core::transport::Result<Self> {
-        let (mut bridge, ends) = Bridge::try_new()?;
-        let wake = WakeListener::try_new(bridge.wake.clone())?;
+        let (mut bridge, ends) = Bridge::try_new(silenced)?;
         let pointer = (&mut *bridge as *mut Bridge).cast();
         // SAFETY: bridge has a stable heap address and outlives the device, which is dropped first.
         let device = unsafe { Device::open(pointer, mic, playback, input, output, source) }
@@ -220,7 +223,6 @@ impl Audio {
             device,
             bridge,
             ends,
-            wake,
         })
     }
     pub fn start(&mut self) -> omamic_core::transport::Result<()> {
@@ -283,6 +285,10 @@ impl Audio {
     pub fn dropped_packets(&self) -> u64 {
         self.bridge.dropped_packets.load(Ordering::Relaxed)
     }
+    /// Capture blocks dropped because the capture ring was full.
+    pub fn capture_drops(&self) -> u64 {
+        self.bridge.capture_drops.load(Ordering::Relaxed)
+    }
     pub fn push_errors(&self) -> u64 {
         self.bridge.push_errors.load(Ordering::Relaxed)
     }
@@ -333,15 +339,7 @@ pub(crate) fn callbacks() -> Callbacks {
 // once the device is dropped.
 /// A device reports a fault from its own error thread; the engine handles it.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn omamic_fault(pointer: *mut c_void) {
-    // Never unwind across the C++ Oboe boundary. The non-panicking path
-    // allocates nothing; the guard only fires if an invariant ever breaks.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
-        let b = unsafe { &*pointer.cast::<Bridge>() };
-        b.wake.signal();
-    }));
-}
+unsafe extern "C" fn omamic_fault(_pointer: *mut c_void) {}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, frames: i32) {
@@ -349,7 +347,7 @@ unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, f
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
         let b = unsafe { &*pointer.cast::<Bridge>() };
-        if !b.active.load(Ordering::Acquire) || frames <= 0 {
+        if !b.active.load(Ordering::Acquire) || b.silenced.load(Ordering::Acquire) || frames <= 0 {
             return;
         }
         // SAFETY: the device supplies frames readable mono samples for the duration of this callback.
@@ -359,6 +357,7 @@ unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, f
         for chunk in input.chunks(BLOCK) {
             if capture.blocks.is_full() || capture.samples.push_entire_slice(chunk).is_err() {
                 capture.gap = true;
+                b.capture_drops.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let _ = capture.blocks.push(Block {
@@ -367,7 +366,6 @@ unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, f
                 gap: std::mem::take(&mut capture.gap),
             });
         }
-        b.wake.signal();
     }));
 }
 
@@ -382,26 +380,23 @@ unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, fram
         }
         // SAFETY: the device supplies space for frames writable stereo samples.
         let out = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize * 2) };
-        if !b.active.load(Ordering::Acquire) {
+        if !b.active.load(Ordering::Acquire) || b.silenced.load(Ordering::Acquire) {
             out.fill(0.0);
             return;
         }
         // SAFETY: render callbacks are serialized and are the only users of this field.
         let r = unsafe { &mut *b.render.get() };
-        let mut released = false;
         while !r.installs.is_empty() {
             // Retiring the current receiver must never drop it on this thread:
-            // if the retired ring is full, leave the install queued and wake the
-            // engine thread to drain it. This thread is the ring's only producer,
+            // if the retired ring is full, leave the install queued for the
+            // engine thread to drain; this thread is the ring's only producer,
             // so the non-full check makes the push below infallible.
             if r.retired.is_full() {
-                released = true;
                 break;
             }
             let Ok(next) = r.installs.pop() else { break };
             if let Some(old) = std::mem::replace(&mut r.receiver, next) {
                 let _ = r.retired.push(old);
-                released = true;
             }
             r.offset = CHUNK;
         }
@@ -452,9 +447,6 @@ unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, fram
                 .store((receiver.buffer_ms() * 1000.0) as u64, Ordering::Relaxed);
         }
         b.callback_frames.store(frames as u64, Ordering::Relaxed);
-        if released {
-            b.wake.signal();
-        }
     }));
 }
 
@@ -478,7 +470,7 @@ mod tests {
 
     #[test]
     fn callback_decodes_handed_over_packets_and_returns_old_receivers() {
-        let (mut bridge, mut ends) = Bridge::try_new().unwrap();
+        let (mut bridge, mut ends) = Bridge::try_new(Arc::new(AtomicBool::new(false))).unwrap();
         bridge.active.store(true, Ordering::Release);
         let config = Config {
             stream: Stream::Playback,
@@ -518,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_capture_overrun_drops_that_audio_and_playback_goes_on() {
-        let (mut bridge, mut ends) = Bridge::try_new().unwrap();
+        let (mut bridge, mut ends) = Bridge::try_new(Arc::new(AtomicBool::new(false))).unwrap();
         bridge.active.store(true, Ordering::Release);
         let pointer = (&mut *bridge as *mut Bridge).cast::<c_void>();
         let burst = [0.25f32; 96];
@@ -575,7 +567,7 @@ mod tests {
 
     #[test]
     fn render_defers_install_when_retired_is_full() {
-        let (mut bridge, mut ends) = Bridge::try_new().unwrap();
+        let (mut bridge, mut ends) = Bridge::try_new(Arc::new(AtomicBool::new(false))).unwrap();
         bridge.active.store(true, Ordering::Release);
         let config = Config {
             stream: Stream::Playback,
@@ -623,6 +615,31 @@ mod tests {
         render(&mut bridge, &mut out);
         assert!(installs_is_empty(&bridge));
         assert!(ends.retired.pop().is_ok());
+    }
+
+    #[test]
+    fn silenced_flag_drops_capture_and_zeroes_render_like_inactive() {
+        let silenced = Arc::new(AtomicBool::new(false));
+        let (mut bridge, mut ends) = Bridge::try_new(silenced.clone()).unwrap();
+        bridge.active.store(true, Ordering::Release);
+        let pointer = (&mut *bridge as *mut Bridge).cast::<c_void>();
+        let burst = [0.25f32; 96];
+        // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
+        let capture = || unsafe { omamic_capture(pointer, burst.as_ptr(), burst.len() as i32) };
+        capture();
+        assert!(ends.capture().is_some());
+        silenced.store(true, Ordering::Release);
+        capture();
+        assert!(
+            ends.capture().is_none(),
+            "silenced capture must drop without touching rings"
+        );
+        let mut out = [1.0f32; 64 * 2];
+        render(&mut bridge, &mut out);
+        assert!(
+            out.iter().all(|sample| *sample == 0.0),
+            "silenced render must output silence"
+        );
     }
 
     #[test]

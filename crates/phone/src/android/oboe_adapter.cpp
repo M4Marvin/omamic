@@ -151,6 +151,8 @@ struct omamic : oboe::FullDuplexStream {
             if (s->getSampleRate() != 48000 || s->getFormat() != oboe::AudioFormat::Float ||
                 s->getChannelCount() != (isInput ? 1 : 2) || (id != 0 && s->getDeviceId() != id))
                 return oboe::Result::ErrorInvalidFormat;
+            // Give stopped callbacks time to finish before the stream closes.
+            s->setDelayBeforeCloseMillis(10);
             if (!isInput)
                 s->setBufferSizeInFrames(s->getFramesPerBurst() * 2);
             return oboe::Result::OK;

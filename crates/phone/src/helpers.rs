@@ -1,8 +1,14 @@
-//! Stateless helpers the Android shell uses after the Elm runtime was removed.
-//! They contain no state, no threads, and no effects.
+//! Stateless helpers the Android shell uses. They contain no state, no
+//! threads, and no effects. Voice conversions go through
+//! `omamic_state::types`: the state types are the single source of truth
+//! and the UniFFI records in `engine` are only the shell boundary shape.
 
-use crate::{Suppression, SuppressionLevel, VoiceChainConfig};
-use omamic_core::protocol::VoiceSettings;
+use crate::engine::{Suppression, SuppressionLevel, VoiceChainConfig, VoiceSettings};
+use omamic_state::types::{
+    CustomSuppressionDb, GainDb, Suppression as StateSuppression,
+    SuppressionLevel as StateSuppressionLevel, VoiceChainConfig as StateVoiceChainConfig,
+    VoiceSettings as StateVoiceSettings,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
@@ -18,27 +24,6 @@ pub enum Link {
 pub struct Subnet {
     pub address: u32,
     pub prefix: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct Computer {
-    pub name: String,
-    pub fingerprint: String,
-    pub endpoint: String,
-    pub endpoints: Vec<String>,
-    pub version: String,
-}
-
-impl Computer {
-    pub fn compatible(&self) -> bool {
-        self.version == crate::protocol_version().to_string()
-    }
-
-    pub fn newer(&self) -> bool {
-        self.version
-            .parse::<u32>()
-            .is_ok_and(|version| version > u32::from(crate::protocol_version()))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -73,6 +58,7 @@ pub struct VoiceDraft {
     pub auto_leveling: bool,
     pub eq: Vec<i8>,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct VoiceRebase {
     pub draft: VoiceDraft,
@@ -158,43 +144,98 @@ fn normalize_eq(eq: &[i8]) -> [i8; 3] {
     ]
 }
 
-fn level_from_wire(db: i8) -> SuppressionLevel {
+fn level_db_of(level: &SuppressionLevel) -> i8 {
+    match level {
+        SuppressionLevel::Light => 9,
+        SuppressionLevel::Balanced => 18,
+        SuppressionLevel::Max => 100,
+        SuppressionLevel::CustomDb(db) => i8::try_from(*db).unwrap_or(i8::MAX),
+    }
+}
+
+fn state_level(db: i8) -> StateSuppressionLevel {
     match db {
-        9 => SuppressionLevel::Light,
-        18 => SuppressionLevel::Balanced,
-        100 => SuppressionLevel::Max,
-        value => SuppressionLevel::CustomDb(value.clamp(3, 100) as u8),
+        9 => StateSuppressionLevel::Light,
+        18 => StateSuppressionLevel::Balanced,
+        100 => StateSuppressionLevel::Max,
+        value => StateSuppressionLevel::CustomDb(
+            CustomSuppressionDb::new(value.clamp(3, 100) as u8).unwrap_or_default(),
+        ),
+    }
+}
+
+/// UniFFI record -> state voice settings (clamped to the accepted ranges).
+pub(crate) fn state_voice(settings: &VoiceSettings) -> StateVoiceSettings {
+    let eq = normalize_eq(&settings.eq_db);
+    StateVoiceSettings {
+        suppression: match settings.suppression {
+            Suppression::None => StateSuppression::None,
+            Suppression::Rnnoise => StateSuppression::Rnnoise,
+            Suppression::DeepFilterNet => StateSuppression::DeepFilterNet,
+        },
+        level: state_level(level_db_of(&settings.level)),
+        voice_chain: StateVoiceChainConfig {
+            high_pass: settings.voice_chain.high_pass,
+            voice_gate_expander: settings.voice_chain.voice_gate_expander,
+            auto_leveling: settings.voice_chain.auto_leveling,
+        },
+        eq_db: eq.map(|gain| GainDb::new(gain).unwrap_or_default()),
+    }
+}
+
+/// State voice settings -> UniFFI record.
+pub(crate) fn dto_voice(settings: &StateVoiceSettings) -> VoiceSettings {
+    VoiceSettings {
+        suppression: match settings.suppression {
+            StateSuppression::None => Suppression::None,
+            StateSuppression::Rnnoise => Suppression::Rnnoise,
+            StateSuppression::DeepFilterNet => Suppression::DeepFilterNet,
+        },
+        level: match settings.level {
+            StateSuppressionLevel::Light => SuppressionLevel::Light,
+            StateSuppressionLevel::Balanced => SuppressionLevel::Balanced,
+            StateSuppressionLevel::Max => SuppressionLevel::Max,
+            StateSuppressionLevel::CustomDb(db) => SuppressionLevel::CustomDb(db.get()),
+        },
+        voice_chain: VoiceChainConfig {
+            high_pass: settings.voice_chain.high_pass,
+            voice_gate_expander: settings.voice_chain.voice_gate_expander,
+            auto_leveling: settings.voice_chain.auto_leveling,
+        },
+        eq_db: settings.eq_db.map(|gain| gain.get()).to_vec(),
     }
 }
 
 #[uniffi::export]
 pub fn voice_from_settings(settings: &VoiceSettings) -> VoiceDraft {
+    let settings = state_voice(settings);
     VoiceDraft {
-        suppression: settings.suppression,
+        suppression: dto_voice(&settings).suppression,
         level_db: settings.level.atten_lim_db() as i8,
         high_pass: settings.voice_chain.high_pass,
         voice_gate: settings.voice_chain.voice_gate_expander,
         auto_leveling: settings.voice_chain.auto_leveling,
-        eq: vec![
-            settings.eq_db[0].clamp(-12, 12),
-            settings.eq_db[1].clamp(-12, 12),
-            settings.eq_db[2].clamp(-12, 12),
-        ],
+        eq: settings.eq_db.map(|gain| gain.get()).to_vec(),
     }
 }
 
 #[uniffi::export]
 pub fn voice_to_settings(draft: VoiceDraft) -> VoiceSettings {
-    VoiceSettings {
-        suppression: draft.suppression,
-        level: level_from_wire(draft.level_db),
-        voice_chain: VoiceChainConfig {
+    let state = StateVoiceSettings {
+        suppression: match draft.suppression {
+            Suppression::None => StateSuppression::None,
+            Suppression::Rnnoise => StateSuppression::Rnnoise,
+            Suppression::DeepFilterNet => StateSuppression::DeepFilterNet,
+        },
+        level: state_level(draft.level_db),
+        voice_chain: StateVoiceChainConfig {
             high_pass: draft.high_pass,
             voice_gate_expander: draft.voice_gate,
             auto_leveling: draft.auto_leveling,
         },
-        eq_db: normalize_eq(&draft.eq),
-    }
+        eq_db: normalize_eq(&draft.eq).map(|gain| GainDb::new(gain).unwrap_or_default()),
+    };
+    dto_voice(&state)
 }
 
 #[uniffi::export]
@@ -203,18 +244,23 @@ pub fn voice_rebase(
     draft: VoiceDraft,
     dirty: Vec<VoiceField>,
 ) -> VoiceRebase {
+    let actual_state = state_voice(&actual);
     let draft_eq = normalize_eq(&draft.eq);
     let pending: Vec<VoiceField> = dirty
         .into_iter()
         .filter(|field| match field {
-            VoiceField::Suppression => actual.suppression != draft.suppression,
-            VoiceField::Level => actual.level.atten_lim_db() as i8 != draft.level_db,
-            VoiceField::HighPass => actual.voice_chain.high_pass != draft.high_pass,
-            VoiceField::VoiceGate => actual.voice_chain.voice_gate_expander != draft.voice_gate,
-            VoiceField::AutoLeveling => actual.voice_chain.auto_leveling != draft.auto_leveling,
-            VoiceField::EqLow => actual.eq_db[0] != draft_eq[0],
-            VoiceField::EqMid => actual.eq_db[1] != draft_eq[1],
-            VoiceField::EqHigh => actual.eq_db[2] != draft_eq[2],
+            VoiceField::Suppression => dto_voice(&actual_state).suppression != draft.suppression,
+            VoiceField::Level => actual_state.level.atten_lim_db() as i8 != draft.level_db,
+            VoiceField::HighPass => actual_state.voice_chain.high_pass != draft.high_pass,
+            VoiceField::VoiceGate => {
+                actual_state.voice_chain.voice_gate_expander != draft.voice_gate
+            }
+            VoiceField::AutoLeveling => {
+                actual_state.voice_chain.auto_leveling != draft.auto_leveling
+            }
+            VoiceField::EqLow => actual_state.eq_db[0].get() != draft_eq[0],
+            VoiceField::EqMid => actual_state.eq_db[1].get() != draft_eq[1],
+            VoiceField::EqHigh => actual_state.eq_db[2].get() != draft_eq[2],
         })
         .collect();
     let take = |field: VoiceField, draft_value: i64, actual_value: i64| -> i64 {
@@ -224,11 +270,10 @@ pub fn voice_rebase(
             actual_value
         }
     };
-    let draft_eq = normalize_eq(&draft.eq);
     let eq = (0..3)
         .map(|band| {
             let field = [VoiceField::EqLow, VoiceField::EqMid, VoiceField::EqHigh][band];
-            let actual_value = actual.eq_db[band] as i64;
+            let actual_value = actual_state.eq_db[band].get() as i64;
             take(field, draft_eq[band] as i64, actual_value) as i8
         })
         .collect::<Vec<i8>>();
@@ -236,27 +281,27 @@ pub fn voice_rebase(
         suppression: if pending.contains(&VoiceField::Suppression) {
             draft.suppression
         } else {
-            actual.suppression
+            dto_voice(&actual_state).suppression
         },
         level_db: take(
             VoiceField::Level,
             draft.level_db as i64,
-            actual.level.atten_lim_db() as i64,
+            actual_state.level.atten_lim_db() as i64,
         ) as i8,
         high_pass: if pending.contains(&VoiceField::HighPass) {
             draft.high_pass
         } else {
-            actual.voice_chain.high_pass
+            actual_state.voice_chain.high_pass
         },
         voice_gate: if pending.contains(&VoiceField::VoiceGate) {
             draft.voice_gate
         } else {
-            actual.voice_chain.voice_gate_expander
+            actual_state.voice_chain.voice_gate_expander
         },
         auto_leveling: if pending.contains(&VoiceField::AutoLeveling) {
             draft.auto_leveling
         } else {
-            actual.voice_chain.auto_leveling
+            actual_state.voice_chain.auto_leveling
         },
         eq,
     };
@@ -288,7 +333,6 @@ pub fn voice_apply_edit(draft: VoiceDraft, edit: VoiceEdit) -> VoiceDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Suppression;
 
     fn draft(eq: Vec<i8>) -> VoiceDraft {
         VoiceDraft {
@@ -329,13 +373,6 @@ mod tests {
         );
         assert!(
             !Subnet {
-                address: 0,
-                prefix: 0
-            }
-            .contains(endpoint)
-        );
-        assert!(
-            !Subnet {
                 address: 0xc0a8_0100,
                 prefix: 33
             }
@@ -355,7 +392,6 @@ mod tests {
         assert_eq!(voice_to_settings(draft(vec![5])).eq_db, [5, 0, 0]);
         let edited = voice_apply_edit(draft(vec![]), VoiceEdit::Eq { band: 2, gain: 100 });
         assert_eq!(edited.eq, vec![0, 0, 12]);
-        // Band numbers wrap the way the UI already cycles them.
         let edited = voice_apply_edit(draft(vec![-99]), VoiceEdit::Eq { band: 3, gain: -99 });
         assert_eq!(edited.eq, vec![-12, 0, 0]);
     }

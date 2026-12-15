@@ -1,43 +1,75 @@
 //! What went wrong, as data. The app chooses and translates the words.
-use omamic_core::protocol::{Code, close};
+
+use omamic_state::types::{Code as StateCode, Failure as StateFailure, Stream};
+use omamic_state::wire::PairFinalOutcome;
 use std::error::Error;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PairOutcome {
+    Busy,
+    Full,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Code {
+    Busy,
+    Unauthorized,
+    Unsupported,
+    Invalid,
+    RevisionConflict,
+    RouteConflict,
+}
+
+impl From<StateCode> for Code {
+    fn from(code: StateCode) -> Self {
+        match code {
+            StateCode::Busy => Code::Busy,
+            StateCode::Unauthorized => Code::Unauthorized,
+            StateCode::Unsupported => Code::Unsupported,
+            StateCode::Invalid => Code::Invalid,
+            StateCode::RevisionConflict => Code::RevisionConflict,
+            StateCode::RouteConflict => Code::RouteConflict,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, uniffi::Error)]
 pub enum Failure {
     Cancelled,
     ConnectTimeout,
     ControlTimeout,
-    AudioDiscontinuity,
-    ConnectionLost,
+    IdentityChanged,
+    ProtocolMismatch,
     Revoked,
     Moved,
-    /// The computer refused every enabled direction; each direction says why.
-    Refused,
+    InUse {
+        owner: Option<String>,
+        generation: u64,
+    },
     ComputerRefused {
         reason: Code,
     },
     UnexpectedReply,
-    ProtocolMismatch,
-    IdentityChanged,
-    InUse {
-        owner: Option<String>,
-    },
-    OutputsChanged,
-    NotConnected,
+    NoDesktopSelected,
     AudioUnavailable,
-    AudioDeviceDisconnected,
-    RouteDisconnected,
-    PairingUnavailable,
-    PairingDeclined,
-    PairingFull,
-    PromptUnavailable,
+    AudioFault {
+        stream: String,
+    },
+    PairingRejected,
+    PairingTimedOut,
+    PairingFailed {
+        outcome: PairOutcome,
+    },
+    DesktopUnavailable,
+    DesktopStorageFailed,
+    LocalStorageFailed,
+    EpochExhausted,
+    EngineClosed,
+    EngineBusy,
     Internal {
         detail: String,
     },
-    /// The engine supervisor has actually shut down (typed, not stringly).
-    EngineClosed,
-    /// The engine command channel is full; congestion, not shutdown.
-    EngineBusy,
 }
 
 impl std::fmt::Display for Failure {
@@ -51,42 +83,52 @@ impl std::fmt::Display for Failure {
 
 impl Error for Failure {}
 
-pub fn cause<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a T> {
-    std::iter::successors(Some(error), |&e| e.source()).find_map(|e| e.downcast_ref())
-}
-
-impl Failure {
-    pub fn of(error: &(dyn Error + 'static)) -> Self {
-        if let Some(failure) = cause::<Failure>(error) {
-            return failure.clone();
-        }
-        if let Some(closed) = cause::<quinn::ConnectionError>(error) {
-            return match closed {
-                quinn::ConnectionError::ApplicationClosed(reason)
-                    if reason.error_code == close::FORGOTTEN =>
-                {
-                    Self::Revoked
-                }
-                quinn::ConnectionError::ApplicationClosed(reason)
-                    if reason.error_code == close::MOVED =>
-                {
-                    Self::Moved
-                }
-                quinn::ConnectionError::ApplicationClosed(_)
-                | quinn::ConnectionError::ConnectionClosed(_)
-                | quinn::ConnectionError::Reset
-                | quinn::ConnectionError::TimedOut
-                | quinn::ConnectionError::LocallyClosed => Self::ConnectionLost,
-                other => Self::Internal {
-                    detail: other.to_string(),
+impl From<StateFailure> for Failure {
+    fn from(failure: StateFailure) -> Self {
+        match failure {
+            StateFailure::InUse { owner, generation } => Failure::InUse {
+                owner: owner.map(|name| name.as_str().to_string()),
+                generation: generation.0,
+            },
+            StateFailure::Revoked => Failure::Revoked,
+            StateFailure::ConnectTimeout => Failure::ConnectTimeout,
+            StateFailure::ControlTimeout => Failure::ControlTimeout,
+            StateFailure::IdentityChanged => Failure::IdentityChanged,
+            StateFailure::ProtocolMismatch => Failure::ProtocolMismatch,
+            StateFailure::ComputerRefused { code } => Failure::ComputerRefused {
+                reason: code.into(),
+            },
+            StateFailure::UnexpectedReply => Failure::UnexpectedReply,
+            StateFailure::Cancelled => Failure::Cancelled,
+            StateFailure::NoDesktopSelected => Failure::NoDesktopSelected,
+            StateFailure::AudioUnavailable => Failure::AudioUnavailable,
+            StateFailure::PairingRejected => Failure::PairingRejected,
+            StateFailure::PairingTimedOut => Failure::PairingTimedOut,
+            StateFailure::DesktopUnavailable => Failure::DesktopUnavailable,
+            StateFailure::PairingFailed { outcome } => match outcome {
+                PairFinalOutcome::Declined => Failure::PairingRejected,
+                PairFinalOutcome::Expired => Failure::PairingTimedOut,
+                PairFinalOutcome::Busy => Failure::PairingFailed {
+                    outcome: PairOutcome::Busy,
                 },
-            };
-        }
-        if cause::<tokio::time::error::Elapsed>(error).is_some() {
-            return Self::ControlTimeout;
-        }
-        Self::Internal {
-            detail: error.to_string(),
+                PairFinalOutcome::Full => Failure::PairingFailed {
+                    outcome: PairOutcome::Full,
+                },
+                PairFinalOutcome::Cancelled | PairFinalOutcome::Committed => {
+                    Failure::PairingFailed {
+                        outcome: PairOutcome::Cancelled,
+                    }
+                }
+            },
+            StateFailure::AudioFault { stream } => Failure::AudioFault {
+                stream: match stream {
+                    Stream::Mic => "mic".to_string(),
+                    Stream::Playback => "playback".to_string(),
+                },
+            },
+            StateFailure::DesktopStorageFailed => Failure::DesktopStorageFailed,
+            StateFailure::LocalStorageFailed => Failure::LocalStorageFailed,
+            StateFailure::EpochExhausted => Failure::EpochExhausted,
         }
     }
 }
@@ -94,25 +136,130 @@ impl Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omamic_state::types::{Code as StateCode, DisplayName, Generation};
 
     #[test]
-    fn transport_errors_become_codes_and_the_rest_keeps_its_detail() {
-        let closed = |code: u32| {
-            quinn::ReadError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(
-                quinn::ApplicationClose {
-                    error_code: code.into(),
-                    reason: b"".as_slice().into(),
+    fn every_state_failure_variant_maps_exhaustively() {
+        let owner = DisplayName::new("Phone").unwrap();
+        let cases = vec![
+            StateFailure::InUse {
+                owner: Some(owner),
+                generation: Generation(7),
+            },
+            StateFailure::Revoked,
+            StateFailure::ConnectTimeout,
+            StateFailure::ControlTimeout,
+            StateFailure::IdentityChanged,
+            StateFailure::ProtocolMismatch,
+            StateFailure::ComputerRefused {
+                code: StateCode::RouteConflict,
+            },
+            StateFailure::UnexpectedReply,
+            StateFailure::Cancelled,
+            StateFailure::NoDesktopSelected,
+            StateFailure::AudioUnavailable,
+            StateFailure::PairingRejected,
+            StateFailure::PairingTimedOut,
+            StateFailure::DesktopUnavailable,
+            StateFailure::PairingFailed {
+                outcome: PairFinalOutcome::Declined,
+            },
+            StateFailure::PairingFailed {
+                outcome: PairFinalOutcome::Expired,
+            },
+            StateFailure::PairingFailed {
+                outcome: PairFinalOutcome::Busy,
+            },
+            StateFailure::PairingFailed {
+                outcome: PairFinalOutcome::Full,
+            },
+            StateFailure::PairingFailed {
+                outcome: PairFinalOutcome::Cancelled,
+            },
+            StateFailure::AudioFault {
+                stream: Stream::Playback,
+            },
+            StateFailure::DesktopStorageFailed,
+            StateFailure::LocalStorageFailed,
+            StateFailure::EpochExhausted,
+        ];
+        for failure in cases {
+            let expected = match &failure {
+                StateFailure::InUse { owner, generation } => Failure::InUse {
+                    owner: owner.as_ref().map(|name| name.as_str().to_string()),
+                    generation: generation.0,
                 },
-            ))
-        };
-        assert_eq!(Failure::of(&closed(0x21)), Failure::Revoked);
-        assert_eq!(Failure::of(&closed(0x20)), Failure::Moved);
-        assert_eq!(Failure::of(&closed(1)), Failure::ConnectionLost);
-        let other: Box<dyn Error> = "epoch exhausted".into();
+                StateFailure::Revoked => Failure::Revoked,
+                StateFailure::ConnectTimeout => Failure::ConnectTimeout,
+                StateFailure::ControlTimeout => Failure::ControlTimeout,
+                StateFailure::IdentityChanged => Failure::IdentityChanged,
+                StateFailure::ProtocolMismatch => Failure::ProtocolMismatch,
+                StateFailure::ComputerRefused { code } => Failure::ComputerRefused {
+                    reason: (*code).into(),
+                },
+                StateFailure::UnexpectedReply => Failure::UnexpectedReply,
+                StateFailure::Cancelled => Failure::Cancelled,
+                StateFailure::NoDesktopSelected => Failure::NoDesktopSelected,
+                StateFailure::AudioUnavailable => Failure::AudioUnavailable,
+                StateFailure::PairingRejected => Failure::PairingRejected,
+                StateFailure::PairingTimedOut => Failure::PairingTimedOut,
+                StateFailure::DesktopUnavailable => Failure::DesktopUnavailable,
+                StateFailure::PairingFailed { outcome } => match outcome {
+                    PairFinalOutcome::Declined => Failure::PairingRejected,
+                    PairFinalOutcome::Expired => Failure::PairingTimedOut,
+                    PairFinalOutcome::Busy => Failure::PairingFailed {
+                        outcome: PairOutcome::Busy,
+                    },
+                    PairFinalOutcome::Full => Failure::PairingFailed {
+                        outcome: PairOutcome::Full,
+                    },
+                    PairFinalOutcome::Cancelled | PairFinalOutcome::Committed => {
+                        Failure::PairingFailed {
+                            outcome: PairOutcome::Cancelled,
+                        }
+                    }
+                },
+                StateFailure::AudioFault { stream } => Failure::AudioFault {
+                    stream: match stream {
+                        Stream::Mic => "mic".to_string(),
+                        Stream::Playback => "playback".to_string(),
+                    },
+                },
+                StateFailure::DesktopStorageFailed => Failure::DesktopStorageFailed,
+                StateFailure::LocalStorageFailed => Failure::LocalStorageFailed,
+                StateFailure::EpochExhausted => Failure::EpochExhausted,
+            };
+            assert_eq!(Failure::from(failure), expected);
+        }
+    }
+
+    #[test]
+    fn state_failures_map_cleanly() {
+        assert_eq!(Failure::from(StateFailure::Revoked), Failure::Revoked);
         assert_eq!(
-            Failure::of(other.as_ref()),
-            Failure::Internal {
-                detail: "epoch exhausted".into()
+            Failure::from(StateFailure::InUse {
+                owner: None,
+                generation: Generation(7),
+            }),
+            Failure::InUse {
+                owner: None,
+                generation: 7,
+            }
+        );
+        assert_eq!(
+            Failure::from(StateFailure::ComputerRefused {
+                code: StateCode::RouteConflict,
+            }),
+            Failure::ComputerRefused {
+                reason: Code::RouteConflict,
+            }
+        );
+        assert_eq!(
+            Failure::from(StateFailure::AudioFault {
+                stream: Stream::Mic,
+            }),
+            Failure::AudioFault {
+                stream: "mic".to_string(),
             }
         );
     }

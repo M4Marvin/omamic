@@ -1,21 +1,107 @@
-use crate::Identity;
-use crate::audio::{Audio, AudioInfo, GainLimiter, ListeningStats};
-use crate::failure::{Failure, cause};
-use omamic_core::media::codec::Encoder;
-use omamic_core::media::receiver::Receiver;
-use omamic_core::protocol::{
-    Code, Config, DesktopRoutes, FRAME, MAX_DATAGRAM, Message, Record, Route, Stream,
-    VoiceSettings, close,
+//! Clean-slate phone engine: one process-wide `PhoneEngine` owning a
+//! single-threaded Tokio runtime thread that drives `PhoneCore`, the
+//! serialized `OboeActor`, QUIC v3 connections, and registry persistence.
+//! The engine keeps no protocol or registry state of its own: every
+//! decision is `PhoneCore`'s; this shell only moves bytes and events.
+
+use crate::audio::{AudioInfo, ListeningStats};
+use crate::failure::Failure;
+use crate::helpers::{dto_voice, state_voice};
+use crate::oboe_actor::{LocalAudioPrefs, OboeCmd, OboeHandle, OboeShared, lock_unpoisoned};
+use omamic_core::transport::{self, Control};
+use omamic_state::phone::{
+    ActiveDirections, AudioIntent, AudioPathPrefs, AudioRouteConfig, ConnectTls,
+    ConnectionView as StateConnectionView, DirectionView as StateDirectionView,
+    PairTrust as StatePairTrust, PairingView as StatePairingView, PhoneCore, PhoneEffect,
+    PhoneEvent,
 };
-use omamic_core::transport::{self, Control, MediaSender, Result};
+use omamic_state::registry::PhoneRegistry;
+use omamic_state::types::{
+    CertDer, CloseCode, ConnId, DeviceId, DisplayName, EndpointText, Failure as StateFailure,
+    Fingerprint, Generation, MonoMs, OpId,
+};
+use omamic_state::wire::{self};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc};
+
+const _: () = assert!(omamic_core::protocol::VERSION == omamic_state::wire::VERSION);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Suppression {
+    None,
+    Rnnoise,
+    DeepFilterNet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SuppressionLevel {
+    Light,
+    Balanced,
+    Max,
+    CustomDb(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VoiceChainConfig {
+    pub high_pass: bool,
+    pub voice_gate_expander: bool,
+    pub auto_leveling: bool,
+}
+impl Default for VoiceChainConfig {
+    fn default() -> Self {
+        Self {
+            high_pass: true,
+            voice_gate_expander: true,
+            auto_leveling: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct Settings {
+pub struct VoiceSettings {
+    pub suppression: Suppression,
+    pub level: SuppressionLevel,
+    pub voice_chain: VoiceChainConfig,
+    pub eq_db: Vec<i8>,
+}
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            suppression: Suppression::None,
+            level: SuppressionLevel::Balanced,
+            voice_chain: VoiceChainConfig::default(),
+            eq_db: vec![0, 0, 0],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Route {
+    Mirror { name: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PairTrust {
+    RequireUserConfirm,
+    CameraQr { token: String },
+    UserTrustedMode,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PairingRequest {
+    pub endpoint: SocketAddr,
+    pub expected_fingerprint: Option<String>,
+    pub desktop_name: String,
+    pub phone_name: String,
+    pub trust: PairTrust,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct AudioSettings {
     #[uniffi(default)]
     pub mic: bool,
     #[uniffi(default)]
@@ -30,14 +116,12 @@ pub struct Settings {
     pub source: i32,
     #[uniffi(default)]
     pub output: i32,
-    #[uniffi(default = true)]
-    pub reconnect: bool,
-    #[uniffi(default)]
-    pub takeover: Option<u64>,
     #[uniffi(default)]
     pub raw_supported: bool,
+    #[uniffi(default)]
+    pub takeover: Option<u64>,
 }
-impl Default for Settings {
+impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             mic: false,
@@ -47,14 +131,13 @@ impl Default for Settings {
             input: 0,
             source: 0,
             output: 0,
-            reconnect: true,
-            takeover: None,
             raw_supported: false,
+            takeover: None,
         }
     }
 }
+
 /// Whether `source` is a recording mode the engine accepts; 0 lets it choose.
-/// Modes keep the numbers of Android's `MediaRecorder.AudioSource`.
 #[uniffi::export]
 pub fn is_capture_source(source: i32) -> bool {
     [0, 1, 5, 6, 7, 9, 10].contains(&source)
@@ -63,2807 +146,3036 @@ pub fn is_capture_source(source: i32) -> bool {
 /// Whether applying `next` opens, closes or restarts the phone's audio.
 /// Muting keeps the open audio and only stops or starts the mic stream.
 #[uniffi::export]
-pub fn changes_audio_path(current: Settings, next: Settings) -> bool {
+pub fn changes_audio_path(current: AudioSettings, next: AudioSettings) -> bool {
     current.mic != next.mic
         || current.playback != next.playback
         || current.source != next.source
         || current.input != next.input
         || current.output != next.output
+        || current.raw_supported != next.raw_supported
 }
 
-impl Settings {
-    fn validate(&self) -> Result<()> {
-        if !self.playback_gain.is_finite()
-            || !(0.0..=2.0).contains(&self.playback_gain)
-            || !is_capture_source(self.source)
-            || self.input < 0
-            || self.output < 0
-        {
-            return Err("invalid gain/device".into());
-        }
-        Ok(())
-    }
-}
-fn capture_source(settings: &Settings) -> i32 {
-    if settings.source == 0 {
-        if settings.raw_supported { 9 } else { 6 }
-    } else {
-        settings.source
-    }
-}
-fn capture_sources(settings: &Settings) -> Vec<i32> {
-    let source = capture_source(settings);
-    let mut sources = vec![source];
-    if settings.source == 0 {
-        if source == 9 {
-            sources.push(6);
-        }
-        sources.push(1);
-    }
-    sources.dedup();
-    sources
-}
-
-fn stream_restarts(old: &Settings, desired: &Settings, missing_codec: [bool; 2]) -> [bool; 2] {
-    let source_changed = old.mic && capture_source(old) != capture_source(desired);
-    [
-        desired.mic
-            && !desired.muted
-            && (old.mic != desired.mic
-                || old.muted != desired.muted
-                || old.input != desired.input
-                || source_changed
-                || missing_codec[0]),
-        desired.playback
-            && (old.playback != desired.playback
-                || old.output != desired.output
-                || missing_codec[1]),
-    ]
-}
-fn can_reuse_audio(
-    old: &Settings,
-    desired: &Settings,
-    encoder_present: bool,
-    receiver_present: bool,
-) -> bool {
-    old.mic == desired.mic
-        && old.playback == desired.playback
-        && (!old.mic || capture_source(old) == capture_source(desired))
-        && old.input == desired.input
-        && old.output == desired.output
-        && (!desired.mic || desired.muted || encoder_present || old.muted)
-        && (!desired.playback || receiver_present)
-}
-enum Command {
-    Status,
-    Connect,
-    RefreshRoutes,
-    Forget,
-    Address {
-        endpoint: SocketAddr,
-    },
-    Route {
-        expected_revision: u64,
-        route: Route,
-    },
-    Voice {
-        expected_revision: u64,
-        voice: VoiceSettings,
-    },
-    Set {
-        settings: Settings,
-    },
-    Stop,
-    Disconnect,
-}
-struct Request {
-    command: Command,
-    reply: mpsc::SyncSender<StatusUpdate>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
-pub enum SessionState {
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ConnectionView {
+    NoDesktop,
     Idle,
-    Authenticated,
-    Streaming,
+    Connecting,
     Reconnecting,
+    Connected {
+        endpoint: SocketAddr,
+        fingerprint: String,
+    },
+    Revoked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DirectionView {
+    Stopped,
+    Starting,
+    Running,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingView {
+    Idle,
+    Connecting,
+    AwaitingNonce,
+    AwaitingApproval { code: String },
+    Confirming { code: String },
+    AwaitingFinal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AudioIntentView {
+    Stopped,
+    MicOnly { muted: bool },
+    PlaybackOnly,
+    Duplex { muted: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct Direction {
-    pub running: bool,
+pub struct SavedDesktopView {
+    pub fingerprint: String,
+    pub name: String,
+    pub endpoint: SocketAddr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct EndpointView {
+    pub name: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DesktopRoutesView {
+    pub name: String,
+    pub platform: String,
+    pub mic_available: Option<bool>,
+    pub voice_runtime: Option<String>,
+    pub endpoints: Vec<EndpointView>,
+    pub effective_route: Option<String>,
+    pub resolved: Option<String>,
+    pub revision: u64,
+    pub voice: VoiceSettings,
+    pub suppression_algorithms: Vec<Suppression>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PhoneStateSnapshot {
+    pub version: u64,
+    pub selected: Option<String>,
+    pub connection: ConnectionView,
+    pub intent: AudioIntentView,
+    pub mic: DirectionView,
+    pub playback: DirectionView,
+    pub pairing: PairingView,
+    pub saved: Vec<SavedDesktopView>,
     pub error: Option<Failure>,
-}
-
-/// A poisoned lock is stale state, never a reason to abort the process:
-/// the engine keeps running with the data the last panic left behind.
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Pure reconnect delay for `attempt` (already capped by the caller at 5, but
-/// saturating here too): 500ms doubling to 15s, plus jitter under 250ms.
-fn reconnect_delay(attempt: u32, jitter_sample: u64) -> Duration {
-    let base_ms = (500_u64 << attempt.min(5)).min(15_000);
-    Duration::from_millis(base_ms + jitter_sample % 250)
-}
-
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct Status {
-    pub state: SessionState,
-    pub reconnect_allowed: bool,
-    pub revoked: bool,
-    pub enrolled: bool,
-    pub desktop: SocketAddr,
-    pub connected_endpoint: Option<SocketAddr>,
-    pub desired: Settings,
-    pub microphone: Direction,
-    pub listening: Direction,
-    pub owner: Option<String>,
+    pub desktop_routes: Option<DesktopRoutesView>,
+    pub ownership_owner: Option<String>,
     pub ownership_generation: Option<u64>,
-    pub owned: bool,
-    pub desktop_routes: Option<DesktopRoutes>,
-    pub error: Option<Failure>,
     pub audio: Option<AudioInfo>,
+    pub listening_stats: Option<ListeningStats>,
     pub callback_frames: Option<u64>,
     pub rtt_ms: Option<f64>,
-    pub listening_stats: Option<ListeningStats>,
     pub transport_drops: Option<u64>,
+    pub capture_drops: u64,
+    pub microphone_level: f32,
 }
-
-impl Status {
-    /// Without the readings that change on every packet.
-    pub(crate) fn settled(&self) -> Self {
+impl Default for PhoneStateSnapshot {
+    fn default() -> Self {
         Self {
+            version: 0,
+            selected: None,
+            connection: ConnectionView::NoDesktop,
+            intent: AudioIntentView::Stopped,
+            mic: DirectionView::Stopped,
+            playback: DirectionView::Stopped,
+            pairing: PairingView::Idle,
+            saved: Vec::new(),
+            error: None,
+            desktop_routes: None,
+            ownership_owner: None,
+            ownership_generation: None,
+            audio: None,
+            listening_stats: None,
             callback_frames: None,
             rtt_ms: None,
-            listening_stats: None,
             transport_drops: None,
-            ..self.clone()
+            capture_drops: 0,
+            microphone_level: 0.0,
         }
     }
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct StatusUpdate {
-    pub version: u64,
-    pub status: Status,
+/// App-provided registry persistence (encrypted at rest by the app).
+#[uniffi::export(callback_interface)]
+pub trait RegistryStorage: Send + Sync {
+    fn save(&self, blob: Vec<u8>) -> Result<(), Failure>;
 }
 
-/// The engine's latest status, versioned each time its settled part changes,
-/// and the microphone level, which the engine stores with every captured frame.
-struct Published {
-    latest: Mutex<Latest>,
-    changed: Condvar,
-    level: Arc<AtomicU32>,
-    capture_drops: Arc<AtomicU64>,
+fn state_route(route: &Route) -> omamic_state::types::Route {
+    match route {
+        Route::Mirror { name } => omamic_state::types::Route::Mirror {
+            name: name.as_deref().and_then(EndpointText::new),
+        },
+    }
+}
+
+fn clamp_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn start_event(settings: &AudioSettings) -> PhoneEvent {
+    PhoneEvent::UserStart {
+        takeover: settings.takeover.map(Generation),
+        mic: settings.mic,
+        muted: settings.muted,
+        playback: settings.playback,
+        config: AudioRouteConfig {
+            path: AudioPathPrefs {
+                input: settings.input,
+                source: settings.source,
+                output: settings.output,
+                raw_supported: settings.raw_supported,
+            },
+        },
+    }
+}
+
+fn reachable(endpoint: &SocketAddr) -> bool {
+    use std::net::IpAddr;
+    if endpoint.port() == 0 {
+        return false;
+    }
+    match endpoint.ip() {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+    }
+}
+
+fn project(snap: &omamic_state::phone::PhoneSnapshot, rtt_ms: Option<f64>) -> PhoneStateSnapshot {
+    let connection = match &snap.connection {
+        StateConnectionView::NoDesktop => ConnectionView::NoDesktop,
+        StateConnectionView::Idle => ConnectionView::Idle,
+        StateConnectionView::Connecting => ConnectionView::Connecting,
+        StateConnectionView::Reconnecting => ConnectionView::Reconnecting,
+        StateConnectionView::Connected {
+            endpoint,
+            fingerprint,
+        } => ConnectionView::Connected {
+            endpoint: *endpoint,
+            fingerprint: fingerprint.to_string(),
+        },
+        StateConnectionView::Revoked => ConnectionView::Revoked,
+    };
+    let direction = |view: &StateDirectionView| match view {
+        StateDirectionView::Stopped => DirectionView::Stopped,
+        StateDirectionView::Starting => DirectionView::Starting,
+        StateDirectionView::Running => DirectionView::Running,
+        StateDirectionView::Error(_) => DirectionView::Error,
+    };
+    let pairing = match &snap.pairing {
+        StatePairingView::Idle => PairingView::Idle,
+        StatePairingView::Connecting => PairingView::Connecting,
+        StatePairingView::AwaitingNonce => PairingView::AwaitingNonce,
+        StatePairingView::AwaitingApproval { code } => {
+            PairingView::AwaitingApproval { code: code.clone() }
+        }
+        StatePairingView::Confirming { code } => PairingView::Confirming { code: code.clone() },
+        StatePairingView::AwaitingFinal => PairingView::AwaitingFinal,
+    };
+    let intent = match &snap.intent {
+        AudioIntent::Stopped => AudioIntentView::Stopped,
+        AudioIntent::Active { directions, .. } => match directions {
+            ActiveDirections::MicOnly { muted } => AudioIntentView::MicOnly { muted: *muted },
+            ActiveDirections::PlaybackOnly => AudioIntentView::PlaybackOnly,
+            ActiveDirections::Duplex { muted } => AudioIntentView::Duplex { muted: *muted },
+        },
+    };
+    let desktop_routes = snap
+        .desktop_routes
+        .as_ref()
+        .map(|routes| DesktopRoutesView {
+            name: routes.name.as_str().to_string(),
+            platform: routes.platform.as_str().to_string(),
+            mic_available: routes.mic_available,
+            voice_runtime: routes.voice_runtime.map(|value| format!("{value:?}")),
+            endpoints: routes
+                .endpoints
+                .as_slice()
+                .iter()
+                .map(|endpoint| EndpointView {
+                    name: endpoint.name.as_str().to_string(),
+                    label: endpoint.label.as_str().to_string(),
+                })
+                .collect(),
+            effective_route: routes
+                .effective
+                .as_ref()
+                .and_then(|route| route.output())
+                .map(|text| text.as_str().to_string()),
+            resolved: routes
+                .resolved
+                .as_ref()
+                .map(|text| text.as_str().to_string()),
+            revision: routes.revision.0,
+            voice: dto_voice(&routes.voice),
+            suppression_algorithms: routes
+                .suppression_algorithms
+                .as_slice()
+                .iter()
+                .map(|suppression| match suppression {
+                    omamic_state::types::Suppression::None => Suppression::None,
+                    omamic_state::types::Suppression::Rnnoise => Suppression::Rnnoise,
+                    omamic_state::types::Suppression::DeepFilterNet => Suppression::DeepFilterNet,
+                })
+                .collect(),
+        });
+    PhoneStateSnapshot {
+        version: snap.version,
+        selected: snap.selected.map(|fp| fp.to_string()),
+        connection,
+        intent,
+        mic: direction(&snap.mic),
+        playback: direction(&snap.playback),
+        pairing,
+        saved: snap
+            .saved
+            .iter()
+            .map(|desktop| SavedDesktopView {
+                fingerprint: desktop.fingerprint.to_string(),
+                name: desktop.name.as_str().to_string(),
+                endpoint: desktop.endpoint,
+            })
+            .collect(),
+        error: snap.error.clone().map(|failure| match failure {
+            StateFailure::InUse { owner: None, .. }
+                if !matches!(snap.connection, StateConnectionView::Connected { .. }) =>
+            {
+                Failure::Moved
+            }
+            other => Failure::from(other),
+        }),
+        desktop_routes,
+        ownership_owner: snap
+            .ownership
+            .as_ref()
+            .and_then(|ownership| ownership.owner_name())
+            .map(|name| name.as_str().to_string()),
+        ownership_generation: snap.ownership.as_ref().map(|o| o.generation.0),
+        audio: None,
+        listening_stats: None,
+        callback_frames: None,
+        rtt_ms,
+        transport_drops: None,
+        capture_drops: 0,
+        microphone_level: 0.0,
+    }
 }
 
 #[derive(Default)]
 struct Latest {
     version: u64,
-    status: Option<Status>,
+    snapshot: Option<PhoneStateSnapshot>,
     closed: bool,
 }
+
+pub struct Published {
+    latest: Mutex<Latest>,
+    changed: Condvar,
+    active_quinn: Arc<Mutex<Option<quinn::Connection>>>,
+    #[cfg(test)]
+    entered_wait: AtomicBool,
+}
+
 impl Default for Published {
     fn default() -> Self {
         Self {
-            latest: Mutex::new(Latest::default()),
+            latest: Mutex::default(),
             changed: Condvar::new(),
-            level: Arc::new(AtomicU32::new(0)),
-            capture_drops: Arc::new(AtomicU64::new(0)),
+            active_quinn: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            entered_wait: AtomicBool::new(false),
         }
     }
 }
 
+struct PublishedGuard(Arc<Published>);
+impl Drop for PublishedGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 impl Published {
-    /// Publishes `status` if its settled part changed, and returns the version it carries.
-    fn offer(&self, status: Status) -> u64 {
+    fn offer(&self, snapshot: PhoneStateSnapshot) {
         let mut latest = lock_unpoisoned(&self.latest);
-        if latest
-            .status
-            .as_ref()
-            .is_some_and(|known| known.settled() == status.settled())
-        {
-            latest.version
-        } else {
-            latest.version += 1;
-            latest.status = Some(status);
-            self.changed.notify_all();
-            latest.version
+        if snapshot.version < latest.version {
+            return;
         }
+        latest.version = snapshot.version;
+        latest.snapshot = Some(snapshot);
+        self.changed.notify_all();
     }
     fn close(&self) {
         lock_unpoisoned(&self.latest).closed = true;
         self.changed.notify_all();
     }
-}
-
-#[derive(uniffi::Object)]
-pub struct Engine {
-    tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<Request>>>,
-    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-    worker_thread: std::thread::ThreadId,
-    cancel_notify: Arc<tokio::sync::Notify>,
-    cancelled: Arc<AtomicBool>,
-    /// A request is between send and reply: `stop()` preempts only then.
-    in_flight: Arc<AtomicBool>,
-    published: Arc<Published>,
-}
-#[uniffi::export]
-impl Engine {
-    #[uniffi::constructor]
-    pub fn new(identity: Identity) -> std::result::Result<Arc<Self>, Failure> {
-        Self::start(identity)
-            .map(Arc::new)
-            .map_err(|error| Failure::of(error.as_ref()))
+    fn current(&self, shared: &OboeShared) -> PhoneStateSnapshot {
+        let latest = lock_unpoisoned(&self.latest);
+        let mut snapshot = latest.snapshot.clone().unwrap_or_default();
+        drop(latest);
+        refresh(&mut snapshot, shared, &self.active_quinn);
+        snapshot
     }
-
-    /// Stops pending work at once, from any thread, even mid-command.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.cancel_notify.notify_one();
-    }
-
-    pub fn status(&self) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Status)
-    }
-
-    /// Blocks until the status is newer than version `seen`, or the engine closes.
-    pub fn changes(&self, seen: u64) -> std::result::Result<StatusUpdate, Failure> {
-        let mut latest = lock_unpoisoned(&self.published.latest);
+    fn wait_next(
+        &self,
+        seen_version: u64,
+        shared: &OboeShared,
+    ) -> Result<PhoneStateSnapshot, Failure> {
+        let mut latest = lock_unpoisoned(&self.latest);
+        #[cfg(test)]
+        self.entered_wait.store(true, Ordering::Release);
         loop {
             if latest.closed {
                 return Err(Failure::EngineClosed);
             }
-            if latest.version > seen
-                && let Some(status) = &latest.status
+            if latest.version > seen_version
+                && let Some(snapshot) = &latest.snapshot
             {
-                return Ok(StatusUpdate {
-                    version: latest.version,
-                    status: status.clone(),
-                });
+                let mut snapshot = snapshot.clone();
+                drop(latest);
+                refresh(&mut snapshot, shared, &self.active_quinn);
+                return Ok(snapshot);
             }
-            latest = self.published.changed.wait(latest).unwrap();
+            latest = self
+                .changed
+                .wait(latest)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
+}
 
-    /// The microphone's RMS level over its last frame, or zero while it is off.
-    pub fn microphone_level(&self) -> f32 {
-        f32::from_bits(self.published.level.load(Ordering::Relaxed))
+fn refresh(
+    snapshot: &mut PhoneStateSnapshot,
+    shared: &OboeShared,
+    active_quinn: &Mutex<Option<quinn::Connection>>,
+) {
+    snapshot.microphone_level = f32::from_bits(shared.level.load(Ordering::Relaxed));
+    snapshot.capture_drops = shared.capture_drops.load(Ordering::Relaxed);
+    snapshot.transport_drops = Some(shared.transport_drops.load(Ordering::Relaxed));
+    let info = *lock_unpoisoned(&shared.info);
+    snapshot.audio = info;
+    snapshot.callback_frames = info.map(|_| shared.callback_frames.load(Ordering::Relaxed));
+    snapshot.listening_stats = info.map(|_| *lock_unpoisoned(&shared.listening));
+    if let Some(conn) = lock_unpoisoned(active_quinn).as_ref() {
+        snapshot.rtt_ms = Some(conn.rtt().as_secs_f64() * 1000.0);
+    } else {
+        snapshot.rtt_ms = None;
     }
+}
 
-    /// Ends the engine's work and joins its thread.
-    pub fn shutdown(&self) {
-        self.cancel();
-        self.published.close();
-        let tx = lock_unpoisoned(&self.tx).take();
-        drop(tx);
-        if std::thread::current().id() == self.worker_thread {
+#[derive(Clone)]
+enum Cmd {
+    Connect,
+    Disconnect,
+    Start {
+        settings: AudioSettings,
+        generation: u64,
+    },
+    Stop,
+    SetMuted(bool),
+    SetPlaybackGain(f32),
+    SelectDesktop(String),
+    ForgetDesktop(String),
+    ApplyRoute(Route),
+    ApplyVoice(VoiceSettings),
+    RefreshRoutes,
+    Pair(PairDial),
+    ConfirmPair,
+    CancelPair,
+    DiscoveryAdvert {
+        fingerprint: String,
+        endpoint: SocketAddr,
+    },
+    AudioDevicesChanged,
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct PairDial {
+    endpoint: SocketAddr,
+    id: DeviceId,
+    phone_name: DisplayName,
+    desktop_name: DisplayName,
+    trust: StatePairTrust,
+    phone_nonce: [u8; 32],
+}
+
+/// Monotonic incarnation per engine instance; starts at 1 so the version
+/// sequence of every process-wide engine is strictly increasing.
+static NEXT_INCARNATION: AtomicU32 = AtomicU32::new(1);
+
+#[derive(uniffi::Object)]
+pub struct PhoneEngine {
+    tx: Mutex<Option<mpsc::UnboundedSender<Cmd>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker_thread: std::thread::ThreadId,
+    shutdown_notify: Arc<Notify>,
+    published: Arc<Published>,
+    shared: Arc<OboeShared>,
+    silenced: Arc<AtomicBool>,
+    audio_gen: Arc<AtomicU64>,
+    gate_lock: Mutex<bool>,
+    closed: AtomicBool,
+}
+
+impl PhoneEngine {
+    fn send(&self, cmd: Cmd) {
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let worker = lock_unpoisoned(&self.worker).take();
-        if let Some(worker) = worker {
-            let _ = worker.join();
+        if let Some(tx) = lock_unpoisoned(&self.tx).as_ref() {
+            let _ = tx.send(cmd);
         }
     }
+}
 
-    pub fn status_snapshot(&self) -> std::result::Result<StatusUpdate, Failure> {
-        self.status()
+impl Drop for PhoneEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[uniffi::export]
+impl PhoneEngine {
+    #[uniffi::constructor]
+    pub fn new(
+        stored_registry: Option<Vec<u8>>,
+        storage: Box<dyn RegistryStorage>,
+    ) -> Result<Arc<Self>, Failure> {
+        let storage: Arc<dyn RegistryStorage> = Arc::from(storage);
+        let loaded = stored_registry.as_deref().and_then(|bytes| {
+            serde_json::from_slice::<PhoneRegistry>(bytes)
+                .ok()
+                .or_else(|| PhoneRegistry::from_v2_json(bytes).ok())
+        });
+        let (registry, fresh) = match loaded {
+            Some(registry) => (registry, false),
+            None => {
+                let generated =
+                    rcgen::generate_simple_self_signed(vec!["omamic.local".to_string()]).map_err(
+                        |error| Failure::Internal {
+                            detail: error.to_string(),
+                        },
+                    )?;
+                let cert = CertDer::new(generated.cert.der().to_vec()).ok_or_else(|| {
+                    Failure::Internal {
+                        detail: "generated certificate out of bounds".to_string(),
+                    }
+                })?;
+                let key = generated.signing_key.serialize_der();
+                let registry = PhoneRegistry::new(cert, key).ok_or_else(|| Failure::Internal {
+                    detail: "generated identity is invalid".to_string(),
+                })?;
+                (registry, true)
+            }
+        };
+        if fresh {
+            let blob = serde_json::to_vec(&registry).map_err(|error| Failure::Internal {
+                detail: error.to_string(),
+            })?;
+            storage.save(blob)?;
+        }
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|error| Failure::Internal {
+            detail: error.to_string(),
+        })?;
+        let incarnation = NEXT_INCARNATION.fetch_add(1, Ordering::Relaxed);
+        let jitter = u64::from_le_bytes(random[8..].try_into().expect("eight bytes"));
+        let core = PhoneCore::new(incarnation, registry, jitter);
+        let published = Arc::new(Published::default());
+        published.offer(project(&core.snapshot(), None));
+        let shared = Arc::new(OboeShared::default());
+        let silenced = Arc::new(AtomicBool::new(false));
+        let audio_gen = Arc::new(AtomicU64::new(0));
+        let shutdown_notify = Arc::new(Notify::new());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let loop_published = published.clone();
+        let loop_shared = shared.clone();
+        let loop_silenced = silenced.clone();
+        let loop_audio_gen = audio_gen.clone();
+        let loop_active_quinn = published.active_quinn.clone();
+        let loop_notify = shutdown_notify.clone();
+        let worker = std::thread::Builder::new()
+            .name("omamic-phone".to_string())
+            .spawn(move || {
+                crate::platform::log_panics();
+                crate::platform::raise_thread_priority();
+                let guard = PublishedGuard(loop_published.clone());
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(_) => return,
+                };
+                runtime.block_on(run_loop(LoopArgs {
+                    core,
+                    cmd_rx,
+                    evt_rx,
+                    evt_tx,
+                    published: loop_published,
+                    shared: loop_shared,
+                    silenced: loop_silenced,
+                    audio_gen: loop_audio_gen,
+                    active_quinn: loop_active_quinn,
+                    shutdown_notify: loop_notify,
+                    storage,
+                }));
+                drop(guard);
+                runtime.shutdown_timeout(Duration::from_secs(5));
+            })
+            .map_err(|error| Failure::Internal {
+                detail: error.to_string(),
+            })?;
+        let worker_thread = worker.thread().id();
+        Ok(Arc::new(Self {
+            tx: Mutex::new(Some(cmd_tx)),
+            worker: Mutex::new(Some(worker)),
+            worker_thread,
+            shutdown_notify,
+            published,
+            shared,
+            silenced,
+            audio_gen,
+            gate_lock: Mutex::new(false),
+            closed: AtomicBool::new(false),
+        }))
     }
 
-    pub fn apply_settings(&self, settings: Settings) -> std::result::Result<StatusUpdate, Failure> {
-        self.set(settings)
+    pub fn snapshot(&self) -> PhoneStateSnapshot {
+        self.published.current(&self.shared)
     }
 
-    pub fn set_route(
-        &self,
-        expected_revision: u64,
-        route: Route,
-    ) -> std::result::Result<StatusUpdate, Failure> {
-        self.route(expected_revision, route)
+    pub fn next_snapshot(&self, seen_version: u64) -> Result<PhoneStateSnapshot, Failure> {
+        self.published.wait_next(seen_version, &self.shared)
     }
 
-    pub fn set_voice(
-        &self,
-        expected_revision: u64,
-        voice: VoiceSettings,
-    ) -> std::result::Result<StatusUpdate, Failure> {
-        self.voice(expected_revision, voice)
-    }
-
-    pub fn disconnect(&self) -> std::result::Result<StatusUpdate, Failure> {
-        // Preempt any in-flight Connect/Set instead of queueing behind it.
-        // The run loop resets the one-shot cancel flag after handling it.
-        self.cancel();
-        self.request(Command::Disconnect)
+    pub fn microphone_level(&self) -> f32 {
+        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
     }
 
     pub fn capture_drops(&self) -> u64 {
-        self.published.capture_drops.load(Ordering::Relaxed)
+        self.shared.capture_drops.load(Ordering::Relaxed)
     }
 
-    pub fn connect(&self) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Connect)
+    pub fn connect(&self) {
+        self.send(Cmd::Connect);
     }
 
-    pub fn refresh_routes(&self) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::RefreshRoutes)
+    pub fn disconnect(&self) {
+        let _guard = lock_unpoisoned(&self.gate_lock);
+        self.silenced.store(true, Ordering::Release);
+        self.audio_gen.fetch_add(1, Ordering::AcqRel);
+        self.send(Cmd::Disconnect);
     }
 
-    pub fn forget(&self) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Forget)
-    }
-
-    pub fn address(&self, endpoint: SocketAddr) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Address { endpoint })
-    }
-
-    pub fn route(
-        &self,
-        expected_revision: u64,
-        route: Route,
-    ) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Route {
-            expected_revision,
-            route,
-        })
-    }
-
-    pub fn voice(
-        &self,
-        expected_revision: u64,
-        voice: VoiceSettings,
-    ) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Voice {
-            expected_revision,
-            voice,
-        })
-    }
-
-    pub fn set(&self, settings: Settings) -> std::result::Result<StatusUpdate, Failure> {
-        self.request(Command::Set { settings })
-    }
-
-    pub fn stop(&self) -> std::result::Result<StatusUpdate, Failure> {
-        // Preempt only a slow in-flight connect/Set. When idle-connected,
-        // let Command::Stop run its clean release instead of the cancel
-        // path dropping the QUIC connection out from under it.
-        if self.in_flight.load(Ordering::Acquire) {
-            self.cancel();
+    pub fn start(&self, settings: AudioSettings) {
+        let shutting_down = lock_unpoisoned(&self.gate_lock);
+        if *shutting_down {
+            return;
         }
-        self.request(Command::Stop)
+        if settings.mic || settings.playback {
+            let generation = if self.silenced.swap(false, Ordering::AcqRel) {
+                self.audio_gen
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1)
+            } else {
+                self.audio_gen.load(Ordering::Acquire)
+            };
+            self.send(Cmd::Start {
+                settings,
+                generation,
+            });
+        } else {
+            self.silenced.store(true, Ordering::Release);
+            self.audio_gen.fetch_add(1, Ordering::AcqRel);
+            self.send(Cmd::Stop);
+        }
     }
-}
 
-impl Engine {
-    fn start(identity: Identity) -> Result<Self> {
-        crate::platform::log_panics();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        let cancel_notify = Arc::new(tokio::sync::Notify::new());
-        let stopped = cancel_notify.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = cancelled.clone();
-        let published = Arc::new(Published::default());
-        let worker_published = published.clone();
-        let in_flight = Arc::new(AtomicBool::new(false));
-        let worker = std::thread::Builder::new()
-            .name("omamic-engine".into())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(move || {
-                crate::platform::raise_thread_priority();
-                struct ClosePublished(Arc<Published>);
-                impl Drop for ClosePublished {
-                    fn drop(&mut self) {
-                        self.0.close();
-                    }
+    pub fn stop(&self) {
+        let _guard = lock_unpoisoned(&self.gate_lock);
+        self.silenced.store(true, Ordering::Release);
+        self.audio_gen.fetch_add(1, Ordering::AcqRel);
+        self.send(Cmd::Stop);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.send(Cmd::SetMuted(muted));
+    }
+
+    pub fn set_playback_gain(&self, gain: f32) {
+        self.send(Cmd::SetPlaybackGain(gain));
+    }
+
+    pub fn select_desktop(&self, fingerprint: String) {
+        self.send(Cmd::SelectDesktop(fingerprint));
+    }
+
+    pub fn forget_desktop(&self, fingerprint: String) {
+        self.send(Cmd::ForgetDesktop(fingerprint));
+    }
+
+    pub fn apply_route(&self, route: Route) {
+        self.send(Cmd::ApplyRoute(route));
+    }
+
+    pub fn apply_voice(&self, voice: VoiceSettings) {
+        self.send(Cmd::ApplyVoice(voice));
+    }
+
+    pub fn refresh_routes(&self) {
+        self.send(Cmd::RefreshRoutes);
+    }
+
+    pub fn pair(&self, target: PairingRequest) -> Result<(), Failure> {
+        if !reachable(&target.endpoint) {
+            return Err(Failure::Internal {
+                detail: "pairing endpoint is not reachable".to_string(),
+            });
+        }
+        let expected = match target
+            .expected_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => Some(
+                Fingerprint::parse_hex(text).ok_or_else(|| Failure::Internal {
+                    detail: "invalid pairing fingerprint".to_string(),
+                })?,
+            ),
+            None => None,
+        };
+        let trust =
+            match &target.trust {
+                PairTrust::RequireUserConfirm => StatePairTrust::RequireUserConfirm { expected },
+                PairTrust::UserTrustedMode => match expected {
+                    Some(expected) => StatePairTrust::UserTrustedMode { expected },
+                    None => StatePairTrust::RequireUserConfirm { expected: None },
+                },
+                PairTrust::CameraQr { token } => {
+                    let expected = expected.ok_or_else(|| Failure::Internal {
+                        detail: "camera QR pairing requires a fingerprint".to_string(),
+                    })?;
+                    let token = omamic_state::pairing_uri::PairingToken::parse_hex(token)
+                        .ok_or_else(|| Failure::Internal {
+                            detail: "invalid pairing token".to_string(),
+                        })?;
+                    StatePairTrust::CameraQr { expected, token }
                 }
-                let _guard = ClosePublished(worker_published.clone());
-                runtime.block_on(Box::pin(run(
-                    identity,
-                    rx,
-                    stopped,
-                    worker_cancelled,
-                    &worker_published,
-                )));
+            };
+        let desktop_name =
+            DisplayName::new(target.desktop_name).ok_or_else(|| Failure::Internal {
+                detail: "invalid desktop name".to_string(),
             })?;
-        let worker_thread = worker.thread().id();
-        Ok(Self {
-            tx: std::sync::Mutex::new(Some(tx)),
-            worker: std::sync::Mutex::new(Some(worker)),
-            worker_thread,
-            cancel_notify,
-            cancelled,
-            in_flight,
-            published,
-        })
-    }
-    fn request(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
-        self.in_flight.store(true, Ordering::Release);
-        let result = self.request_inner(command);
-        self.in_flight.store(false, Ordering::Release);
-        result
+        let phone_name = DisplayName::new(target.phone_name).ok_or_else(|| Failure::Internal {
+            detail: "invalid phone name".to_string(),
+        })?;
+        let mut id = [0u8; 16];
+        let mut nonce = [0u8; 32];
+        if getrandom::fill(&mut id).is_err() || getrandom::fill(&mut nonce).is_err() {
+            return Err(Failure::Internal {
+                detail: "pairing randomness unavailable".to_string(),
+            });
+        }
+        if nonce == [0u8; 32] {
+            nonce[0] = 1;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Failure::EngineClosed);
+        }
+        let tx = lock_unpoisoned(&self.tx);
+        let Some(tx) = tx.as_ref() else {
+            return Err(Failure::EngineClosed);
+        };
+        tx.send(Cmd::Pair(PairDial {
+            endpoint: target.endpoint,
+            id: DeviceId(id),
+            phone_name,
+            desktop_name,
+            trust,
+            phone_nonce: nonce,
+        }))
+        .map_err(|_| Failure::EngineClosed)
     }
 
-    fn request_inner(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
-        let (reply, result) = mpsc::sync_channel(1);
-        let sender = self
-            .tx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .cloned()
-            .ok_or(Failure::EngineClosed)?;
-        sender
-            .try_send(Request { command, reply })
-            .map_err(|error| match error {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => Failure::EngineBusy,
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => Failure::EngineClosed,
-            })?;
-        result
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|_| Failure::ControlTimeout)
+    pub fn confirm_pair(&self) {
+        self.send(Cmd::ConfirmPair);
     }
-}
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.cancel_notify.notify_one();
+
+    pub fn cancel_pair(&self) {
+        self.send(Cmd::CancelPair);
+    }
+
+    pub fn discovery_advert(&self, fingerprint: String, endpoint: SocketAddr) {
+        self.send(Cmd::DiscoveryAdvert {
+            fingerprint,
+            endpoint,
+        });
+    }
+
+    pub fn audio_devices_changed(&self) {
+        self.send(Cmd::AudioDevicesChanged);
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let mut shutting_down = lock_unpoisoned(&self.gate_lock);
+            *shutting_down = true;
+            self.silenced.store(true, Ordering::Release);
+            self.audio_gen.fetch_add(1, Ordering::AcqRel);
+            self.closed.store(true, Ordering::Release);
+            self.shutdown_notify.notify_waiters();
+            if let Some(tx) = lock_unpoisoned(&self.tx).take() {
+                let _ = tx.send(Cmd::Shutdown);
+                drop(tx);
+            }
+        }
         self.published.close();
-        let tx = lock_unpoisoned(&self.tx).take();
-        drop(tx);
-        if std::thread::current().id() != self.worker_thread {
-            let worker = lock_unpoisoned(&self.worker).take();
-            if let Some(worker) = worker {
-                let _ = worker.join();
-            }
-        }
-    }
-}
-
-/// Baselines for media-error telemetry. The counters themselves live on
-/// the realtime bridge (`Audio`); this lives on `Media` and must be reset
-/// every time the audio is replaced — see `Media::replace_audio`.
-#[derive(Default)]
-struct MediaErrorTracker {
-    logged_push_errors: u64,
-    logged_render_errors: u64,
-    logged_dropped_packets: u64,
-    logged_dropped_datagrams: u64,
-    last_error_log: Option<Instant>,
-}
-
-impl MediaErrorTracker {
-    fn poll(&mut self, audio: &Audio, dropped_datagrams: u64, force_flush: bool) {
-        self.poll_counters(
-            audio.push_errors(),
-            audio.render_errors(),
-            audio.dropped_packets(),
-            dropped_datagrams,
-            force_flush,
-        );
-    }
-
-    fn poll_counters(
-        &mut self,
-        push: u64,
-        render: u64,
-        packets: u64,
-        dropped_datagrams: u64,
-        force_flush: bool,
-    ) {
-        let no_deltas = push.saturating_sub(self.logged_push_errors) == 0
-            && render.saturating_sub(self.logged_render_errors) == 0
-            && packets.saturating_sub(self.logged_dropped_packets) == 0
-            && dropped_datagrams.saturating_sub(self.logged_dropped_datagrams) == 0;
-        if no_deltas {
+        if std::thread::current().id() == self.worker_thread {
             return;
         }
-        let now = Instant::now();
-        let due = force_flush
-            || self
-                .last_error_log
-                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
-        if !due {
-            return;
-        }
-        self.logged_push_errors = push;
-        self.logged_render_errors = render;
-        self.logged_dropped_packets = packets;
-        self.logged_dropped_datagrams = dropped_datagrams;
-        self.last_error_log = Some(now);
-        crate::platform::log_warning(&format!(
-            "playback media errors: push={push} render={render} dropped_packets={packets} dropped_datagrams={dropped_datagrams}"
-        ));
-    }
-
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-}
-
-struct Media {
-    connection: quinn::Connection,
-    audio: Option<Audio>,
-    listening: Option<Config>,
-    encoder: Option<Encoder>,
-    outbox: Outbox,
-    settings: Settings,
-    captured: [f32; FRAME],
-    rms: Arc<AtomicU32>,
-    last_capture_at: Instant,
-    captured_len: usize,
-    capture_block: Option<crate::audio::Captured>,
-    capture_offset: usize,
-    microphone_level: GainLimiter,
-    dropped_datagrams: u64,
-    media_errors: MediaErrorTracker,
-}
-impl Media {
-    fn new(connection: quinn::Connection, rms: Arc<AtomicU32>) -> Self {
-        Self {
-            connection,
-            audio: None,
-            encoder: None,
-            listening: None,
-            outbox: Outbox::new(),
-            settings: Settings::default(),
-            captured: [0.0; FRAME],
-            rms,
-            last_capture_at: Instant::now(),
-            captured_len: 0,
-            capture_block: None,
-            capture_offset: 0,
-            microphone_level: GainLimiter::new(1.0),
-            dropped_datagrams: 0,
-            media_errors: MediaErrorTracker::default(),
-        }
-    }
-    fn clear(&mut self) {
-        self.replace_audio(None);
-        self.listening = None;
-        self.encoder = None;
-        self.captured_len = 0;
-        self.rms.store(0, Ordering::Relaxed);
-        self.last_capture_at = Instant::now();
-        self.capture_block = None;
-        self.capture_offset = 0;
-        self.outbox.pending = None;
-        self.outbox.sender = MediaSender::default();
-        self.dropped_datagrams = 0;
-    }
-    /// The only way `audio` is replaced: flush the outgoing audio's final
-    /// error deltas, then reset baselines so the next audio's fresh counters
-    /// can never be compared against the previous audio's totals.
-    fn replace_audio(&mut self, next: Option<Audio>) {
-        if let Some(audio) = &self.audio {
-            self.media_errors.poll(audio, self.dropped_datagrams, true);
-        }
-        self.media_errors.reset();
-        self.audio = next;
-    }
-    fn listen(&mut self, config: Option<Config>) -> Result<()> {
-        self.listening = config;
-        if let Some(audio) = &mut self.audio {
-            let receiver = config.map(Receiver::try_new).transpose()?.map(Box::new);
-            audio.listen(receiver)?;
-        }
-        Ok(())
-    }
-    async fn event(&mut self) -> Result<()> {
-        tokio::select! {
-            packet = self.connection.read_datagram() => {
-                let packet = packet?;
-                if self.listening.is_some() && let Some(audio) = &mut self.audio {
-                    audio.push_packet(&packet);
-                } else {
-                    self.dropped_datagrams += 1;
-                }
-                self.handoffs().await?;
-            }
-            ready = omamic_core::optional(self.audio.as_ref().map(|audio| audio.wake.wait())) => {
-                ready?;
-                self.handoffs().await?;
-            }
-        }
-        Ok(())
-    }
-    async fn handoffs(&mut self) -> Result<()> {
-        if let Some(audio) = &self.audio {
-            self.media_errors.poll(audio, self.dropped_datagrams, false);
-        }
-        let Some(audio) = &mut self.audio else {
-            return Ok(());
-        };
-        if audio.fault() {
-            // A fault discards any partial frame: keeping a full length
-            // would overflow the buffer on the next callback.
-            self.captured_len = 0;
-            audio.silence();
-            return Ok(());
-        }
-        audio.collect();
-        audio.set_playback_gain(self.settings.playback_gain);
-        if self.last_capture_at.elapsed() > Duration::from_millis(40) {
-            self.outbox.pending = None;
-        }
-        for _ in 0..32 {
-            // event() is cancelled whenever a control/status request wins select!.
-            // Keep both the encoded packet and the unread callback samples in
-            // Media until the transport has actually accepted them.
-            self.outbox.flush(&self.connection).await?;
-            if self.capture_block.is_none() {
-                self.capture_block = audio.capture();
-                self.capture_offset = 0;
-                if self.capture_block.as_ref().is_some_and(|block| block.gap) {
-                    self.captured_len = 0;
-                }
-            }
-            let Some(block) = &self.capture_block else {
-                break;
-            };
-            if block.at.elapsed() > Duration::from_millis(40) {
-                self.capture_block = None;
-                self.captured_len = 0;
-                self.outbox.pending = None;
-                continue;
-            }
-            let Some(e) = &mut self.encoder else {
-                self.capture_block = None;
-                continue;
-            };
-            while self.capture_offset < block.len {
-                let s = block.samples[self.capture_offset];
-                self.capture_offset += 1;
-                if !push_sample(&mut self.captured, &mut self.captured_len, s) {
-                    continue;
-                }
-                if audio.fault() {
-                    audio.silence();
-                    return Err(Failure::AudioDiscontinuity.into());
-                }
-                self.microphone_level.process::<1>(&mut self.captured, 1.0);
-                let rms = (self.captured.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-                self.rms.store(rms.to_bits(), Ordering::Relaxed);
-                self.last_capture_at = Instant::now();
-                let limit = self.connection.max_datagram_size().unwrap_or(0);
-                // Tight/zero path limit: drop this frame (step the bitrate
-                // down) instead of failing the whole session.
-                if !e.fits(limit) {
-                    self.outbox.sender.note_oversized();
-                    e.adapt(false, Instant::now())?;
-                    self.outbox.log_oversized();
-                    continue;
-                }
-                let len = match e.encode(&self.captured, &mut self.outbox.packet, limit) {
-                    Ok(len) => len,
-                    Err("codec frame/limit") => {
-                        self.outbox.sender.note_oversized();
-                        e.adapt(false, Instant::now())?;
-                        self.outbox.log_oversized();
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if audio.fault() {
-                    audio.silence();
-                    return Err(Failure::AudioDiscontinuity.into());
-                }
-                self.outbox.pending = Some(len);
-                e.adapt(self.outbox.flush(&self.connection).await?, Instant::now())?;
-            }
-            self.capture_block = None;
-        }
-        Ok(())
-    }
-}
-
-/// Copies one captured sample into the frame buffer and reports whether the
-/// frame became full. The length is reset as the frame completes, before any
-/// caller can bail out on a fault: a full length left behind would overflow
-/// the buffer on the very next sample.
-fn push_sample(buffer: &mut [f32], len: &mut usize, sample: f32) -> bool {
-    buffer[*len] = sanitize(sample);
-    *len += 1;
-    if *len < buffer.len() {
-        return false;
-    }
-    *len = 0;
-    true
-}
-
-/// The encoded microphone packet on its way out. It stays pending until the
-/// transport takes it, because `Media::event` can be cancelled mid-send.
-struct Outbox {
-    sender: MediaSender,
-    packet: [u8; MAX_DATAGRAM],
-    pending: Option<usize>,
-    dropped: u64,
-    last_oversized_logged: u64,
-    last_oversize_log: Option<Instant>,
-}
-
-impl Outbox {
-    fn new() -> Self {
-        Self {
-            sender: MediaSender::default(),
-            packet: [0; MAX_DATAGRAM],
-            pending: None,
-            dropped: 0,
-            last_oversized_logged: 0,
-            last_oversize_log: None,
-        }
-    }
-
-    /// Rate-limited warning when the oversized-drop counter moves.
-    fn log_oversized(&mut self) {
-        let oversized = self.sender.oversized();
-        if oversized != self.last_oversized_logged {
-            let now = Instant::now();
-            let due = self
-                .last_oversize_log
-                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
-            if due {
-                self.last_oversized_logged = oversized;
-                self.last_oversize_log = Some(now);
-                crate::platform::log_warning(&format!(
-                    "media packet exceeded path limit; dropped ({oversized} total)"
-                ));
-            }
-        }
-    }
-
-    /// Sends the pending packet, if any; false when the transport dropped it.
-    async fn flush(&mut self, connection: &quinn::Connection) -> Result<bool> {
-        let Some(len) = self.pending else {
-            return Ok(true);
-        };
-        let sent = self.sender.send(connection, &self.packet[..len]).await?;
-        self.log_oversized();
-        if !sent {
-            self.dropped += 1;
-        }
-        self.pending = None;
-        Ok(sent)
-    }
-}
-
-fn sanitize(sample: f32) -> f32 {
-    if sample.is_finite() {
-        sample.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    }
-}
-/// How often a phone that does not own the audio asks who does.
-const OBSERVE_PERIOD: Duration = Duration::from_secs(1);
-
-struct Connected {
-    _endpoint: quinn::Endpoint,
-    control: Control,
-    media: Box<Media>,
-    request: u32,
-    /// Requests that timed out. The computer answers in order, so their late
-    /// replies come before any newer one and are dropped.
-    unanswered: u32,
-    epoch: u32,
-    revision: u64,
-    running: [Option<Config>; 2],
-    direction_errors: [Option<Failure>; 2],
-    desktop: Option<DesktopRoutes>,
-    owner: Option<String>,
-    generation: u64,
-    owned: bool,
-    capture_lost: bool,
-    /// The computer says the virtual microphone is gone while we are
-    /// sending ours; handled once this event loop pass ends.
-    mic_lost: bool,
-}
-type Handoff = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<Connected>>>>>;
-impl Drop for Connected {
-    fn drop(&mut self) {
-        self.media.clear();
-        self.media.connection.close(close::ENDED, b"phone stopped");
-    }
-}
-impl Connected {
-    /// Cancelled whenever the supervisor has anything else to do, so it never
-    /// waits on a reply; the supervisor acts on pushes after it.
-    async fn event(&mut self) -> Result<()> {
-        let capture_deadline =
-            tokio::time::Instant::from_std(self.media.last_capture_at + Duration::from_secs(3));
-        let watching_capture = self.media.encoder.is_some() && self.media.audio.is_some();
-        tokio::select! {
-            result = self.media.event() => result,
-            _ = tokio::time::sleep_until(capture_deadline), if watching_capture => {
-                Err(Failure::AudioDiscontinuity.into())
-            }
-            record = self.control.read() => match record? {
-                Record { request_id: 0, message, .. } => self.pushed(message),
-                _ if self.unanswered > 0 => {
-                    self.unanswered -= 1;
-                    Ok(())
-                }
-                _ => Err(Failure::UnexpectedReply.into()),
-            }
-        }
-    }
-    async fn stop_listening(&mut self) -> Result<()> {
-        let mut remaining = self.media.settings.clone();
-        remaining.playback = false;
-        self.apply(&remaining).await?;
-        self.direction_errors[1] = Some(Failure::ComputerRefused {
-            reason: Code::RouteConflict,
-        });
-        self.refresh_routes().await
-    }
-
-    /// The computer says its virtual microphone is gone; stop ours and say
-    /// why, with the connection still up for listening and retries.
-    async fn stop_microphone(&mut self) -> Result<()> {
-        let mut remaining = self.media.settings.clone();
-        remaining.mic = false;
-        self.apply(&remaining).await?;
-        self.direction_errors[0] = Some(Failure::ComputerRefused {
-            reason: Code::RouteConflict,
-        });
-        self.refresh_routes().await
-    }
-    fn pushed(&mut self, message: Message) -> Result<()> {
-        match message {
-            Message::Capabilities {
-                desktop: Some(desktop),
-                ..
-            } => {
-                let mic_gone = desktop.mic_available == Some(false)
-                    && self.media.encoder.is_some()
-                    && !self
-                        .desktop
-                        .as_ref()
-                        .is_some_and(|d| d.mic_available == Some(false));
-                self.revision = desktop.revision;
-                self.desktop = Some(desktop);
-                self.mic_lost |= mic_gone;
-            }
-            Message::Error {
-                code: Code::RouteConflict,
-            } => self.capture_lost = true,
-            _ => return Err(Failure::UnexpectedReply.into()),
-        }
-        Ok(())
-    }
-    async fn rpc(&mut self, message: Message) -> Result<Message> {
-        self.rpc_within(message, Duration::from_secs(5)).await
-    }
-    async fn rpc_within(&mut self, message: Message, limit: Duration) -> Result<Message> {
-        self.request = self.request.wrapping_add(1).max(1);
-        self.control
-            .write(&Record::new(self.request, message))
-            .await?;
-        let deadline = tokio::time::sleep(limit);
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    self.unanswered += 1;
-                    return Err(Failure::ControlTimeout.into());
-                }
-                record = self.control.read() => {
-                    let record = record?;
-                    if record.request_id == 0 {
-                        self.pushed(record.message)?;
-                        continue;
-                    }
-                    if record.request_id != self.request && self.unanswered > 0 {
-                        self.unanswered -= 1;
-                        continue;
-                    }
-                    if record.request_id != self.request {
-                        return Err(Failure::UnexpectedReply.into());
-                    }
-                    if let Message::Status { revision, running } = &record.message {
-                        self.revision = *revision;
-                        self.running = *running;
-                    }
-                    if let Message::Ownership { generation, owner, owned } = &record.message {
-                        self.generation = *generation;
-                        self.owner = owner.clone();
-                        self.owned = *owned;
-                    }
-                    return Ok(record.message);
-                }
-                result = self.media.event() => { result?; }
-            }
-        }
-    }
-    async fn refresh_routes(&mut self) -> Result<()> {
-        match self.rpc(Message::Capabilities { desktop: None }).await? {
-            Message::Capabilities { desktop } => {
-                if let Some(d) = &desktop {
-                    self.revision = d.revision;
-                }
-                self.desktop = desktop;
-                Ok(())
-            }
-            _ => Err(Failure::UnexpectedReply.into()),
-        }
-    }
-    async fn route(
-        &mut self,
-        expected_revision: u64,
-        route: Route,
-        desired: &Settings,
-    ) -> Result<Option<Failure>> {
-        self.acquire(None).await?;
-        self.refresh_routes().await?;
-        if expected_revision != self.revision {
-            return Ok(Some(Failure::OutputsChanged));
-        }
-        if self.running[1].is_some() {
-            let _ = self
-                .rpc(Message::Stop {
-                    stream: Stream::Playback,
-                })
-                .await?;
-        }
-        self.media.listen(None)?;
-        let response = self
-            .rpc(Message::ApplySettings {
-                expected_revision,
-                route,
-            })
-            .await?;
-        self.refresh_routes().await?;
-        let old = &self.media.settings;
-        let can_preserve_audio = self.media.audio.is_some()
-            && old.mic == desired.mic
-            && old.muted == desired.muted
-            && old.source == desired.source
-            && old.input == desired.input
-            && old.output == desired.output;
-        if can_preserve_audio {
-            self.media.settings = desired.clone();
-            self.media.settings.playback = false;
-            if desired.playback {
-                match self.start_stream(Stream::Playback).await? {
-                    Ok(config) => {
-                        self.media.listen(Some(config))?;
-                        self.media.settings.playback = true;
-                        self.direction_errors[1] = None;
-                    }
-                    Err(code) => {
-                        self.direction_errors[1] = Some(Failure::ComputerRefused { reason: code });
-                    }
-                }
-            }
-        } else {
-            self.media.settings.playback = false;
-            self.apply(desired).await?;
-        }
-        Ok(match response {
-            Message::Status { .. } => None,
-            Message::Error { code } => Some(Failure::ComputerRefused { reason: code }),
-            _ => Some(Failure::UnexpectedReply),
-        })
-    }
-    async fn voice(
-        &mut self,
-        expected_revision: u64,
-        voice: omamic_core::protocol::VoiceSettings,
-    ) -> Result<Option<Failure>> {
-        self.acquire(None).await?;
-        let response = self
-            .rpc(Message::ApplyVoice {
-                expected_revision,
-                voice,
-            })
-            .await?;
-        self.refresh_routes().await?;
-        if !self.media.settings.playback && !self.media.settings.mic {
-            self.release().await?;
-        }
-        Ok(match response {
-            Message::Status { .. } => None,
-            Message::Error { code } => Some(Failure::ComputerRefused { reason: code }),
-            _ => Some(Failure::UnexpectedReply),
-        })
-    }
-    async fn stop_streams(&mut self) -> Result<()> {
-        self.media.clear(); // immediate local mute before any reliable RPC
-        for stream in Stream::ALL {
-            if self.running[stream.index()].is_some()
-                && !matches!(
-                    self.rpc(Message::Stop { stream }).await?,
-                    Message::Status { .. }
-                )
-            {
-                return Err(Failure::UnexpectedReply.into());
-            }
-        }
-        self.media.settings.mic = false;
-        self.media.settings.playback = false;
-        Ok(())
-    }
-    async fn release(&mut self) -> Result<()> {
-        self.stop_streams().await?;
-        if self.owned {
-            self.rpc(Message::Release {}).await?;
-        }
-        Ok(())
-    }
-    async fn acquire(&mut self, expected: Option<u64>) -> Result<()> {
-        if !self.owned {
-            self.rpc(Message::Acquire {
-                expected_generation: expected,
-            })
-            .await?;
-            if !self.owned && expected.is_some_and(|g| g != self.generation) {
-                self.rpc(Message::Acquire {
-                    expected_generation: Some(self.generation),
-                })
-                .await?;
-            }
-            if !self.owned {
-                return Err(Failure::InUse {
-                    owner: self.owner.clone(),
-                }
-                .into());
-            }
-            self.refresh_routes().await?;
-        }
-        Ok(())
-    }
-    async fn apply(&mut self, desired: &Settings) -> Result<()> {
-        if !desired.mic && !desired.playback {
-            return self.release().await;
-        }
-        self.acquire(desired.takeover).await?;
-        let reusable = self
-            .media
-            .audio
-            .as_ref()
-            .is_some_and(|audio| !audio.fault())
-            && can_reuse_audio(
-                &self.media.settings,
-                desired,
-                self.media.encoder.is_some(),
-                self.media.listening.is_some(),
-            );
-        if reusable {
-            if desired.mic && self.media.settings.muted != desired.muted {
-                if desired.muted {
-                    self.mute().await?;
-                } else {
-                    self.unmute().await?;
-                }
-            }
-            self.media.settings = desired.clone();
-            return Ok(());
-        }
-        let wanted = [desired.mic && !desired.muted, desired.playback];
-        self.stop_restarted(desired, wanted).await?;
-        self.media.settings = desired.clone();
-        self.direction_errors = [None, None];
-        if wanted == [false, false] {
-            return Ok(());
-        }
-        let (mut audio, mut enabled, errors) = tokio::task::spawn_blocking({
-            let desired = desired.clone();
-            move || Self::open_audio(&desired, wanted)
-        })
-        .await??;
-        self.direction_errors = errors;
-        self.run_streams(&mut enabled).await?;
-        if enabled != wanted {
-            drop(audio);
-            let [mic, playback] = enabled;
-            if !mic && !playback {
-                return Err(Failure::Refused.into());
-            }
-            let source = capture_source(desired);
-            audio = Audio::open(mic, playback, desired.input, desired.output, source)?;
-        }
-        audio.set_playback_gain(desired.playback_gain);
-        audio.start()?;
-        self.media.last_capture_at = Instant::now();
-        [self.media.settings.mic, self.media.settings.playback] = enabled;
-        self.media.replace_audio(Some(audio));
-        self.media.listen(self.media.listening)
-    }
-
-    /// Stops the running streams `enabled` leaves out and starts the rest. A
-    /// stream the computer refuses is cleared from `enabled`.
-    async fn run_streams(&mut self, enabled: &mut [bool; 2]) -> Result<()> {
-        for stream in Stream::ALL {
-            if !enabled[stream.index()] && self.running[stream.index()].is_some() {
-                self.stop_stream(stream).await?;
-            }
-        }
-        for stream in Stream::ALL {
-            if !enabled[stream.index()] || self.running[stream.index()].is_some() {
-                continue;
-            }
-            match self.start_stream(stream).await? {
-                Ok(config) if stream == Stream::Mic => {
-                    self.media.encoder = Some(Encoder::try_new(config)?);
-                }
-                Ok(config) => self.media.listening = Some(config),
-                Err(code) => {
-                    self.direction_errors[stream.index()] =
-                        Some(Failure::ComputerRefused { reason: code });
-                    enabled[stream.index()] = false;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Closes the device and stops each running stream that `desired` no
-    /// longer wants or has to restart.
-    async fn stop_restarted(&mut self, desired: &Settings, wanted: [bool; 2]) -> Result<()> {
-        let missing_codec = [
-            self.running[0].is_some() && self.media.encoder.is_none(),
-            self.running[1].is_some() && self.media.listening.is_none(),
-        ];
-        let restarts = stream_restarts(&self.media.settings, desired, missing_codec);
-        self.media.replace_audio(None);
-        self.media.capture_block = None;
-        self.media.capture_offset = 0;
-        self.media.captured_len = 0;
-        self.media.microphone_level = GainLimiter::new(1.0);
-        self.media.outbox.pending = None;
-        for stream in Stream::ALL {
-            let index = stream.index();
-            if self.running[index].is_some() && (!wanted[index] || restarts[index]) {
-                self.stop_stream(stream).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Opens the device for `wanted` (microphone, playback). If both cannot
-    /// open together, keeps the one that opens and records why the other did
-    /// not; the result says which directions are open.
-    fn open_audio(
-        desired: &Settings,
-        wanted: [bool; 2],
-    ) -> Result<(Audio, [bool; 2], [Option<Failure>; 2])> {
-        let mut direction_errors = [None, None];
-        let open = |mic, playback, source| {
-            Audio::open(mic, playback, desired.input, desired.output, source)
-        };
-        let [mic, playback] = wanted;
-        let source = capture_source(desired);
-        let mut opened = open(mic, playback, source);
-        if mic {
-            for fallback in capture_sources(desired).into_iter().skip(1) {
-                if opened.is_ok() {
-                    break;
-                }
-                opened = open(mic, playback, fallback);
-            }
-        }
-        let error = match opened {
-            Ok(audio) => return Ok((audio, wanted, direction_errors)),
-            Err(error) if mic && playback => error,
-            Err(error) => return Err(error),
-        };
-        match open(true, false, source) {
-            Ok(audio) => {
-                direction_errors[1] = Some(Failure::of(error.as_ref()));
-                Ok((audio, [true, false], direction_errors))
-            }
-            Err(input_error) => {
-                direction_errors[0] = Some(Failure::of(input_error.as_ref()));
-                Ok((open(false, true, source)?, [false, true], direction_errors))
-            }
-        }
-    }
-
-    async fn mute(&mut self) -> Result<()> {
-        self.media.captured_len = 0;
-        self.media.encoder = None;
-        // A refusal while the microphone is still starting is harmless.
-        self.rpc(Message::Stop {
-            stream: Stream::Mic,
-        })
-        .await?;
-        Ok(())
-    }
-
-    async fn unmute(&mut self) -> Result<()> {
-        self.media.captured_len = 0;
-        let Ok(config) = self.start_stream(Stream::Mic).await? else {
-            return Err(Failure::UnexpectedReply.into());
-        };
-        self.media.encoder = Some(Encoder::try_new(config)?);
-        self.media.last_capture_at = Instant::now();
-        Ok(())
-    }
-
-    /// Starts `stream` under a fresh epoch. The inner error is the
-    /// computer's refusal.
-    async fn start_stream(&mut self, stream: Stream) -> Result<std::result::Result<Config, Code>> {
-        let epoch = self
-            .epoch
-            .checked_add(1)
-            .and_then(NonZeroU32::new)
-            .ok_or("epoch exhausted")?;
-        self.epoch = epoch.get();
-        let config = Config { stream, epoch };
-        match self.rpc(Message::Start(config)).await? {
-            Message::Status { running, .. } if running[stream.index()] == Some(config) => {
-                Ok(Ok(config))
-            }
-            Message::Error { code } => Ok(Err(code)),
-            _ => Err(Failure::UnexpectedReply.into()),
-        }
-    }
-
-    async fn stop_stream(&mut self, stream: Stream) -> Result<()> {
-        if !matches!(
-            self.rpc(Message::Stop { stream }).await?,
-            Message::Status { .. }
-        ) {
-            return Err(Failure::UnexpectedReply.into());
-        }
-        match stream {
-            Stream::Mic => self.media.encoder = None,
-            Stream::Playback => self.media.listening = None,
-        }
-        Ok(())
-    }
-}
-
-async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connected>> {
-    let bind = if identity.endpoint.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let mut endpoint = transport::client_endpoint(bind.parse()?)?;
-    endpoint.set_default_client_config(transport::client(
-        identity.desktop.clone(),
-        identity.certificate.clone(),
-        identity.private_key.clone(),
-    )?);
-    let connection = tokio::time::timeout(
-        Duration::from_secs(5),
-        endpoint.connect(identity.endpoint, "omamic.local")?,
-    )
-    .await
-    .map_err(|_| Failure::ConnectTimeout)?
-    .map_err(|error| -> transport::Error {
-        if matches!(&error, quinn::ConnectionError::TransportError(e) if u64::from(e.code) == close::NO_COMMON_PROTOCOL)
-        {
-            Failure::ProtocolMismatch.into()
-        } else {
-            error.into()
-        }
-    })?;
-    // Root verification alone would permit another CA-signed leaf. The pairing
-    // approval pins the exact certificate as well.
-    if transport::peer_certificate(&connection)? != identity.desktop {
-        return Err(Failure::IdentityChanged.into());
-    }
-    // A half-open peer must not hang connect() for the full request window.
-    let stream = tokio::time::timeout(Duration::from_secs(5), connection.open_bi())
-        .await
-        .map_err(|_| Failure::ConnectTimeout)??;
-    let control = Control::new(stream);
-    let mut c = Box::new(Connected {
-        _endpoint: endpoint,
-        control,
-        request: 0,
-        unanswered: 0,
-        epoch: 0,
-        revision: 0,
-        running: [None, None],
-        direction_errors: [None, None],
-        desktop: None,
-        owner: None,
-        generation: 0,
-        owned: false,
-        capture_lost: false,
-        mic_lost: false,
-        media: Box::new(Media::new(connection, rms.clone())),
-    });
-    match c.rpc(Message::GetState {}).await? {
-        Message::Status { .. } => {}
-        Message::Error {
-            code: Code::Unauthorized,
-        } => return Err(Failure::Revoked.into()),
-        Message::Error { code } => return Err(Failure::ComputerRefused { reason: code }.into()),
-        _ => return Err(Failure::UnexpectedReply.into()),
-    }
-    c.rpc(Message::GetOwnership {}).await?;
-    c.refresh_routes().await?;
-    Ok(c)
-}
-
-fn retryable(error: &(dyn std::error::Error + 'static)) -> bool {
-    for e in std::iter::successors(Some(error), |e| e.source()) {
-        if let Some(connection) = e.downcast_ref::<quinn::ConnectionError>() {
-            return match connection {
-                quinn::ConnectionError::Reset | quinn::ConnectionError::TimedOut => true,
-                quinn::ConnectionError::ApplicationClosed(closed) => {
-                    closed.error_code == close::ENDED
-                }
-                // omamic refuses connections over its rate limit; the next attempt can succeed.
-                quinn::ConnectionError::ConnectionClosed(closed) => {
-                    closed.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
-                }
-                _ => false,
-            };
-        }
-        let transient_io = e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::NetworkUnreachable
-                    | std::io::ErrorKind::HostUnreachable
-                    | std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::TimedOut
-            )
-        });
-        if transient_io
-            || e.is::<tokio::time::error::Elapsed>()
-            || matches!(
-                e.downcast_ref(),
-                Some(Failure::ControlTimeout | Failure::ConnectTimeout)
-            )
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Recovery {
-    Automatic,
-    Manual,
-    PairAgain,
-}
-impl Recovery {
-    fn after(error: &(dyn std::error::Error + 'static), retry_anyway: bool) -> Self {
-        let forgotten = match cause::<quinn::ConnectionError>(error) {
-            Some(quinn::ConnectionError::ApplicationClosed(closed)) => {
-                closed.error_code == close::FORGOTTEN
-            }
-            _ => false,
-        };
-        if forgotten || cause::<Failure>(error) == Some(&Failure::Revoked) {
-            Self::PairAgain
-        } else if retry_anyway || retryable(error) {
-            Self::Automatic
-        } else {
-            Self::Manual
+        if let Some(worker) = lock_unpoisoned(&self.worker).take() {
+            let _ = worker.join();
         }
     }
 }
 
-enum Event {
-    Cancelled,
-    Request(Option<Request>),
-    HandedOff(Result<Box<Connected>>),
-    Connection(Result<()>),
-    Retry,
-    Observe,
-    Telemetry,
+enum ConnCmd {
+    Frame(Vec<u8>),
+    Close,
 }
 
-struct Supervisor {
-    identity: Identity,
-    rms: Arc<AtomicU32>,
-    /// One-shot stop/disconnect signal (see `Engine::cancel`): handed_off /
-    /// in-place recovery must not start audio once it is set.
+struct ConnHandle {
+    connection_slot: Arc<Mutex<Option<quinn::Connection>>>,
     cancelled: Arc<AtomicBool>,
-    desired: Settings,
-    connected: Option<Box<Connected>>,
-    handoff: Option<(std::net::SocketAddr, Handoff)>,
-    error: Option<Failure>,
-    recovery: Recovery,
-    retry: Option<tokio::time::Instant>,
-    attempt: u32,
-    retry_auto_route: bool,
-    audio_recoveries: u32,
-    last_recovery: Instant,
-    buffer_min_ms: f64,
-    buffer_sum_ms: f64,
-    buffer_samples: u64,
-    buffer_max_ms: f64,
-    rtt_min_ms: f64,
-    rtt_sum_ms: f64,
-    rtt_samples: u64,
-    rtt_max_ms: f64,
+    writer: mpsc::Sender<ConnCmd>,
+    task: tokio::task::JoinHandle<()>,
 }
 
-impl Supervisor {
-    fn new(identity: Identity, rms: Arc<AtomicU32>, cancelled: Arc<AtomicBool>) -> Self {
-        Self {
-            identity,
-            rms,
-            cancelled,
-            desired: Settings::default(),
-            connected: None,
-            handoff: None,
-            error: None,
-            recovery: Recovery::Automatic,
-            retry: None,
-            attempt: 0,
-            retry_auto_route: false,
-            audio_recoveries: 0,
-            last_recovery: Instant::now(),
-            buffer_min_ms: f64::INFINITY,
-            buffer_sum_ms: 0.0,
-            buffer_samples: 0,
-            buffer_max_ms: 0.0,
-            rtt_min_ms: f64::INFINITY,
-            rtt_sum_ms: 0.0,
-            rtt_samples: 0,
-            rtt_max_ms: 0.0,
-        }
+struct EngineLoop {
+    core: PhoneCore,
+    conns: BTreeMap<ConnId, ConnHandle>,
+    dials: BTreeMap<OpId, ConnId>,
+    active_conn: Arc<Mutex<Option<ConnId>>>,
+    next_conn: u64,
+    oboe: OboeHandle,
+    persist_tx: Option<mpsc::UnboundedSender<(u64, Vec<u8>)>>,
+    evt_tx: mpsc::UnboundedSender<PhoneEvent>,
+    deferred: VecDeque<PhoneEvent>,
+    published: Arc<Published>,
+    active_quinn: Arc<Mutex<Option<quinn::Connection>>>,
+    playback_gain: f32,
+    active_audio_gen: u64,
+    started_at: Instant,
+}
+
+impl EngineLoop {
+    fn now(&self) -> MonoMs {
+        MonoMs(self.started_at.elapsed().as_millis() as u64)
     }
 
-    fn active(&self) -> bool {
-        self.desired.mic || self.desired.playback
-    }
-
-    fn stop_wanting_audio(&mut self) {
-        self.desired.mic = false;
-        self.desired.playback = false;
-        self.handoff = None;
-        self.retry = None;
-        self.retry_auto_route = false;
-    }
-
-    fn retry_soon(&mut self) {
-        self.attempt = 0;
-        self.retry = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-    }
-
-    fn connected(&mut self, connection: Box<Connected>) {
-        self.connected = Some(connection);
-        self.error = None;
-        self.recovery = Recovery::Automatic;
-        self.retry = None;
-        self.retry_auto_route = false;
-        self.attempt = 0;
-    }
-
-    fn lost(&mut self, error: &transport::Error, retry_anyway: bool) {
-        self.recovery = Recovery::after(error.as_ref(), retry_anyway);
-        self.error = Some(Failure::of(error.as_ref()));
-        self.connected = None;
-        if self.recovery == Recovery::Automatic && self.desired.reconnect && self.active() {
-            self.retry_soon();
-        }
-    }
-
-    fn reset_telemetry(&mut self) {
-        self.buffer_min_ms = f64::INFINITY;
-        self.buffer_sum_ms = 0.0;
-        self.buffer_samples = 0;
-        self.buffer_max_ms = 0.0;
-        self.rtt_min_ms = f64::INFINITY;
-        self.rtt_sum_ms = 0.0;
-        self.rtt_samples = 0;
-        self.rtt_max_ms = 0.0;
-    }
-
-    fn sample_telemetry(&mut self) {
-        let Some(c) = self.connected.as_deref() else {
-            return;
-        };
-        if let Some(audio) = c
-            .media
-            .audio
-            .as_ref()
-            .filter(|_| c.media.listening.is_some())
-        {
-            let buffer = audio.listening().buffer_ms;
-            if buffer < self.buffer_min_ms {
-                self.buffer_min_ms = buffer;
+    fn apply(&mut self, event: PhoneEvent) {
+        match &event {
+            PhoneEvent::Disconnected { conn, .. } => {
+                self.take_conn(*conn);
             }
-            if buffer > self.buffer_max_ms {
-                self.buffer_max_ms = buffer;
-            }
-            self.buffer_sum_ms += buffer;
-            self.buffer_samples += 1;
-        }
-        let rtt = c.media.connection.rtt().as_secs_f64() * 1000.0;
-        if rtt < self.rtt_min_ms {
-            self.rtt_min_ms = rtt;
-        }
-        if rtt > self.rtt_max_ms {
-            self.rtt_max_ms = rtt;
-        }
-        self.rtt_sum_ms += rtt;
-        self.rtt_samples += 1;
-    }
-
-    /// Periodic (10 s) and final streaming telemetry on the supervisor task;
-    /// never called from the realtime audio thread.
-    fn log_telemetry(&mut self, final_flush: bool) {
-        self.sample_telemetry();
-        let Some(c) = self.connected.as_deref() else {
-            self.reset_telemetry();
-            return;
-        };
-        if c.media.audio.is_none() {
-            self.reset_telemetry();
-            return;
-        }
-        let stats = c
-            .media
-            .audio
-            .as_ref()
-            .filter(|_| c.media.listening.is_some())
-            .map(|audio| audio.listening());
-        let info = c.media.audio.as_ref().map(|audio| audio.info());
-        let (buffer_min, buffer_avg) = if self.buffer_samples > 0 {
-            (
-                self.buffer_min_ms,
-                self.buffer_sum_ms / self.buffer_samples as f64,
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        let (rtt_min, rtt_avg) = if self.rtt_samples > 0 {
-            (self.rtt_min_ms, self.rtt_sum_ms / self.rtt_samples as f64)
-        } else {
-            (0.0, 0.0)
-        };
-        crate::platform::log_warning(&format!(
-            "streaming telemetry{}: late={} concealed={} buffer_ms min={buffer_min:.1} avg={buffer_avg:.1} max={:.1} transport_drops={} rtt_ms min={rtt_min:.1} avg={rtt_avg:.1} max={:.1} source={} input_xruns={} output_xruns={}",
-            if final_flush { " final" } else { "" },
-            stats.map_or(0, |s| s.late),
-            stats.map_or(0, |s| s.concealed),
-            self.buffer_max_ms,
-            c.media.outbox.dropped,
-            self.rtt_max_ms,
-            info.map_or(0, |i| i.source),
-            info.map_or(0, |i| i.input_xruns),
-            info.map_or(0, |i| i.output_xruns),
-        ));
-        self.reset_telemetry();
-    }
-
-    fn status(&self) -> Status {
-        let c = self.connected.as_deref();
-        let audio = c.and_then(|c| c.media.audio.as_ref());
-        let state = if self.retry.is_some() {
-            SessionState::Reconnecting
-        } else if audio.is_some() {
-            SessionState::Streaming
-        } else if c.is_some() {
-            SessionState::Authenticated
-        } else {
-            SessionState::Idle
-        };
-        let direction = |running: fn(&Media) -> bool, index: usize| Direction {
-            running: c.is_some_and(|c| running(&c.media) && c.media.audio.is_some()),
-            error: c.and_then(|c| c.direction_errors[index].clone()),
-        };
-        Status {
-            state,
-            reconnect_allowed: self.recovery == Recovery::Automatic,
-            revoked: self.recovery == Recovery::PairAgain,
-            enrolled: !self.identity.desktop.is_empty(),
-            desktop: self.identity.endpoint,
-            connected_endpoint: c.map(|c| c.media.connection.remote_address()),
-            desired: self.desired.clone(),
-            microphone: direction(|media| media.encoder.is_some(), 0),
-            listening: direction(|media| media.listening.is_some(), 1),
-            owner: c.and_then(|c| c.owner.clone()),
-            ownership_generation: c.map(|c| c.generation),
-            owned: c.is_some_and(|c| c.owned),
-            desktop_routes: c.and_then(|c| c.desktop.clone()),
-            error: self.error.clone(),
-            audio: audio.map(Audio::info),
-            callback_frames: audio.map(Audio::callback_frames),
-            rtt_ms: c.map(|c| c.media.connection.rtt().as_secs_f64() * 1000.0),
-            listening_stats: audio
-                .filter(|_| c.is_some_and(|c| c.media.listening.is_some()))
-                .map(Audio::listening),
-            transport_drops: c.map(|c| c.media.outbox.dropped),
-        }
-    }
-
-    async fn next(
-        &mut self,
-        requests: &mut tokio::sync::mpsc::Receiver<Request>,
-        cancel: &tokio::sync::Notify,
-        observe: &mut tokio::time::Interval,
-        telemetry: &mut tokio::time::Interval,
-    ) -> Event {
-        // The protocol has no push for ownership changes, so a phone that is
-        // only watching asks the computer who owns the audio, except over a
-        // connection that a handoff is replacing.
-        let observing = self.handoff.is_none() && self.connected.as_ref().is_some_and(|c| !c.owned);
-        let handoff = async {
-            match &mut self.handoff {
-                Some((_, connecting)) => connecting.await,
-                None => std::future::pending().await,
-            }
-        };
-        let connection = async {
-            match &mut self.connected {
-                Some(c) => c.event().await,
-                None => std::future::pending().await,
-            }
-        };
-        let retry = async {
-            match self.retry {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.notified() => Event::Cancelled,
-            request = requests.recv() => Event::Request(request),
-            result = handoff => Event::HandedOff(result),
-            result = connection => Event::Connection(result),
-            _ = retry => Event::Retry,
-            _ = observe.tick(), if observing => Event::Observe,
-            _ = telemetry.tick() => Event::Telemetry,
-        }
-    }
-
-    fn cancel(&mut self) {
-        self.stop_wanting_audio();
-        self.connected = None;
-        self.error = None;
-    }
-
-    fn shut_down(&mut self) {
-        self.cancel();
-        self.recovery = Recovery::Manual;
-    }
-
-    async fn command(&mut self, command: Command, cancel: &tokio::sync::Notify) {
-        match command {
-            Command::Status => {}
-            Command::Address { endpoint } => self.address(endpoint),
-            Command::RefreshRoutes => {
-                if let Some(c) = self.connected.as_mut() {
-                    self.error = c
-                        .refresh_routes()
-                        .await
-                        .err()
-                        .map(|e| Failure::of(e.as_ref()));
+            PhoneEvent::ConnectionFailed { op, .. } | PhoneEvent::HandoffFailed { op, .. } => {
+                if let Some(conn) = self.dials.get(op).copied() {
+                    self.take_conn(conn);
                 }
             }
-            Command::Connect => {
-                self.error = None;
-                self.recovery = Recovery::Automatic;
-                if self.connected.is_none() {
-                    match connect(&self.identity, &self.rms).await {
-                        Ok(c) => self.connected(c),
-                        Err(e) => {
-                            self.recovery = Recovery::after(e.as_ref(), false);
-                            self.error = Some(Failure::of(e.as_ref()));
+            _ => {}
+        }
+        let now = self.now();
+        let effects = self.core.handle(now, event);
+        for effect in effects {
+            self.execute(effect);
+        }
+        self.sync_streams();
+        self.publish();
+    }
+
+    fn take_conn(&mut self, conn: ConnId) -> Option<ConnHandle> {
+        self.dials.retain(|_, mapped| *mapped != conn);
+        self.conns.remove(&conn)
+    }
+
+    fn close_stalled(&mut self, conn: ConnId) {
+        if let Some(handle) = self.take_conn(conn) {
+            let connection = lock_unpoisoned(&handle.connection_slot).clone();
+            if let Some(connection) = connection {
+                connection.close(omamic_core::protocol::close::ENDED, b"stalled");
+            }
+            drop(handle.writer);
+        }
+    }
+
+    fn publish(&self) {
+        let snap = self.core.snapshot();
+        let rtt_ms = self.core.active_conn().and_then(|conn| {
+            self.conns
+                .get(&conn)
+                .and_then(|handle| lock_unpoisoned(&handle.connection_slot).clone())
+                .map(|connection| connection.rtt().as_secs_f64() * 1000.0)
+        });
+        self.published.offer(project(&snap, rtt_ms));
+    }
+
+    fn sync_streams(&mut self) {
+        let active = self.core.active_conn();
+        *lock_unpoisoned(&self.active_conn) = active;
+        let conn = active.and_then(|id| {
+            self.conns
+                .get(&id)
+                .and_then(|handle| lock_unpoisoned(&handle.connection_slot).clone())
+        });
+        *lock_unpoisoned(&self.active_quinn) = conn.clone();
+        self.oboe.send(OboeCmd::SetStreams {
+            conn,
+            running: self.core.running_streams(),
+        });
+    }
+
+    fn execute(&mut self, effect: PhoneEffect) {
+        match effect {
+            PhoneEffect::SendWire { conn, record } => match wire::encode_client(&record) {
+                Ok(framed) if framed.len() > 4 => {
+                    let sent = self
+                        .conns
+                        .get(&conn)
+                        .map(|handle| handle.writer.try_send(ConnCmd::Frame(framed[4..].to_vec())));
+                    match sent {
+                        Some(Ok(())) | None => {}
+                        Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                            crate::platform::log_warning(
+                                "control outbound channel full; closing stalled connection",
+                            );
+                            self.close_stalled(conn);
+                        }
+                        Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                            self.take_conn(conn);
                         }
                     }
                 }
+                _ => crate::platform::log_warning("control encode failed"),
+            },
+            PhoneEffect::OpenConnection { op, endpoint, tls } => {
+                self.open_connection(op, endpoint, tls);
             }
-            Command::Forget => {
-                self.stop_wanting_audio();
-                if let Some(c) = self.connected.as_mut()
-                    && let Err(error) = c.rpc(Message::Unpair {}).await
+            PhoneEffect::CloseConnection { conn } => {
+                if let Some(handle) = self.take_conn(conn) {
+                    let _ = handle.writer.try_send(ConnCmd::Close);
+                }
+            }
+            PhoneEffect::CancelDial { op } => {
+                if let Some(conn) = self.dials.get(&op).copied()
+                    && let Some(handle) = self.take_conn(conn)
                 {
-                    // The phone forgets locally either way; say so when
-                    // the desktop may still list this phone as paired.
-                    crate::platform::log_warning(&format!(
-                        "unpair RPC failed (desktop may still list this phone): {error}"
-                    ));
+                    handle.cancelled.store(true, Ordering::Release);
+                    handle.task.abort();
                 }
-                self.connected = None;
-                self.error = None;
             }
-            Command::Route {
-                expected_revision,
-                route,
+            PhoneEffect::OpenAudio {
+                op,
+                want_mic,
+                want_playback,
+                config,
             } => {
-                let result = match self.connected.as_mut() {
-                    Some(c) => c.route(expected_revision, route, &self.desired).await,
-                    None => Err(Failure::NotConnected.into()),
-                };
-                self.settle(result);
+                self.oboe.set_latest_op(op);
+                self.oboe.send(OboeCmd::Open {
+                    op,
+                    generation: self.active_audio_gen,
+                    want_mic,
+                    want_playback,
+                    prefs: LocalAudioPrefs {
+                        input: config.path.input,
+                        source: config.path.source,
+                        output: config.path.output,
+                        raw_supported: config.path.raw_supported,
+                        playback_gain: self.playback_gain,
+                    },
+                });
             }
-            Command::Voice {
-                expected_revision,
-                voice,
-            } => {
-                let result = match self.connected.as_mut() {
-                    Some(c) => c.voice(expected_revision, voice).await,
-                    None => Err(Failure::NotConnected.into()),
-                };
-                self.settle(result);
+            PhoneEffect::CloseAudio { op } => {
+                self.oboe.set_latest_op(op);
+                self.oboe.send(OboeCmd::Close { op });
             }
-            Command::Stop => {
-                self.log_telemetry(true);
-                self.stop_wanting_audio();
-                self.error = None;
-                if let Some(c) = self.connected.as_mut()
-                    && let Err(e) = c.release().await
-                {
-                    self.error = Some(Failure::of(e.as_ref()));
-                    // A failed release must not keep ownership.
-                    self.connected = None;
+            PhoneEffect::PersistRegistry { seq, blob } => {
+                if let Some(tx) = &self.persist_tx {
+                    let _ = tx.send((seq, blob));
                 }
-            }
-            Command::Disconnect => {
-                self.log_telemetry(true);
-                self.stop_wanting_audio();
-                self.connected = None;
-                self.error = None;
-            }
-            Command::Set { settings } => {
-                if !settings.mic && !settings.playback {
-                    self.log_telemetry(true);
-                }
-                self.set(settings, cancel).await
             }
         }
     }
 
-    fn address(&mut self, endpoint: std::net::SocketAddr) {
-        if !crate::pairing::reachable(&endpoint) {
-            return;
-        }
-        self.identity.endpoint = endpoint;
-        if self
-            .handoff
-            .as_ref()
-            .is_some_and(|(target, _)| *target == endpoint)
-        {
-            return;
-        }
-        self.handoff = None;
-        let elsewhere = self
-            .connected
-            .as_ref()
-            .is_some_and(|c| c.media.connection.remote_address() != endpoint);
-        if elsewhere {
-            let (candidate, rms) = (self.identity.clone(), self.rms.clone());
-            self.handoff = Some((
+    fn open_connection(&mut self, op: OpId, endpoint: SocketAddr, tls: ConnectTls) {
+        let conn = ConnId(self.next_conn);
+        self.next_conn = self.next_conn.saturating_add(1);
+        let (cert, key) = {
+            let (cert, key) = self.core.client_identity();
+            (cert.as_bytes().to_vec(), key.to_vec())
+        };
+        let bind: SocketAddr = if endpoint.is_ipv4() {
+            "0.0.0.0:0".parse().expect("wildcard")
+        } else {
+            "[::]:0".parse().expect("wildcard")
+        };
+        let (writer, writer_rx) = mpsc::channel(16);
+        let connection_slot = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(serve_connection(ServeConnection {
+            bind,
+            target: endpoint,
+            conn,
+            op,
+            tls,
+            cert,
+            key,
+            evt_tx: self.evt_tx.clone(),
+            playback_tx: self.oboe.playback_sender(),
+            active_conn: self.active_conn.clone(),
+            connection_slot: connection_slot.clone(),
+            cancelled: cancelled.clone(),
+            writer_rx,
+        }));
+        self.dials.insert(op, conn);
+        self.conns.insert(
+            conn,
+            ConnHandle {
+                connection_slot,
+                cancelled,
+                writer,
+                task,
+            },
+        );
+    }
+
+    fn handle_cmd(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::Shutdown => return false,
+            Cmd::Connect => self.apply(PhoneEvent::UserConnect),
+            Cmd::Disconnect => self.apply(PhoneEvent::UserDisconnect),
+            Cmd::Start {
+                settings,
+                generation,
+            } => {
+                self.playback_gain = clamp_gain(settings.playback_gain);
+                self.active_audio_gen = generation;
+                self.oboe.send(OboeCmd::SetGain(self.playback_gain));
+                self.oboe.send(OboeCmd::SetMuted(settings.muted));
+                self.apply(start_event(&settings));
+            }
+            Cmd::Stop => self.apply(PhoneEvent::UserStop),
+            Cmd::SetMuted(muted) => {
+                self.oboe.send(OboeCmd::SetMuted(muted));
+                self.apply(PhoneEvent::UserSetMuted { muted });
+            }
+            Cmd::SetPlaybackGain(gain) => {
+                let gain = clamp_gain(gain);
+                self.playback_gain = gain;
+                self.oboe.send(OboeCmd::SetGain(gain));
+            }
+            Cmd::SelectDesktop(fingerprint) => {
+                if let Some(fingerprint) = Fingerprint::parse_hex(&fingerprint) {
+                    self.apply(PhoneEvent::UserSelectDesktop { fingerprint });
+                }
+            }
+            Cmd::ForgetDesktop(fingerprint) => {
+                if let Some(fingerprint) = Fingerprint::parse_hex(&fingerprint) {
+                    self.apply(PhoneEvent::UserForgetDesktop { fingerprint });
+                }
+            }
+            Cmd::ApplyRoute(route) => {
+                self.apply(PhoneEvent::UserApplyRoute {
+                    route: state_route(&route),
+                });
+            }
+            Cmd::ApplyVoice(voice) => {
+                self.apply(PhoneEvent::UserApplyVoice {
+                    voice: state_voice(&voice),
+                });
+            }
+            Cmd::RefreshRoutes => self.apply(PhoneEvent::UserRefreshRoutes),
+            Cmd::Pair(pair) => self.apply(PhoneEvent::UserPair {
+                endpoint: pair.endpoint,
+                id: pair.id,
+                phone_name: pair.phone_name,
+                desktop_name: pair.desktop_name,
+                trust: pair.trust,
+                phone_nonce: pair.phone_nonce,
+            }),
+            Cmd::ConfirmPair => self.apply(PhoneEvent::UserPairConfirm { accepted: true }),
+            Cmd::CancelPair => self.apply(PhoneEvent::UserCancelPair),
+            Cmd::DiscoveryAdvert {
+                fingerprint,
                 endpoint,
-                Box::pin(async move { connect(&candidate, &rms).await }),
-            ));
-        } else if self.active() && self.connected.is_none() {
-            self.attempt = 0;
-            self.retry = Some(tokio::time::Instant::now());
-        }
-    }
-
-    fn settle(&mut self, result: Result<Option<Failure>>) {
-        match result {
-            Ok(notice) => self.error = notice,
-            Err(e) => {
-                let discontinuity =
-                    cause::<Failure>(e.as_ref()) == Some(&Failure::AudioDiscontinuity);
-                self.lost(&e, discontinuity);
-            }
-        }
-    }
-
-    async fn set(&mut self, settings: Settings, cancel: &tokio::sync::Notify) {
-        let result = tokio::select! {
-            biased;
-            _ = cancel.notified() => Err(Failure::Cancelled.into()),
-            result = self.apply_settings(settings) => result,
-        };
-        self.desired.takeover = None;
-        let Err(e) = result else {
-            self.recovery = Recovery::Automatic;
-            return;
-        };
-        match cause::<Failure>(e.as_ref()) {
-            Some(Failure::Cancelled) => {
-                self.shut_down();
-                self.error = Some(Failure::of(e.as_ref()));
-            }
-            Some(Failure::Refused) => {
-                self.stop_wanting_audio();
-                self.recovery = Recovery::Manual;
-                self.error = Some(Failure::of(e.as_ref()));
-                if let Some(c) = self.connected.as_mut()
-                    && c.release().await.is_err()
-                {
-                    self.connected = None;
+            } => {
+                if let Some(fingerprint) = Fingerprint::parse_hex(&fingerprint) {
+                    self.apply(PhoneEvent::DiscoveryAdvert {
+                        fingerprint,
+                        endpoint,
+                    });
                 }
             }
-            _ if self.connected.as_ref().is_some_and(|c| !c.owned) => {
-                self.stop_wanting_audio();
-                self.recovery = Recovery::after(e.as_ref(), false);
-                self.error = Some(Failure::of(e.as_ref()));
-            }
-            _ => self.lost(&e, false),
+            Cmd::AudioDevicesChanged => self.apply(PhoneEvent::AudioDeviceChanged),
         }
-    }
-
-    async fn apply_settings(&mut self, settings: Settings) -> Result<()> {
-        settings.validate()?;
-        self.desired = settings;
-        self.retry = None;
-        self.retry_auto_route = false;
-        self.attempt = 0;
-        self.error = None;
-        if !self.active() {
-            self.handoff = None;
-            if let Some(c) = self.connected.as_mut() {
-                c.release().await?;
-                c.media.settings = self.desired.clone();
-            }
-            return Ok(());
-        }
-        if self
-            .connected
-            .as_ref()
-            .is_some_and(|c| c.media.connection.remote_address() != self.identity.endpoint)
-        {
-            self.connected = None;
-        }
-        if self.connected.is_none() {
-            self.connected = Some(connect(&self.identity, &self.rms).await?);
-        }
-        if let Some(c) = self.connected.as_mut() {
-            c.apply(&self.desired).await?;
-        }
-        Ok(())
-    }
-
-    async fn handed_off(&mut self, result: Result<Box<Connected>>) {
-        let Some((target, _)) = self.handoff.take() else {
-            return;
-        };
-        let already = self
-            .connected
-            .as_ref()
-            .is_some_and(|c| c.media.connection.remote_address() == target);
-        if target != self.identity.endpoint || already {
-            return;
-        }
-        let Ok(mut replacement) = result else {
-            return;
-        };
-        if self.cancelled.load(Ordering::Acquire) {
-            // A stop/disconnect landed while this connect was in flight:
-            // shut down instead of ever applying audio from it.
-            self.shut_down();
-            return;
-        }
-        self.connected = None;
-        if !self.active() {
-            replacement.media.settings = self.desired.clone();
-            self.connected(replacement);
-            return;
-        }
-        match replacement.apply(&self.desired).await {
-            Ok(()) => self.connected(replacement),
-            Err(e) => self.lost(&e, false),
-        }
-    }
-
-    async fn connection_failed(&mut self, error: transport::Error) {
-        if self.last_recovery.elapsed() > Duration::from_secs(10) {
-            self.audio_recoveries = 0;
-        }
-        let discontinuity = cause::<Failure>(error.as_ref()) == Some(&Failure::AudioDiscontinuity);
-        if discontinuity && self.audio_recoveries < 3 {
-            self.audio_recoveries += 1;
-            self.last_recovery = Instant::now();
-            if self.cancelled.load(Ordering::Acquire) {
-                // Stopped while the fault landed: shut down instead of
-                // recovering audio nobody wants anymore.
-                self.shut_down();
-                return;
-            }
-            if self.active()
-                && let Some(c) = self.connected.as_mut()
-            {
-                c.media.clear();
-                if c.apply(&self.desired).await.is_ok() {
-                    self.error = None;
-                    return;
-                }
-            }
-        }
-        let closed = self
-            .connected
-            .as_ref()
-            .and_then(|c| c.media.connection.close_reason());
-        let close_code = match &closed {
-            Some(quinn::ConnectionError::ApplicationClosed(closed)) => Some(closed.error_code),
-            _ => None,
-        };
-        let deliberate = close_code == Some(close::MOVED) || close_code == Some(close::FORGOTTEN);
-        if deliberate {
-            self.stop_wanting_audio();
-        }
-        let network = !deliberate
-            && (discontinuity
-                || retryable(error.as_ref())
-                || closed.as_ref().is_some_and(|e| retryable(e)));
-        self.lost(&error, network);
-        if close_code == Some(close::FORGOTTEN) {
-            self.recovery = Recovery::PairAgain;
-        }
-        if close_code == Some(close::MOVED)
-            && let Ok(observer) = connect(&self.identity, &self.rms).await
-        {
-            self.connected = Some(observer);
-            self.error = None;
-        }
-    }
-
-    /// Asks who owns the audio. A reply slower than the next ask is useless, and a
-    /// failure is not shown: the connection itself reports when it is lost.
-    async fn observe(&mut self) {
-        if let Some(c) = self.connected.as_mut()
-            && !c.owned
-        {
-            let _ = c.rpc_within(Message::GetOwnership {}, OBSERVE_PERIOD).await;
-        }
-    }
-
-    async fn check_audio_devices(&mut self) {
-        let Some(c) = self.connected.as_mut() else {
-            return;
-        };
-        let Some(audio) = c.media.audio.as_ref().filter(|audio| audio.fault()) else {
-            return;
-        };
-        let faults = audio.info().error;
-        if faults == 0 {
-            return;
-        }
-        let (input, output) = (faults & 1 != 0, faults & 2 != 0);
-        if input && self.desired.input != 0 {
-            self.desired.mic = false;
-        }
-        if output && self.desired.output != 0 {
-            self.desired.playback = false;
-        }
-        match c.apply(&self.desired).await {
-            Ok(()) => {
-                self.recovery = Recovery::Automatic;
-                if input && self.desired.input != 0 {
-                    c.direction_errors[0] = Some(Failure::RouteDisconnected);
-                }
-                if output && self.desired.output != 0 {
-                    c.direction_errors[1] = Some(Failure::RouteDisconnected);
-                }
-            }
-            Err(e) => {
-                self.retry_auto_route = (input && self.desired.mic && self.desired.input == 0)
-                    || (output && self.desired.playback && self.desired.output == 0);
-                let retry_auto_route = self.retry_auto_route;
-                self.lost(&e, retry_auto_route);
-            }
-        }
-    }
-
-    async fn reconnect(&mut self, cancel: &tokio::sync::Notify) {
-        let attempt = async {
-            let mut c = connect(&self.identity, &self.rms).await?;
-            c.apply(&self.desired).await?;
-            Ok::<_, transport::Error>(c)
-        };
-        let result = tokio::select! {
-            biased;
-            _ = cancel.notified() => Err(Failure::Cancelled.into()),
-            result = attempt => result,
-        };
-        let e = match result {
-            Ok(c) => return self.connected(c),
-            Err(e) => e,
-        };
-        if cause::<Failure>(e.as_ref()) == Some(&Failure::Cancelled) {
-            self.stop_wanting_audio();
-            return;
-        }
-        self.error = Some(Failure::of(e.as_ref()));
-        self.recovery = Recovery::after(e.as_ref(), self.retry_auto_route);
-        if self.recovery != Recovery::Automatic {
-            self.retry = None;
-            return;
-        }
-        self.attempt = (self.attempt + 1).min(5);
-        let mut random = [0u8; 2];
-        // Entropy failure: warn once and mix the wall clock (matching the
-        // desktop backoff fallback) instead of collapsing jitter to zero.
-        let jitter = match getrandom::fill(&mut random) {
-            Ok(()) => u64::from(u16::from_ne_bytes(random)),
-            Err(error) => {
-                static WARNED: AtomicBool = AtomicBool::new(false);
-                if !WARNED.swap(true, Ordering::Relaxed) {
-                    crate::platform::log_warning(&format!(
-                        "reconnect jitter entropy unavailable ({error}); mixing wall clock"
-                    ));
-                }
-                let since_epoch = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let sample = since_epoch.subsec_nanos() as u64
-                    ^ since_epoch.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                if sample == 0 { 1 } else { sample }
-            }
-        };
-        self.retry = Some(tokio::time::Instant::now() + reconnect_delay(self.attempt, jitter));
+        true
     }
 }
 
-async fn run(
-    identity: Identity,
-    mut requests: tokio::sync::mpsc::Receiver<Request>,
-    cancel: Arc<tokio::sync::Notify>,
-    cancelled: Arc<AtomicBool>,
-    published: &Published,
-) {
-    let mut supervisor = Supervisor::new(identity, published.level.clone(), cancelled.clone());
-    let mut observe = tokio::time::interval(OBSERVE_PERIOD);
-    observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut telemetry = tokio::time::interval(Duration::from_secs(10));
-    telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    published.offer(supervisor.status());
-    loop {
-        match supervisor
-            .next(&mut requests, &cancel, &mut observe, &mut telemetry)
-            .await
+fn frame_payload(payload: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(payload.len() + 4);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(payload);
+    framed
+}
+
+fn map_connect_error(error: &quinn::ConnectionError) -> StateFailure {
+    match error {
+        quinn::ConnectionError::TransportError(transport)
+            if u64::from(transport.code) == omamic_core::protocol::close::NO_COMMON_PROTOCOL =>
         {
-            Event::Cancelled => {
-                supervisor.log_telemetry(true);
-                supervisor.cancel();
-                // One-shot: a cancel consumed while idle must not poison the next Set.
-                cancelled.store(false, Ordering::Release);
+            StateFailure::ProtocolMismatch
+        }
+        quinn::ConnectionError::TimedOut => StateFailure::ConnectTimeout,
+        quinn::ConnectionError::TransportError(_) => StateFailure::IdentityChanged,
+        quinn::ConnectionError::LocallyClosed => StateFailure::Cancelled,
+        _ => StateFailure::DesktopUnavailable,
+    }
+}
+
+fn map_close_code(error: &quinn::ConnectionError) -> CloseCode {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(closed) => match closed.error_code.into_inner() {
+            0 => CloseCode::Ended,
+            1 => CloseCode::Failed,
+            0x20 => CloseCode::Moved,
+            0x21 => CloseCode::Forgotten,
+            0x22 => CloseCode::Storage,
+            _ => CloseCode::Ended,
+        },
+        quinn::ConnectionError::TransportError(_) => CloseCode::Failed,
+        _ => CloseCode::Ended,
+    }
+}
+
+fn close_code_of(error: &(dyn std::error::Error + 'static)) -> CloseCode {
+    for source in std::iter::successors(Some(error), |e| e.source()) {
+        if let Some(connection) = source.downcast_ref::<quinn::ConnectionError>() {
+            return map_close_code(connection);
+        }
+        if let Some(quinn::ReadError::ConnectionLost(connection)) =
+            source.downcast_ref::<quinn::ReadError>()
+        {
+            return map_close_code(connection);
+        }
+    }
+    CloseCode::Failed
+}
+
+fn close_code_for(
+    connection: &quinn::Connection,
+    error: &(dyn std::error::Error + 'static),
+) -> CloseCode {
+    connection
+        .close_reason()
+        .map(|reason| map_close_code(&reason))
+        .unwrap_or_else(|| close_code_of(error))
+}
+
+struct SlotGuard(Arc<Mutex<Option<quinn::Connection>>>);
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        *lock_unpoisoned(&self.0) = None;
+    }
+}
+
+struct ConnGuard {
+    evt_tx: mpsc::UnboundedSender<PhoneEvent>,
+    conn: ConnId,
+    op: OpId,
+    cancelled: Arc<AtomicBool>,
+    connected: bool,
+    done: bool,
+}
+impl ConnGuard {
+    fn new(
+        evt_tx: mpsc::UnboundedSender<PhoneEvent>,
+        conn: ConnId,
+        op: OpId,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            evt_tx,
+            conn,
+            op,
+            cancelled,
+            connected: false,
+            done: false,
+        }
+    }
+    fn on_connected(&mut self) {
+        self.connected = true;
+    }
+    fn fail(&mut self, failure: StateFailure) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if !self.cancelled.load(Ordering::Acquire) {
+            let _ = self.evt_tx.send(PhoneEvent::ConnectionFailed {
+                op: self.op,
+                failure,
+            });
+        }
+    }
+    fn report(&mut self, code: CloseCode) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if self.connected {
+            let _ = self.evt_tx.send(PhoneEvent::Disconnected {
+                conn: self.conn,
+                code,
+            });
+        } else if !self.cancelled.load(Ordering::Acquire) {
+            let _ = self.evt_tx.send(PhoneEvent::ConnectionFailed {
+                op: self.op,
+                failure: StateFailure::DesktopUnavailable,
+            });
+        }
+    }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.connected {
+            self.report(CloseCode::Failed);
+        } else {
+            self.report(CloseCode::Ended);
+        }
+    }
+}
+
+fn is_clean_control_eof(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |e| e.source()).any(|e| {
+        e.downcast_ref::<transport::ControlError>() == Some(&transport::ControlError::Closed)
+    })
+}
+
+struct ServeConnection {
+    bind: SocketAddr,
+    target: SocketAddr,
+    conn: ConnId,
+    op: OpId,
+    tls: ConnectTls,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    evt_tx: mpsc::UnboundedSender<PhoneEvent>,
+    playback_tx: mpsc::Sender<Vec<u8>>,
+    active_conn: Arc<Mutex<Option<ConnId>>>,
+    connection_slot: Arc<Mutex<Option<quinn::Connection>>>,
+    cancelled: Arc<AtomicBool>,
+    writer_rx: mpsc::Receiver<ConnCmd>,
+}
+
+async fn serve_connection(args: ServeConnection) {
+    let ServeConnection {
+        bind,
+        target,
+        conn,
+        op,
+        tls,
+        cert,
+        key,
+        evt_tx,
+        playback_tx,
+        active_conn,
+        connection_slot,
+        cancelled,
+        mut writer_rx,
+    } = args;
+    let mut guard = ConnGuard::new(evt_tx.clone(), conn, op, cancelled);
+    let quinn_endpoint = match tls {
+        ConnectTls::Pinned { cert: desktop } => {
+            transport::client_endpoint_v3_pinned(bind, desktop.into_vec(), cert, key)
+        }
+        ConnectTls::Provisional => transport::client_endpoint_v3_provisional(bind, cert, key),
+    };
+    let quinn_endpoint = match quinn_endpoint {
+        Ok(endpoint) => endpoint,
+        Err(_) => {
+            guard.fail(StateFailure::DesktopUnavailable);
+            return;
+        }
+    };
+    let connecting = match quinn_endpoint.connect(target, "omamic.local") {
+        Ok(connecting) => connecting,
+        Err(_) => {
+            guard.fail(StateFailure::DesktopUnavailable);
+            quinn_endpoint.close(omamic_core::protocol::close::ENDED, b"closed");
+            return;
+        }
+    };
+    let connection = match tokio::time::timeout(Duration::from_secs(5), connecting).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            guard.fail(map_connect_error(&error));
+            quinn_endpoint.close(omamic_core::protocol::close::ENDED, b"closed");
+            return;
+        }
+        Err(_) => {
+            guard.fail(StateFailure::ConnectTimeout);
+            quinn_endpoint.close(omamic_core::protocol::close::ENDED, b"closed");
+            return;
+        }
+    };
+    *lock_unpoisoned(&connection_slot) = Some(connection.clone());
+    let _slot_guard = SlotGuard(connection_slot);
+    let verified = match transport::peer_certificate(&connection)
+        .ok()
+        .and_then(CertDer::new)
+    {
+        Some(cert) => cert,
+        None => {
+            guard.fail(StateFailure::IdentityChanged);
+            connection.close(omamic_core::protocol::close::ENDED, b"closed");
+            quinn_endpoint.close(omamic_core::protocol::close::ENDED, b"closed");
+            return;
+        }
+    };
+    let _ = evt_tx.send(PhoneEvent::Connected {
+        conn,
+        op,
+        verified_cert: verified,
+        endpoint: target,
+    });
+    guard.on_connected();
+    let stream = match tokio::time::timeout(Duration::from_secs(5), connection.open_bi()).await {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            guard.report(CloseCode::Failed);
+            connection.close(omamic_core::protocol::close::ENDED, b"closed");
+            quinn_endpoint.close(omamic_core::protocol::close::ENDED, b"closed");
+            return;
+        }
+    };
+    let mut control = Control::new(stream);
+    loop {
+        tokio::select! {
+            biased;
+            cmd = writer_rx.recv() => {
+                match cmd {
+                    Some(ConnCmd::Frame(bytes)) => {
+                        if let Err(error) = control.write_frame(&bytes).await {
+                            guard.report(close_code_for(&connection, &*error));
+                            break;
+                        }
+                    }
+                    Some(ConnCmd::Close) => {
+                        let _ = control.send.finish();
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            control.send.stopped(),
+                        )
+                        .await;
+                        break;
+                    }
+                    None => break,
+                }
             }
-            Event::Request(None) => {
-                supervisor.log_telemetry(true);
-                break;
-            }
-            Event::Request(Some(request)) => {
-                if matches!(request.command, Command::Set { .. })
-                    && cancelled.load(Ordering::Acquire)
-                {
-                    supervisor.shut_down();
-                } else {
-                    tokio::select! {
-                        _ = cancel.notified() => supervisor.shut_down(),
-                        _ = supervisor.command(request.command, &cancel) => {}
+            datagram = connection.read_datagram() => {
+                match datagram {
+                    Ok(bytes) => {
+                        if *lock_unpoisoned(&active_conn) == Some(conn) {
+                            let _ = playback_tx.try_send(bytes.to_vec());
+                        }
+                    }
+                    Err(error) => {
+                        guard.report(map_close_code(&error));
+                        break;
                     }
                 }
-                // One-shot cancel (e.g. Engine::stop preempting a Connect):
-                // reset so later commands are not poisoned. Shutdown still
-                // exits via the closed request channel / published state.
-                cancelled.store(false, Ordering::Release);
-                let status = supervisor.status();
-                let version = published.offer(status.clone());
-                let _ = request.reply.send(StatusUpdate { version, status });
             }
-            Event::HandedOff(result) => supervisor.handed_off(result).await,
-            Event::Connection(Ok(())) => {}
-            Event::Connection(Err(error)) => {
-                supervisor.log_telemetry(true);
-                supervisor.connection_failed(error).await
+            frame = control.read_frame() => {
+                match frame {
+                    Ok(payload) => match wire::decode_server(&frame_payload(&payload)) {
+                        Ok(record) => {
+                            let _ = evt_tx.send(PhoneEvent::RpcReply { conn, record });
+                        }
+                        Err(_) => {
+                            guard.report(CloseCode::Failed);
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        if let Some(reason) = connection.close_reason() {
+                            guard.report(map_close_code(&reason));
+                            break;
+                        }
+                        if is_clean_control_eof(&*error) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(300),
+                                connection.closed(),
+                            )
+                            .await;
+                            let code = connection
+                                .close_reason()
+                                .map(|reason| map_close_code(&reason))
+                                .unwrap_or(CloseCode::Ended);
+                            guard.report(code);
+                        } else {
+                            guard.report(close_code_of(&*error));
+                        }
+                        break;
+                    }
+                }
             }
-            Event::Retry => supervisor.reconnect(&cancel).await,
-            Event::Observe => supervisor.observe().await,
-            Event::Telemetry => supervisor.log_telemetry(false),
         }
-        if let Some(c) = supervisor.connected.as_mut()
-            && std::mem::take(&mut c.capture_lost)
-            && let Err(error) = c.stop_listening().await
-        {
-            supervisor.connection_failed(error).await;
-        }
-        if let Some(c) = supervisor.connected.as_mut()
-            && std::mem::take(&mut c.mic_lost)
-            && let Err(error) = c.stop_microphone().await
-        {
-            supervisor.connection_failed(error).await;
-        }
-        supervisor.check_audio_devices().await;
-        supervisor.sample_telemetry();
-        published.offer(supervisor.status());
     }
+    guard.report(CloseCode::Ended);
+    connection.close(omamic_core::protocol::close::ENDED, b"closed");
+    quinn_endpoint.close(omamic_core::protocol::close::ENDED, b"closed");
+}
+struct LoopArgs {
+    core: PhoneCore,
+    cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    evt_rx: mpsc::UnboundedReceiver<PhoneEvent>,
+    evt_tx: mpsc::UnboundedSender<PhoneEvent>,
+    published: Arc<Published>,
+    shared: Arc<OboeShared>,
+    silenced: Arc<AtomicBool>,
+    audio_gen: Arc<AtomicU64>,
+    active_quinn: Arc<Mutex<Option<quinn::Connection>>>,
+    shutdown_notify: Arc<Notify>,
+    storage: Arc<dyn RegistryStorage>,
 }
 
+async fn run_loop(args: LoopArgs) {
+    let LoopArgs {
+        core,
+        mut cmd_rx,
+        mut evt_rx,
+        evt_tx,
+        published,
+        shared,
+        silenced,
+        audio_gen,
+        active_quinn,
+        shutdown_notify,
+        storage,
+    } = args;
+    let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    let persist_evt = evt_tx.clone();
+    let persist_task = tokio::spawn(async move {
+        while let Some((seq, blob)) = persist_rx.recv().await {
+            let storage = storage.clone();
+            let succeeded = matches!(
+                tokio::task::spawn_blocking(move || storage.save(blob)).await,
+                Ok(Ok(()))
+            );
+            if succeeded {
+                let _ = persist_evt.send(PhoneEvent::RegistryPersisted { seq });
+            } else {
+                let _ = persist_evt.send(PhoneEvent::RegistryPersistFailed { seq });
+            }
+        }
+    });
+    let latest_audio_op = Arc::new(AtomicU64::new(0));
+    let oboe = OboeHandle::spawn_with_controls(
+        evt_tx.clone(),
+        shared,
+        silenced,
+        audio_gen,
+        latest_audio_op,
+    );
+    let active_conn = Arc::new(Mutex::new(None));
+    let mut state = EngineLoop {
+        core,
+        conns: BTreeMap::new(),
+        dials: BTreeMap::new(),
+        active_conn,
+        next_conn: 1,
+        oboe,
+        persist_tx: Some(persist_tx),
+        evt_tx: evt_tx.clone(),
+        deferred: VecDeque::new(),
+        published: published.clone(),
+        active_quinn,
+        playback_gain: 1.0,
+        active_audio_gen: 0,
+        started_at: Instant::now(),
+    };
+    state.publish();
+    'outer: loop {
+        let deadline = match state.core.next_deadline() {
+            Some(deadline) => {
+                let now = state.now().0;
+                Duration::from_millis(deadline.0.saturating_sub(now))
+            }
+            None => Duration::from_secs(3600),
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown_notify.notified() => {
+                break 'outer;
+            }
+            _ = tokio::time::sleep(deadline) => {
+                state.apply(PhoneEvent::DeadlineReached);
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(cmd) => {
+                        if !state.handle_cmd(cmd) {
+                            break 'outer;
+                        }
+                    }
+                    None => break 'outer,
+                }
+            }
+            evt = evt_rx.recv() => {
+                match evt {
+                    Some(event) => state.apply(event),
+                    None => break 'outer,
+                }
+            }
+        }
+        while let Some(event) = state.deferred.pop_front() {
+            state.apply(event);
+        }
+    }
+    state.oboe.silence_and_invalidate();
+    state.oboe.shutdown().await;
+    let handles: Vec<ConnHandle> = std::mem::take(&mut state.conns).into_values().collect();
+    for handle in &handles {
+        let _ = handle.writer.try_send(ConnCmd::Close);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), async move {
+        for handle in handles {
+            let _ = handle.task.await;
+        }
+    })
+    .await;
+    state.persist_tx.take();
+    match tokio::time::timeout(Duration::from_secs(5), persist_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crate::platform::log_warning(&format!("registry persist task failed: {error}"));
+        }
+        Err(_) => crate::platform::log_warning("registry persist drain timed out"),
+    }
+    published.close();
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omamic_core::media::codec::Encoder as MediaEncoder;
+    use omamic_core::protocol::{Config as MediaConfig, Stream as MediaStream};
+    use omamic_state::desktop::{
+        DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PeerSourceId,
+    };
+    use omamic_state::trust::{SavedPeer, TrustStore};
+    use omamic_state::types::{
+        CertDer as StateCertDer, DisplayName as StateDisplayName, EndpointList, EndpointText,
+        Epoch as StateEpoch, MonoMs as StateMonoMs, PairToken as StatePairToken, PersistedSettings,
+        PlatformText, SuppressionList, UnixSecs as StateUnixSecs,
+        VoiceRuntime as StateVoiceRuntime,
+    };
+    use omamic_state::wire::{decode_client, encode_server};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-    #[test]
-    fn changes_returns_engine_closed_on_shutdown() {
-        let published = Arc::new(Published::default());
-        published.close();
-        let engine = Engine {
-            tx: Mutex::new(None),
-            worker: Mutex::new(None),
-            worker_thread: std::thread::current().id(),
-            cancel_notify: Arc::new(tokio::sync::Notify::new()),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            in_flight: Arc::new(AtomicBool::new(false)),
-            published,
-        };
-        assert!(matches!(engine.changes(0), Err(Failure::EngineClosed)));
-        assert!(matches!(
-            engine.request(Command::Status),
-            Err(Failure::EngineClosed)
-        ));
+    #[derive(Clone, Default)]
+    struct MemStorage {
+        saved: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail: Arc<AtomicBool>,
     }
-
-    #[test]
-    fn a_completed_frame_leaves_the_buffer_ready_for_the_next_sample() {
-        let mut buffer = [0.0f32; FRAME];
-        let mut len = 0;
-        for _ in 0..FRAME - 1 {
-            assert!(!push_sample(&mut buffer, &mut len, 0.25));
+    impl MemStorage {
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::Relaxed);
         }
-        assert!(push_sample(&mut buffer, &mut len, 0.25), "frame completes");
-        // The length is already reset, so the fault path cannot strand it.
-        assert_eq!(len, 0);
-        assert!(!push_sample(&mut buffer, &mut len, 0.5));
-        assert_eq!(len, 1);
-        assert_eq!(buffer[0], 0.5);
-    }
-
-    #[test]
-    fn media_error_tracker_flushes_final_deltas_and_resets() {
-        let mut tracker = MediaErrorTracker::default();
-        // First errors log immediately and become the baseline.
-        tracker.poll_counters(3, 2, 1, 4, false);
-        assert_eq!(tracker.logged_push_errors, 3);
-        assert_eq!(tracker.logged_render_errors, 2);
-        // Errors inside the rate window accumulate without moving baselines.
-        tracker.poll_counters(5, 2, 1, 4, false);
-        assert_eq!(tracker.logged_push_errors, 3);
-        // Teardown flush reports the final deltas despite the rate window.
-        tracker.poll_counters(5, 4, 1, 4, true);
-        assert_eq!(tracker.logged_push_errors, 5);
-        assert_eq!(tracker.logged_render_errors, 4);
-        // Audio restart: baselines reset (replace_audio), fresh counters at
-        // zero produce no deltas and no spurious log.
-        tracker.reset();
-        tracker.poll_counters(0, 0, 0, 0, false);
-        assert_eq!(tracker.logged_push_errors, 0);
-        assert!(tracker.last_error_log.is_none());
-        tracker.poll_counters(1, 0, 0, 0, false);
-        assert_eq!(tracker.logged_push_errors, 1);
-    }
-
-    /// One computer answering at two addresses, as over Wi-Fi and USB.
-    fn computer() -> Result<(Identity, [SocketAddr; 2])> {
-        let desktop = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
-        let phone = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
-        let mut addresses = [SocketAddr::from(([127, 0, 0, 1], 0)); 2];
-        for address in &mut addresses {
-            let server = transport::server_endpoint(
-                transport::server(
-                    desktop.cert.der().to_vec(),
-                    desktop.signing_key.serialize_der(),
-                )?,
-                *address,
-            )?;
-            *address = server.local_addr()?;
-            tokio::spawn(async move {
-                while let Some(incoming) = server.accept().await {
-                    tokio::spawn(answer(incoming));
-                }
-            });
+        fn count(&self) -> usize {
+            lock_unpoisoned(&self.saved).len()
         }
-        let identity = Identity {
-            desktop: desktop.cert.der().to_vec(),
-            certificate: phone.cert.der().to_vec(),
-            private_key: phone.signing_key.serialize_der(),
-            endpoint: addresses[0],
-        };
-        Ok((identity, addresses))
+        fn registries(&self) -> Vec<PhoneRegistry> {
+            lock_unpoisoned(&self.saved)
+                .iter()
+                .filter_map(|blob| serde_json::from_slice(blob).ok())
+                .collect()
+        }
+    }
+    impl RegistryStorage for MemStorage {
+        fn save(&self, blob: Vec<u8>) -> Result<(), Failure> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Failure::Internal {
+                    detail: "storage failure".to_string(),
+                });
+            }
+            lock_unpoisoned(&self.saved).push(blob);
+            Ok(())
+        }
     }
 
-    async fn answer(incoming: quinn::Incoming) -> Result<()> {
-        let connection = incoming.await?;
-        let mut control = Control::new(connection.accept_bi().await?);
-        loop {
-            let request = control.read().await?;
-            let reply = match request.message {
-                Message::GetState {} => Message::Status {
-                    revision: 0,
-                    running: [None, None],
-                },
-                Message::GetOwnership {} => Message::Ownership {
-                    generation: 0,
-                    owner: None,
-                    owned: false,
-                },
-                Message::Capabilities { .. } => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    Message::Capabilities { desktop: None }
+    fn gen_cert() -> (Vec<u8>, Vec<u8>) {
+        let generated =
+            rcgen::generate_simple_self_signed(vec!["omamic.local".to_string()]).unwrap();
+        (
+            generated.cert.der().to_vec(),
+            generated.signing_key.serialize_der(),
+        )
+    }
+
+    fn fingerprint_hex(der: &[u8]) -> String {
+        StateCertDer::new(der.to_vec())
+            .unwrap()
+            .fingerprint()
+            .to_string()
+    }
+
+    enum ServerCmd {
+        Frame(Vec<u8>),
+        Close(u32),
+        FinOnly,
+        TruncatedFin,
+        Playback(Vec<u8>),
+    }
+
+    enum ServerIn {
+        Wire {
+            conn: ConnId,
+            record: omamic_state::wire::ClientRecord,
+        },
+        Datagram {
+            conn: ConnId,
+            bytes: Vec<u8>,
+        },
+        Gone {
+            conn: ConnId,
+        },
+    }
+
+    #[derive(Clone)]
+    struct DesktopHandle {
+        addr: SocketAddr,
+        fp_hex: String,
+        inject: mpsc::UnboundedSender<DesktopEvent>,
+        mic_datagrams: Arc<AtomicU64>,
+        playback_sent: Arc<AtomicU64>,
+        pair_requests: Arc<AtomicU64>,
+        mic_epoch: Arc<Mutex<Option<u32>>>,
+        phone_certs: Arc<Mutex<BTreeMap<ConnId, StateCertDer>>>,
+        pair_names: Arc<Mutex<Vec<String>>>,
+        close_now: mpsc::UnboundedSender<u32>,
+        graceful_fin: mpsc::UnboundedSender<()>,
+        truncated_fin: mpsc::UnboundedSender<()>,
+        lease_conn_shared: Arc<Mutex<Option<ConnId>>>,
+        mic_conns: Arc<Mutex<BTreeMap<ConnId, u64>>>,
+    }
+
+    impl DesktopHandle {
+        fn set_qr(&self, token_hex: &str) {
+            self.inject
+                .send(DesktopEvent::QrTokenSet {
+                    token: StatePairToken::new(token_hex.to_string()).unwrap(),
+                    expires_at: StateMonoMs(1 << 62),
+                })
+                .unwrap();
+        }
+        fn mic_counter(&self) -> u64 {
+            self.mic_datagrams.load(AtomicOrdering::Relaxed)
+        }
+    }
+
+    struct Harness {
+        core: DesktopCore,
+        writers: BTreeMap<ConnId, mpsc::Sender<ServerCmd>>,
+        started_at: Instant,
+        queue: VecDeque<DesktopEvent>,
+        mic_epoch: Option<StateEpoch>,
+        playback_epoch: Option<StateEpoch>,
+        lease_conn: Option<ConnId>,
+        playback_encoder: Option<MediaEncoder>,
+        mic_datagrams: Arc<AtomicU64>,
+        playback_sent: Arc<AtomicU64>,
+        pair_requests: Arc<AtomicU64>,
+        mic_epoch_shared: Arc<Mutex<Option<u32>>>,
+        lease_conn_shared: Arc<Mutex<Option<ConnId>>>,
+    }
+
+    impl Harness {
+        fn now(&self) -> StateMonoMs {
+            StateMonoMs(self.started_at.elapsed().as_millis() as u64)
+        }
+        fn wall(&self) -> StateUnixSecs {
+            StateUnixSecs(1_700_000_000)
+        }
+        fn drive_event(&mut self, event: DesktopEvent) {
+            self.queue.push_back(event);
+            while let Some(event) = self.queue.pop_front() {
+                let now = self.now();
+                let wall = self.wall();
+                let effects = self.core.handle(now, wall, event);
+                for effect in effects {
+                    self.execute(effect);
                 }
-                Message::Stop { .. } => {
-                    control
-                        .write(&Record::new(
-                            0,
-                            Message::Error {
-                                code: Code::RouteConflict,
-                            },
-                        ))
-                        .await?;
-                    Message::Status {
-                        revision: 0,
-                        running: [None, None],
+            }
+        }
+        fn execute(&mut self, effect: DesktopEffect) {
+            match effect {
+                DesktopEffect::Send { conn, record } => {
+                    if let Ok(framed) = encode_server(&record)
+                        && framed.len() > 4
+                        && let Some(writer) = self.writers.get(&conn)
+                    {
+                        let _ = writer.try_send(ServerCmd::Frame(framed[4..].to_vec()));
                     }
                 }
-                _ => return Err("unexpected request".into()),
-            };
-            control
-                .write(&Record::new(request.request_id, reply))
-                .await?;
+                DesktopEffect::CloseConnection { conn, code } => {
+                    if let Some(writer) = self.writers.get(&conn) {
+                        let _ = writer.try_send(ServerCmd::Close(code.wire_value()));
+                    }
+                }
+                DesktopEffect::GenerateServerNonce { op } => {
+                    let mut nonce = [0u8; 32];
+                    for (index, byte) in nonce.iter_mut().enumerate() {
+                        *byte = (op.0 as u8).wrapping_add(index as u8).wrapping_add(1);
+                    }
+                    self.queue
+                        .push_back(DesktopEvent::ServerNonceGenerated { op, nonce });
+                }
+                DesktopEffect::PersistTrust { op, .. } => {
+                    self.queue
+                        .push_back(DesktopEvent::TrustPersisted { op, result: Ok(()) });
+                }
+                DesktopEffect::PersistSettings { op, .. } => {
+                    self.queue
+                        .push_back(DesktopEvent::SettingsPersisted { op, result: Ok(()) });
+                }
+                DesktopEffect::SpawnVoiceWorker { op, .. }
+                | DesktopEffect::PrepareVoiceWorker { op, .. } => {
+                    self.queue.push_back(DesktopEvent::MicWorkerReady { op });
+                }
+                DesktopEffect::RequestHumanApproval { op, .. } => {
+                    self.queue.push_back(DesktopEvent::HumanApproved { op });
+                }
+                DesktopEffect::ReleaseAudioHardware { session_op }
+                | DesktopEffect::ForceResetAudioHardware { session_op } => {
+                    self.queue
+                        .push_back(DesktopEvent::AudioHardwareReleased { session_op });
+                }
+                DesktopEffect::OpenRoute { op, .. } => {
+                    self.queue
+                        .push_back(DesktopEvent::RouteOpened { op, result: Ok(()) });
+                }
+                DesktopEffect::AcquireAudioHardware { .. } => {
+                    self.lease_conn = self.core.snapshot().lease_owner;
+                    *lock_unpoisoned(&self.lease_conn_shared) = self.lease_conn;
+                }
+                DesktopEffect::StartMicStream { epoch } => {
+                    self.mic_epoch = Some(epoch);
+                    *lock_unpoisoned(&self.mic_epoch_shared) = Some(epoch.get().get());
+                }
+                DesktopEffect::StopMicStream => {
+                    self.mic_epoch = None;
+                    *lock_unpoisoned(&self.mic_epoch_shared) = None;
+                }
+                DesktopEffect::StartPlaybackStream { epoch } => {
+                    self.playback_epoch = Some(epoch);
+                    self.playback_encoder = MediaEncoder::try_new(MediaConfig {
+                        stream: MediaStream::Playback,
+                        epoch: epoch.get(),
+                    })
+                    .ok();
+                    if self.core.snapshot().lease_owner.is_some() {
+                        self.lease_conn = self.core.snapshot().lease_owner;
+                    }
+                }
+                DesktopEffect::StopPlaybackStream => {
+                    self.playback_epoch = None;
+                    self.playback_encoder = None;
+                }
+                DesktopEffect::RetireVoiceWorker { .. }
+                | DesktopEffect::SwapVoiceWorker { .. }
+                | DesktopEffect::CancelHumanApproval { .. }
+                | DesktopEffect::ResumeNetworkAndAudio => {}
+            }
+        }
+        fn on_datagram(&mut self, bytes: &[u8]) -> bool {
+            if bytes.len() > 20
+                && bytes.get(2..4) == Some(&[0, 1])
+                && let Some(epoch) = self.mic_epoch
+            {
+                let seen = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                if seen == epoch.get().get() {
+                    self.mic_datagrams.fetch_add(1, AtomicOrdering::Relaxed);
+                    return true;
+                }
+            }
+            false
+        }
+        fn on_tick(&mut self) {
+            if let Some(deadline) = self.core.next_deadline()
+                && self.now().0 >= deadline.0
+            {
+                self.drive_event(DesktopEvent::DeadlineReached);
+            }
+            if self.playback_epoch.is_some()
+                && let (Some(encoder), Some(conn)) =
+                    (self.playback_encoder.as_mut(), self.lease_conn)
+                && let Some(writer) = self.writers.get(&conn)
+            {
+                let mut packet = [0u8; omamic_core::protocol::MAX_DATAGRAM];
+                let pcm = [0.2f32; omamic_core::protocol::FRAME * 2];
+                if let Ok(size) =
+                    encoder.encode(&pcm, &mut packet, omamic_core::protocol::MAX_DATAGRAM)
+                {
+                    let _ = writer.try_send(ServerCmd::Playback(packet[..size].to_vec()));
+                    self.playback_sent.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
         }
     }
 
-    fn remote(supervisor: &Supervisor) -> Option<SocketAddr> {
-        supervisor
-            .connected
-            .as_ref()
-            .map(|c| c.media.connection.remote_address())
-    }
-
-    #[tokio::test]
-    async fn an_idle_connection_keeps_its_route_until_the_new_one_answers() -> Result<()> {
-        let (identity, [wifi, usb]) = computer()?;
-        let mut supervisor = Supervisor::new(identity, Arc::default(), Arc::default());
-        let first = connect(&supervisor.identity, &supervisor.rms).await?;
-        supervisor.connected(first);
-        supervisor.address(usb);
-        assert_eq!(remote(&supervisor), Some(wifi));
-        let result = supervisor
-            .handoff
-            .as_mut()
-            .ok_or("no handoff")?
-            .1
-            .as_mut()
-            .await;
-        supervisor.handed_off(result).await;
-        assert_eq!(remote(&supervisor), Some(usb));
-        assert!(supervisor.handoff.is_none() && supervisor.error.is_none());
-        Ok(())
-    }
-
-    /// A desktop whose virtual microphone went away mid-stream: the push
-    /// must stop our mic direction and say why, with the connection still up.
-    fn routes_without_mic() -> DesktopRoutes {
-        DesktopRoutes {
-            voice_runtime: None,
-            mic_available: None,
-            platform: "Windows".into(),
-            name: "PC".into(),
-            endpoints: Vec::new(),
-            effective: None,
-            resolved: None,
-            revision: 0,
-            voice: VoiceSettings::default(),
-            suppression_algorithms: Vec::new(),
+    async fn conn_task(
+        connection: quinn::Connection,
+        conn: ConnId,
+        in_tx: mpsc::UnboundedSender<ServerIn>,
+        mut cmd_rx: mpsc::Receiver<ServerCmd>,
+        mut control: Control,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(ServerCmd::Frame(payload)) => {
+                            if control.write_frame(&payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(ServerCmd::Close(code)) => {
+                            connection.close(quinn::VarInt::from_u32(code), b"closed");
+                            break;
+                        }
+                        Some(ServerCmd::FinOnly) => {
+                            if let Ok(framed) = encode_server(&omamic_state::wire::ServerRecord::Push {
+                                message: omamic_state::wire::ServerPush::Status {
+                                    revision: omamic_state::types::Revision(0),
+                                    running: omamic_state::wire::RunningStreams::default(),
+                                },
+                            }) && framed.len() > 4
+                            {
+                                let _ = control.write_frame(&framed[4..]).await;
+                            }
+                            let _ = control.send.finish();
+                            // Keep the connection open: the phone must map the
+                            // clean control-stream EOF to Ended without a close code.
+                        }
+                        Some(ServerCmd::TruncatedFin) => {
+                            let _ = control.send.write_all(&[0u8, 0]).await;
+                            let _ = control.send.finish();
+                        }
+                        Some(ServerCmd::Playback(bytes)) => {
+                            let _ = connection.send_datagram(bytes.into());
+                        }
+                        None => break,
+                    }
+                }
+                datagram = connection.read_datagram() => {
+                    match datagram {
+                        Ok(bytes) => {
+                            let _ = in_tx.send(ServerIn::Datagram { conn, bytes: bytes.to_vec() });
+                        }
+                        Err(_) => break,
+                    }
+                }
+                frame = control.read_frame() => {
+                    match frame {
+                        Ok(payload) => match decode_client(&frame_payload(&payload)) {
+                            Ok(record) => {
+                                let _ = in_tx.send(ServerIn::Wire { conn, record });
+                            }
+                            Err(_) => break,
+                        },
+                        Err(_) => break,
+                    }
+                }
+            }
         }
+        connection.close(omamic_core::protocol::close::ENDED, b"closed");
+        let _ = in_tx.send(ServerIn::Gone { conn });
     }
 
-    #[tokio::test]
-    async fn a_virtual_microphone_that_goes_away_stops_ours() -> Result<()> {
-        let desktop = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
-        let phone = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
-        let server = transport::server_endpoint(
-            transport::server(
-                desktop.cert.der().to_vec(),
-                desktop.signing_key.serialize_der(),
-            )?,
-            "127.0.0.1:0".parse()?,
-        )?;
-        let identity = Identity {
-            desktop: desktop.cert.der().to_vec(),
-            certificate: phone.cert.der().to_vec(),
-            private_key: phone.signing_key.serialize_der(),
-            endpoint: server.local_addr()?,
+    async fn start_desktop_inner(
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        trust: TrustStore,
+    ) -> DesktopHandle {
+        let config = DesktopConfig {
+            desktop_cert: StateCertDer::new(cert_der.clone()).unwrap(),
+            trusted_mode: false,
+            mic_available: true,
+            voice_runtime: StateVoiceRuntime::Off,
+            platform: PlatformText::new("Test").unwrap(),
+            name: EndpointText::new("TestPC").unwrap(),
+            endpoints: EndpointList::new(Vec::new()).unwrap(),
+            suppression_algorithms: SuppressionList::new(Vec::new()).unwrap(),
+            persisted: PersistedSettings::default(),
+        };
+        let endpoint = transport::server_endpoint_v3(
+            transport::server_v3(cert_der.clone(), key_der).unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<ServerIn>();
+        let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<DesktopEvent>();
+        let mic_datagrams = Arc::new(AtomicU64::new(0));
+        let playback_sent = Arc::new(AtomicU64::new(0));
+        let pair_requests = Arc::new(AtomicU64::new(0));
+        let mic_epoch_shared = Arc::new(Mutex::new(None));
+        let phone_certs = Arc::new(Mutex::new(BTreeMap::new()));
+        let pair_names = Arc::new(Mutex::new(Vec::new()));
+        let (close_now, mut close_rx) = mpsc::unbounded_channel::<u32>();
+        let (graceful_fin, mut fin_rx) = mpsc::unbounded_channel::<()>();
+        let (truncated_fin, mut truncated_rx) = mpsc::unbounded_channel::<()>();
+        let lease_conn_shared = Arc::new(Mutex::new(None));
+        let mic_conns = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut harness = Harness {
+            core: DesktopCore::new(config, trust),
+            writers: BTreeMap::new(),
+            started_at: Instant::now(),
+            queue: VecDeque::new(),
+            mic_epoch: None,
+            playback_epoch: None,
+            lease_conn: None,
+            playback_encoder: None,
+            mic_datagrams: mic_datagrams.clone(),
+            playback_sent: playback_sent.clone(),
+            pair_requests: pair_requests.clone(),
+            mic_epoch_shared: mic_epoch_shared.clone(),
+            lease_conn_shared: lease_conn_shared.clone(),
+        };
+        let handle = DesktopHandle {
+            addr,
+            fp_hex: fingerprint_hex(&cert_der),
+            inject: inject_tx.clone(),
+            mic_datagrams: mic_datagrams.clone(),
+            playback_sent: playback_sent.clone(),
+            pair_requests: pair_requests.clone(),
+            mic_epoch: mic_epoch_shared.clone(),
+            phone_certs: phone_certs.clone(),
+            pair_names: pair_names.clone(),
+            close_now,
+            graceful_fin,
+            truncated_fin,
+            lease_conn_shared,
+            mic_conns: mic_conns.clone(),
         };
         tokio::spawn(async move {
-            let connection = server.accept().await.ok_or("no phone")?.await?;
-            let mut control = Control::new(connection.accept_bi().await?);
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let mut next_id = 1u64;
             loop {
-                let request = control.read().await?;
-                let reply = match request.message {
-                    Message::GetState {} => Message::Status {
-                        revision: 0,
-                        running: [None, None],
-                    },
-                    Message::GetOwnership {} => Message::Ownership {
-                        generation: 0,
-                        owner: None,
-                        owned: false,
-                    },
-                    Message::Capabilities { .. } => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        Message::Capabilities { desktop: None }
+                tokio::select! {
+                    biased;
+                    incoming = endpoint.accept() => {
+                        let Some(incoming) = incoming else { break };
+                        let Ok(connection) = incoming.await else { continue };
+                        let conn = ConnId(next_id);
+                        next_id += 1;
+                        let cert_bytes = transport::peer_certificate(&connection)
+                            .unwrap_or_default();
+                        let cert = StateCertDer::new(cert_bytes.clone())
+                            .unwrap_or_else(|| StateCertDer::new(vec![1]).unwrap());
+                        lock_unpoisoned(&phone_certs).insert(conn, cert.clone());
+                        let accepted = match connection.accept_bi().await {
+                            Ok(stream) => stream,
+                            Err(_) => continue,
+                        };
+                        let (writer, writer_rx) = mpsc::channel(64);
+                        harness.writers.insert(conn, writer);
+                        let task_in = in_tx.clone();
+                        tokio::spawn(conn_task(
+                            connection,
+                            conn,
+                            task_in,
+                            writer_rx,
+                            Control::new(accepted),
+                        ));
+                        harness.drive_event(DesktopEvent::ConnectionOpened {
+                            conn,
+                            cert,
+                            source: PeerSourceId(conn.0),
+                        });
+                        harness.drive_event(DesktopEvent::ConnectionAuthenticated { conn });
                     }
-                    Message::Start(mic) => {
-                        // Reply first: the push must land after the reply, as
-                        // it does from a real desktop that reports the mic
-                        // gone some time after accepting the start.
-                        control
-                            .write(&Record::new(
-                                request.request_id,
-                                Message::Status {
-                                    revision: 0,
-                                    running: [Some(mic), None],
-                                },
-                            ))
-                            .await?;
-                        control
-                            .write(&Record::new(
-                                0,
-                                Message::Capabilities {
-                                    desktop: Some(DesktopRoutes {
-                                        mic_available: Some(false),
-                                        ..routes_without_mic()
-                                    }),
-                                },
-                            ))
-                            .await?;
-                        continue;
+                    event = in_rx.recv() => {
+                        match event {
+                            Some(ServerIn::Wire { conn, record }) => {
+                                if let omamic_state::wire::ClientMessage::PairRequest { name, .. } =
+                                    &record.message
+                                {
+                                    harness.pair_requests.fetch_add(1, AtomicOrdering::Relaxed);
+                                    lock_unpoisoned(&pair_names)
+                                        .push(name.as_str().to_string());
+                                }
+                                harness.drive_event(DesktopEvent::WireIn { conn, record });
+                            }
+                            Some(ServerIn::Datagram { conn, bytes }) => {
+                                if harness.on_datagram(&bytes) {
+                                    *lock_unpoisoned(&mic_conns).entry(conn).or_default() += 1;
+                                }
+                            }
+                            Some(ServerIn::Gone { conn }) => {
+                                harness.writers.remove(&conn);
+                                harness.drive_event(DesktopEvent::Disconnected { conn });
+                            }
+                            None => break,
+                        }
                     }
-                    Message::Stop { .. } => Message::Status {
-                        revision: 0,
-                        running: [None, None],
-                    },
-                    _ => {
-                        return Err::<(), transport::Error>("unexpected request".into());
+                    event = inject_rx.recv() => {
+                        match event {
+                            Some(event) => harness.drive_event(event),
+                            None => break,
+                        }
                     }
-                };
-                control
-                    .write(&Record::new(request.request_id, reply))
-                    .await?;
-            }
-        });
-        let mut connected = connect(&identity, &Arc::default()).await?;
-        let config = Config {
-            stream: Stream::Mic,
-            epoch: NonZeroU32::MIN,
-        };
-        let started = connected.rpc(Message::Start(config)).await?;
-        assert!(matches!(started, Message::Status { .. }));
-        connected.media.encoder = Some(Encoder::try_new(config)?);
-        connected.event().await?;
-        assert!(connected.mic_lost, "the push must flag the mic as lost");
-        // what the engine loop does with the flag
-        assert!(std::mem::take(&mut connected.mic_lost));
-        connected.stop_microphone().await?;
-        assert!(connected.media.encoder.is_none());
-        assert_eq!(
-            connected.direction_errors[0],
-            Some(Failure::ComputerRefused {
-                reason: Code::RouteConflict
-            })
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_capture_lost_during_a_request_is_not_a_protocol_error() -> Result<()> {
-        let (identity, _) = computer()?;
-        let mut connected = connect(&identity, &Arc::default()).await?;
-        let reply = connected
-            .rpc(Message::Stop {
-                stream: Stream::Playback,
-            })
-            .await?;
-        assert!(matches!(reply, Message::Status { .. }));
-        assert!(connected.capture_lost);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_reply_after_its_deadline_breaks_neither_the_next_request_nor_events() -> Result<()> {
-        let (identity, _) = computer()?;
-        let mut connected = connect(&identity, &Arc::default()).await?;
-        let slow = Message::Capabilities { desktop: None };
-        let short = Duration::from_millis(10);
-        assert!(connected.rpc_within(slow.clone(), short).await.is_err());
-        assert!(connected.rpc_within(slow.clone(), short).await.is_err());
-        let reply = connected.rpc(Message::GetState {}).await?;
-        assert!(matches!(reply, Message::Status { .. }));
-        assert_eq!(connected.unanswered, 0);
-        assert!(connected.rpc_within(slow, short).await.is_err());
-        let waited = tokio::time::timeout(Duration::from_millis(200), connected.event()).await;
-        assert!(matches!(waited, Ok(Ok(()))));
-        assert_eq!(connected.unanswered, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_interrupted_event_leaves_no_reply_unread() -> Result<()> {
-        let (identity, _) = computer()?;
-        let mut connected = connect(&identity, &Arc::default()).await?;
-        connected
-            .rpc(Message::Stop {
-                stream: Stream::Playback,
-            })
-            .await?;
-        let _ = tokio::time::timeout(Duration::from_millis(20), connected.event()).await;
-        let reply = connected.rpc(Message::GetState {}).await?;
-        assert!(matches!(reply, Message::Status { .. }));
-        Ok(())
-    }
-
-    #[test]
-    fn reconnect_delay_bounds_jitter_and_saturates() {
-        for attempt in [0, 1, 2, 3, 4, 5, 6, u32::MAX] {
-            let base = (500_u64 << attempt.min(5)).min(15_000);
-            assert_eq!(reconnect_delay(attempt, 0), Duration::from_millis(base));
-            assert_eq!(
-                reconnect_delay(attempt, 249),
-                Duration::from_millis(base + 249)
-            );
-            assert_eq!(
-                reconnect_delay(attempt, u64::MAX),
-                Duration::from_millis(base + u64::MAX % 250)
-            );
-            if attempt >= 5 {
-                assert_eq!(reconnect_delay(attempt, 7), reconnect_delay(5, 7));
-            }
-        }
-    }
-
-    #[test]
-    fn unmute_reuses_duplex_audio_without_a_microphone_encoder() {
-        let muted = Settings {
-            mic: true,
-            playback: true,
-            muted: true,
-            ..Settings::default()
-        };
-        let unmuted = Settings {
-            muted: false,
-            ..muted.clone()
-        };
-        assert!(can_reuse_audio(&muted, &unmuted, false, true));
-        assert!(can_reuse_audio(&unmuted, &muted, true, true));
-        assert!(!can_reuse_audio(&unmuted, &unmuted, false, true));
-        assert!(!can_reuse_audio(&muted, &unmuted, false, false));
-    }
-
-    #[test]
-    fn changing_one_direction_keeps_the_other_wire_stream() {
-        let listening = Settings {
-            playback: true,
-            raw_supported: true,
-            ..Settings::default()
-        };
-        let duplex = Settings {
-            mic: true,
-            ..listening.clone()
-        };
-        let microphone = Settings {
-            mic: true,
-            ..Settings::default()
-        };
-        let with = |base: &Settings, change: fn(&mut Settings)| {
-            let mut next = base.clone();
-            change(&mut next);
-            next
-        };
-        let check = |old: &Settings, new: &Settings, missing: [bool; 2], restarts: [bool; 2]| {
-            assert_eq!(
-                stream_restarts(old, new, missing),
-                restarts,
-                "{old:?} -> {new:?}"
-            );
-        };
-        let none = [false; 2];
-        check(&listening, &duplex, none, [true, false]);
-        check(&duplex, &listening, none, [false, false]);
-        check(
-            &duplex,
-            &with(&duplex, |s| s.output = 12),
-            none,
-            [false, true],
-        );
-        check(
-            &duplex,
-            &with(&duplex, |s| s.source = 5),
-            none,
-            [true, false],
-        );
-        check(
-            &microphone,
-            &with(&microphone, |s| s.source = 5),
-            none,
-            [true, false],
-        );
-        check(&duplex, &duplex, [true, true], [true, true]);
-        check(&microphone, &microphone, [true, false], [true, false]);
-    }
-
-    #[test]
-    fn a_chosen_capture_source_wins_over_the_raw_default() {
-        let selected = Settings {
-            source: 5,
-            ..Settings::default()
-        };
-        assert_eq!(capture_source(&selected), 5);
-        let listening = Settings {
-            playback: true,
-            ..selected.clone()
-        };
-        assert_eq!(capture_source(&listening), 5);
-        let raw = Settings {
-            source: 0,
-            raw_supported: true,
-            ..selected
-        };
-        assert_eq!(capture_source(&raw), 9);
-    }
-
-    #[test]
-    fn every_stream_the_engine_restarts_counts_as_an_audio_path_change() {
-        let base = Settings {
-            mic: true,
-            playback: true,
-            ..Settings::default()
-        };
-        let changes = [
-            Settings {
-                mic: false,
-                ..base.clone()
-            },
-            Settings {
-                playback: false,
-                ..base.clone()
-            },
-            Settings {
-                source: 7,
-                ..base.clone()
-            },
-            Settings {
-                input: 3,
-                ..base.clone()
-            },
-            Settings {
-                output: 4,
-                ..base.clone()
-            },
-        ];
-        for next in changes {
-            assert!(changes_audio_path(base.clone(), next.clone()));
-            assert!(changes_audio_path(next, base.clone()));
-        }
-        let louder = Settings {
-            playback_gain: 0.5,
-            reconnect: false,
-            ..base.clone()
-        };
-        assert!(!changes_audio_path(base.clone(), louder.clone()));
-        let muted = Settings {
-            muted: true,
-            ..base.clone()
-        };
-        assert!(!changes_audio_path(base.clone(), muted.clone()));
-        assert!(!changes_audio_path(muted, base.clone()));
-        assert!(can_reuse_audio(&base, &louder, true, true));
-        assert_eq!(
-            stream_restarts(&base, &louder, [false, false]),
-            [false, false]
-        );
-        assert!(is_capture_source(0) && is_capture_source(10) && !is_capture_source(2));
-    }
-
-    #[test]
-    fn connection_and_reconnect_futures_keep_pcm_off_the_stack() {
-        let identity = crate::identity::create_identity().unwrap();
-        let (_, requests) = tokio::sync::mpsc::channel(2);
-        let published = Published::default();
-        let future = run(
-            identity,
-            requests,
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(AtomicBool::new(false)),
-            &published,
-        );
-        assert!(std::mem::size_of::<Connected>() < 4096);
-        assert!(
-            std::mem::size_of_val(&future) < 64 * 1024,
-            "engine future is {} bytes",
-            std::mem::size_of_val(&future)
-        );
-    }
-
-    #[test]
-    fn a_status_change_wakes_a_waiting_reader_and_shutdown_releases_it() {
-        let mut identity = crate::identity::create_identity().unwrap();
-        identity.desktop = identity.certificate.clone();
-        identity.endpoint = "127.0.0.1:9".parse().unwrap();
-        let engine = Engine::new(identity).unwrap();
-        let first = engine.changes(0).unwrap();
-        let waiting = std::thread::spawn({
-            let engine = engine.clone();
-            move || engine.changes(first.version)
-        });
-        let reply = engine.connect().unwrap();
-        let next = waiting.join().unwrap().unwrap();
-        assert!(next.version > first.version);
-        assert!(next.status.error.is_some());
-        assert!(reply.version >= next.version);
-        assert_eq!(reply.status.settled(), next.status.settled());
-        let blocked = std::thread::spawn({
-            let engine = engine.clone();
-            move || engine.changes(u64::MAX)
-        });
-        engine.shutdown();
-        assert!(blocked.join().unwrap().is_err());
-    }
-
-    #[test]
-    fn offline_start_stop_and_close_do_not_panic() {
-        let mut identity = crate::identity::create_identity().unwrap();
-        identity.desktop = identity.certificate.clone();
-        identity.endpoint = "127.0.0.1:9".parse().unwrap();
-        let engine = Engine::new(identity).unwrap();
-        for (mic, playback, reconnect) in [
-            (true, false, false),
-            (false, true, false),
-            (true, true, true),
-        ] {
-            let settings = Settings {
-                mic,
-                playback,
-                reconnect,
-                ..Settings::default()
-            };
-            let status = engine.set(settings).unwrap().status;
-            assert!(!status.microphone.running && !status.listening.running);
-            assert!(status.error.is_some());
-            if reconnect {
-                assert_eq!(status.state, SessionState::Reconnecting);
-                assert!(status.reconnect_allowed);
-            }
-            let status = engine.stop().unwrap().status;
-            assert!(!status.desired.mic && !status.desired.playback);
-            assert_eq!(status.state, SessionState::Idle);
-        }
-        engine.cancel();
-        drop(engine);
-    }
-    #[test]
-    fn capture_sources_returns_expected_sources() {
-        assert_eq!(
-            capture_sources(&Settings {
-                playback: true,
-                ..Default::default()
-            }),
-            vec![6, 1]
-        );
-        assert_eq!(
-            capture_sources(&Settings {
-                playback: true,
-                raw_supported: true,
-                ..Default::default()
-            }),
-            vec![9, 6, 1]
-        );
-        assert_eq!(
-            capture_sources(&Settings {
-                playback: true,
-                source: 7,
-                ..Default::default()
-            }),
-            vec![7]
-        );
-    }
-    #[tokio::test]
-    async fn outer_connection_deadline_is_retryable() {
-        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
-            .await
-            .unwrap_err();
-        assert!(retryable(&elapsed));
-    }
-    #[test]
-    fn only_the_computer_forgetting_the_phone_requires_pairing_again() {
-        let closed = |code| {
-            quinn::ReadError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(
-                quinn::ApplicationClose {
-                    error_code: quinn::VarInt::from_u32(code),
-                    reason: b"".as_slice().into(),
-                },
-            ))
-        };
-        assert_eq!(
-            Recovery::after(&Failure::Revoked, false),
-            Recovery::PairAgain
-        );
-        assert_eq!(Recovery::after(&closed(0x21), true), Recovery::PairAgain);
-        assert_eq!(Recovery::after(&closed(0), false), Recovery::Automatic);
-        for code in [1, 0x20, 0x22] {
-            assert_eq!(Recovery::after(&closed(code), false), Recovery::Manual);
-        }
-        let refused = Failure::Refused;
-        assert_eq!(Recovery::after(&refused, false), Recovery::Manual);
-        assert_eq!(
-            Recovery::after(&quinn::ConnectionError::TimedOut, false),
-            Recovery::Automatic
-        );
-    }
-    #[test]
-    fn handoff_or_revocation_is_never_a_transport_retry() {
-        for code in [1, 0x20, 0x21, 0x22] {
-            let closed = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                error_code: quinn::VarInt::from_u32(code),
-                reason: b"connection timed out".as_slice().into(),
-            });
-            assert!(!retryable(&closed));
-            assert!(!retryable(&quinn::ReadError::ConnectionLost(closed)));
-        }
-        assert!(retryable(&quinn::ConnectionError::TimedOut));
-        assert!(retryable(&quinn::WriteError::ConnectionLost(
-            quinn::ConnectionError::Reset
-        )));
-        assert!(!retryable(&Failure::Cancelled));
-        assert!(retryable(&Failure::ControlTimeout));
-        let closed = |error_code| {
-            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
-                error_code,
-                frame_type: None,
-                reason: b"".as_slice().into(),
-            })
-        };
-        assert!(retryable(&closed(
-            quinn::TransportErrorCode::CONNECTION_REFUSED
-        )));
-        assert!(!retryable(&closed(
-            quinn::TransportErrorCode::PROTOCOL_VIOLATION
-        )));
-    }
-    #[test]
-    fn defaults_are_stopped_raw_and_gains_are_bounded() {
-        let s = Settings::default();
-        assert!(!s.mic && !s.playback && s.reconnect);
-        assert_eq!(sanitize(0.25), 0.25);
-        assert_eq!(sanitize(f32::NAN), 0.0);
-        assert_eq!(sanitize(1.5), 1.0);
-        assert!(
-            Settings {
-                playback_gain: f32::INFINITY,
-                ..s
-            }
-            .validate()
-            .is_err()
-        );
-    }
-    #[test]
-    fn every_recording_mode_has_explicit_capture_policy() {
-        for source in [0, 1, 5, 6, 7, 9, 10] {
-            for playback in [false, true] {
-                for raw_supported in [false, true] {
-                    let settings = Settings {
-                        mic: true,
-                        source,
-                        playback,
-                        raw_supported,
-                        ..Default::default()
-                    };
-                    settings.validate().unwrap();
-                    let sources = capture_sources(&settings);
-                    if source != 0 {
-                        assert_eq!(sources, vec![source]);
-                    } else {
-                        assert_eq!(sources[0], if raw_supported { 9 } else { 6 });
-                        assert_eq!(*sources.last().unwrap(), 1);
+                    code = close_rx.recv() => {
+                        if let Some(code) = code {
+                            for writer in harness.writers.values() {
+                                let _ = writer.try_send(ServerCmd::Close(code));
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    truncated = truncated_rx.recv() => {
+                        if truncated.is_some() {
+                            for writer in harness.writers.values() {
+                                let _ = writer.try_send(ServerCmd::TruncatedFin);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    fin = fin_rx.recv() => {
+                        if fin.is_some() {
+                            for writer in harness.writers.values() {
+                                let _ = writer.try_send(ServerCmd::FinOnly);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        harness.on_tick();
                     }
                 }
             }
+        });
+        handle
+    }
+
+    fn start_desktop_with(cert_der: Vec<u8>, key_der: Vec<u8>, trust: TrustStore) -> DesktopHandle {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let handle = start_desktop_inner(cert_der, key_der, trust).await;
+                let _ = tx.send(handle);
+                std::future::pending::<()>().await;
+            });
+        });
+        rx.recv().unwrap()
+    }
+
+    fn start_desktop(trust: TrustStore) -> DesktopHandle {
+        let (cert, key) = gen_cert();
+        start_desktop_with(cert, key, trust)
+    }
+
+    fn wait_until<F: FnMut(&PhoneStateSnapshot) -> bool>(
+        engine: &PhoneEngine,
+        mut pred: F,
+        what: &str,
+    ) -> PhoneStateSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = engine.snapshot();
+            if pred(&snapshot) {
+                return snapshot;
+            }
+            if Instant::now() > deadline {
+                panic!("timeout waiting for {what}: {snapshot:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn wait_counter(counter: &AtomicU64, min: u64, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if counter.load(AtomicOrdering::Relaxed) >= min {
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!("timeout waiting for {what}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn shutdown_bounded(engine: &Arc<PhoneEngine>) {
+        let engine = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            engine.shutdown();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(15))
+            .expect("engine shutdown must be bounded");
+    }
+
+    fn pair_engine(
+        storage: MemStorage,
+        desktop: &DesktopHandle,
+        token_hex: &str,
+    ) -> Arc<PhoneEngine> {
+        let engine = PhoneEngine::new(None, Box::new(storage)).unwrap();
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop.addr,
+                expected_fingerprint: Some(desktop.fp_hex.clone()),
+                desktop_name: "TestPC".to_string(),
+                phone_name: "TestPhone".to_string(),
+                trust: PairTrust::CameraQr {
+                    token: token_hex.to_string(),
+                },
+            })
+            .expect("pair accepted");
+        engine
+    }
+
+    #[test]
+    fn phone_engine_v3_next_snapshot_wakes_and_advances_version() {
+        let engine = PhoneEngine::new(None, Box::new(MemStorage::default())).unwrap();
+        let initial = engine.snapshot();
+        let reader_engine = engine.clone();
+        let reader = std::thread::spawn(move || reader_engine.next_snapshot(initial.version));
+        while !engine.published.entered_wait.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        engine.stop();
+        let next = reader
+            .join()
+            .expect("snapshot reader thread")
+            .expect("next_snapshot wakes after an engine command");
+        assert!(
+            next.version > initial.version,
+            "snapshot version must strictly advance: {} -> {}",
+            initial.version,
+            next.version
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn changes_audio_path_only_when_the_open_device_changes() {
+        let base = AudioSettings::default();
+        assert!(!changes_audio_path(
+            base.clone(),
+            AudioSettings {
+                muted: true,
+                playback_gain: 0.5,
+                takeover: Some(1),
+                ..base.clone()
+            }
+        ));
+        for next in [
+            AudioSettings {
+                mic: true,
+                ..base.clone()
+            },
+            AudioSettings {
+                playback: true,
+                ..base.clone()
+            },
+            AudioSettings {
+                source: 6,
+                ..base.clone()
+            },
+            AudioSettings {
+                input: 1,
+                ..base.clone()
+            },
+            AudioSettings {
+                output: 1,
+                ..base.clone()
+            },
+            AudioSettings {
+                raw_supported: true,
+                ..base.clone()
+            },
+        ] {
+            assert!(changes_audio_path(base.clone(), next));
+        }
+    }
+
+    #[test]
+    fn phone_engine_v3_pair_persist_connect_and_stream_duplex() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "0123456789abcdef0123456789abcdef";
+        desktop.set_qr(token);
+        let storage = MemStorage::default();
+        let engine = pair_engine(storage.clone(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "pairing committed and selected",
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found = storage.registries().iter().any(|registry| {
+                registry.selected().map(|fp| fp.to_string()) == Some(desktop.fp_hex.clone())
+                    && registry
+                        .saved()
+                        .iter()
+                        .any(|saved| saved.fingerprint().to_string() == desktop.fp_hex)
+            });
+            if found {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "persisted registry must contain the paired desktop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.start(AudioSettings {
+            mic: true,
+            playback: true,
+            ..AudioSettings::default()
+        });
+        wait_counter(&desktop.mic_datagrams, 5, "mic Opus datagrams");
+        wait_counter(&desktop.playback_sent, 5, "playback Opus datagrams");
+        let snap = wait_until(
+            &engine,
+            |s| s.mic == DirectionView::Running && s.playback == DirectionView::Running,
+            "duplex running",
+        );
+        assert!(
+            snap.listening_stats.is_some(),
+            "playback stats reach the engine: {snap:?}"
+        );
+        engine.set_muted(true);
+        let mute_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if lock_unpoisoned(&desktop.mic_epoch).is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < mute_deadline,
+                "mute must stop the mic stream"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let muted_count = desktop.mic_counter();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            desktop.mic_counter(),
+            muted_count,
+            "muted mic must send no datagrams"
+        );
+        engine.set_muted(false);
+        wait_until(
+            &engine,
+            |s| s.mic == DirectionView::Running,
+            "mic running after unmute",
+        );
+        wait_counter(&desktop.mic_datagrams, muted_count + 3, "mic after unmute");
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_mitm_cert_rejected_before_pair_request() {
+        let desktop = start_desktop(TrustStore::new());
+        let storage = MemStorage::default();
+        let engine = PhoneEngine::new(None, Box::new(storage.clone())).unwrap();
+        let blobs_before = storage.count();
+        let wrong = gen_cert();
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop.addr,
+                expected_fingerprint: Some(fingerprint_hex(&wrong.0)),
+                desktop_name: "TestPC".to_string(),
+                phone_name: "TestPhone".to_string(),
+                trust: PairTrust::RequireUserConfirm,
+            })
+            .expect("pair accepted");
+        wait_until(
+            &engine,
+            |s| s.error == Some(Failure::IdentityChanged) && s.pairing == PairingView::Idle,
+            "MITM fingerprint rejected",
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            desktop.pair_requests.load(AtomicOrdering::Relaxed),
+            0,
+            "no PairRequest may reach an unverified peer"
+        );
+        assert_eq!(
+            storage.count(),
+            blobs_before,
+            "storage must not mutate with the MITM certificate"
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_migrates_legacy_v2_registry_and_connects() {
+        let (phone_cert, phone_key) = gen_cert();
+        let (desktop_cert, desktop_key) = gen_cert();
+        let trust = TrustStore::from_persisted(vec![SavedPeer::new(
+            StateCertDer::new(phone_cert.clone()).unwrap(),
+            StateDisplayName::new("TestPhone").unwrap(),
+            StateUnixSecs(1),
+        )])
+        .unwrap();
+        let desktop = start_desktop_with(desktop_cert.clone(), desktop_key, trust);
+        let v2 = serde_json::json!({
+            "registry_version": 1,
+            "certificate": phone_cert,
+            "private_key": phone_key,
+            "desktop": desktop_cert,
+            "endpoint": desktop.addr.to_string(),
+            "known_desktops": [{
+                "name": "TestPC",
+                "certificate": desktop_cert,
+                "endpoint": desktop.addr.to_string(),
+            }],
+        });
+        let storage = MemStorage::default();
+        let engine = PhoneEngine::new(
+            Some(serde_json::to_vec(&v2).unwrap()),
+            Box::new(storage.clone()),
+        )
+        .unwrap();
+        wait_until(
+            &engine,
+            |s| s.selected.as_deref() == Some(desktop.fp_hex.as_str()),
+            "migrated desktop selected",
+        );
+        engine.connect();
+        wait_until(
+            &engine,
+            |s| {
+                matches!(
+                    &s.connection,
+                    ConnectionView::Connected { fingerprint, .. }
+                        if fingerprint == &desktop.fp_hex
+                )
+            },
+            "migrated desktop connected over v3",
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_cancel_pair_aborts_cleanly_without_disturbing_live_session() {
+        let desktop_a = start_desktop(TrustStore::new());
+        let desktop_b = start_desktop(TrustStore::new());
+        let token = "fedcba9876543210fedcba9876543210";
+        desktop_a.set_qr(token);
+        let storage = MemStorage::default();
+        let engine = pair_engine(storage, &desktop_a, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop_a.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "paired with desktop A",
+        );
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine,
+            |s| s.mic == DirectionView::Running,
+            "mic running on A",
+        );
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop_b.addr,
+                expected_fingerprint: Some(desktop_b.fp_hex.clone()),
+                desktop_name: "Desktop B".to_string(),
+                phone_name: "TestPhone".to_string(),
+                trust: PairTrust::RequireUserConfirm,
+            })
+            .expect("pair accepted");
+        wait_until(
+            &engine,
+            |s| matches!(s.pairing, PairingView::Confirming { .. }),
+            "pairing B awaiting confirmation",
+        );
+        engine.cancel_pair();
+        let snap = wait_until(
+            &engine,
+            |s| {
+                s.pairing == PairingView::Idle
+                    && s.selected.as_deref() == Some(desktop_a.fp_hex.as_str())
+            },
+            "cancel returns pairing to idle",
+        );
+        assert_eq!(
+            snap.mic,
+            DirectionView::Running,
+            "live session must survive"
+        );
+        assert!(matches!(
+            &snap.connection,
+            ConnectionView::Connected { fingerprint, .. } if fingerprint == &desktop_a.fp_hex
+        ));
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_revoked_and_moved_close_codes_handled_cleanly() {
+        // Revoked: the desktop forgets the phone mid-session.
+        let desktop = start_desktop(TrustStore::new());
+        let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        desktop.set_qr(token);
+        let storage = MemStorage::default();
+        let engine = pair_engine(storage, &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "paired for revoke test",
+        );
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(&engine, |s| s.mic == DirectionView::Running, "mic running");
+        let phone_cert = lock_unpoisoned(&desktop.phone_certs)
+            .values()
+            .next()
+            .cloned()
+            .expect("desktop saw the phone certificate");
+        desktop
+            .inject
+            .send(DesktopEvent::ForgetPhone { cert: phone_cert })
+            .unwrap();
+        wait_until(
+            &engine,
+            |s| s.connection == ConnectionView::Revoked && s.error == Some(Failure::Revoked),
+            "revoked close code",
+        );
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            engine.snapshot().connection,
+            ConnectionView::Revoked,
+            "revoked phones must not reconnect-storm"
+        );
+        shutdown_bounded(&engine);
+
+        // Moved: a second phone takes over the lease.
+        let desktop2 = start_desktop(TrustStore::new());
+        let token1 = "11111111111111111111111111111111";
+        desktop2.set_qr(token1);
+        let engine_a = pair_engine(MemStorage::default(), &desktop2, token1);
+        wait_until(
+            &engine_a,
+            |s| {
+                s.selected.as_deref() == Some(desktop2.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "phone A paired",
+        );
+        engine_a.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine_a,
+            |s| s.mic == DirectionView::Running,
+            "phone A streaming",
+        );
+        let token2 = "22222222222222222222222222222222";
+        desktop2.set_qr(token2);
+        let engine_b = pair_engine(MemStorage::default(), &desktop2, token2);
+        wait_until(
+            &engine_b,
+            |s| {
+                s.selected.as_deref() == Some(desktop2.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "phone B paired",
+        );
+        engine_b.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        let generation = wait_until(
+            &engine_b,
+            |s| s.ownership_generation.is_some(),
+            "phone B learns the lease generation",
+        )
+        .ownership_generation
+        .unwrap_or_default();
+        engine_b.start(AudioSettings {
+            mic: true,
+            takeover: Some(generation),
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine_b,
+            |s| s.mic == DirectionView::Running,
+            "phone B takes over",
+        );
+        wait_until(
+            &engine_a,
+            |s| s.error == Some(Failure::Moved),
+            "phone A sees Moved",
+        );
+        shutdown_bounded(&engine_a);
+        shutdown_bounded(&engine_b);
+    }
+
+    #[test]
+    fn phone_engine_v3_preemptive_forgotten_and_moved_arrive_immediately_without_fin() {
+        for (code, expect_revoked) in [
+            (omamic_state::types::CloseCode::Forgotten, true),
+            (omamic_state::types::CloseCode::Moved, false),
+        ] {
+            let desktop = start_desktop(TrustStore::new());
+            let token = "0123456789abcdef0123456789abcdef";
+            desktop.set_qr(token);
+            let engine = pair_engine(MemStorage::default(), &desktop, token);
+            wait_until(
+                &engine,
+                |s| {
+                    s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                        && s.pairing == PairingView::Idle
+                        && matches!(s.connection, ConnectionView::Connected { .. })
+                },
+                "paired and connected before preemptive close",
+            );
+            desktop
+                .close_now
+                .send(code.wire_value())
+                .expect("server accepts preemptive close command");
+            if expect_revoked {
+                let snap = wait_until(
+                    &engine,
+                    |s| {
+                        s.connection == ConnectionView::Revoked && s.error == Some(Failure::Revoked)
+                    },
+                    "preemptive Forgotten arrives immediately",
+                );
+                assert_ne!(snap.error, Some(Failure::DesktopUnavailable));
+            } else {
+                let snap = wait_until(
+                    &engine,
+                    |s| s.error == Some(Failure::Moved),
+                    "preemptive Moved arrives immediately",
+                );
+                assert_ne!(snap.error, Some(Failure::DesktopUnavailable));
+            }
+            shutdown_bounded(&engine);
+        }
+    }
+
+    #[test]
+    fn phone_engine_v3_graceful_fin_without_transport_error_maps_to_ended() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "0123456789abcdef0123456789abcdef";
+        desktop.set_qr(token);
+        let engine = pair_engine(MemStorage::default(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "paired and connected before graceful FIN",
+        );
+        desktop
+            .graceful_fin
+            .send(())
+            .expect("server accepts graceful FIN command");
+        let snap = wait_until(
+            &engine,
+            |s| !matches!(s.connection, ConnectionView::Connected { .. }),
+            "graceful control-stream FIN ends the session",
+        );
+        assert_eq!(
+            snap.connection,
+            ConnectionView::Idle,
+            "clean EOF without a transport error must map to CloseCode::Ended"
+        );
+        assert_ne!(
+            snap.error,
+            Some(Failure::DesktopUnavailable),
+            "clean control-stream FIN must not surface as Failed"
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn active_conn_ignores_same_fingerprint_pairing_connection() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "0123456789abcdef0123456789abcdef";
+        desktop.set_qr(token);
+        let engine = pair_engine(MemStorage::default(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "initial pairing connected",
+        );
+        engine.disconnect();
+        wait_until(
+            &engine,
+            |s| !matches!(s.connection, ConnectionView::Connected { .. }),
+            "initial session disconnected",
+        );
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop.addr,
+                expected_fingerprint: Some(desktop.fp_hex.clone()),
+                desktop_name: "TestPC".to_string(),
+                phone_name: "TestPhone".to_string(),
+                trust: PairTrust::RequireUserConfirm,
+            })
+            .expect("second pairing opens");
+        wait_until(
+            &engine,
+            |s| matches!(s.pairing, PairingView::Confirming { .. }),
+            "second pairing waits for confirmation",
+        );
+        engine.connect();
+        wait_until(
+            &engine,
+            |s| {
+                s.pairing != PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "active session connects while pairing stays open",
+        );
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_counter(
+            &desktop.mic_datagrams,
+            3,
+            "mic datagrams on the active session",
+        );
+        let lease = lock_unpoisoned(&desktop.lease_conn_shared).expect("desktop lease owner");
+        let senders: Vec<ConnId> = lock_unpoisoned(&desktop.mic_conns)
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            senders,
+            vec![lease],
+            "mic datagrams must come from the confirmed active connection, not the same-fingerprint pairing connection"
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_manual_ip_tofu_pairs_and_saves_desktop_name() {
+        let desktop = start_desktop(TrustStore::new());
+        let storage = MemStorage::default();
+        let engine = PhoneEngine::new(None, Box::new(storage.clone())).unwrap();
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop.addr,
+                expected_fingerprint: None,
+                desktop_name: "Omarchy Box".to_string(),
+                phone_name: "Pixel".to_string(),
+                trust: PairTrust::RequireUserConfirm,
+            })
+            .expect("manual-IP TOFU pair accepted");
+        wait_until(
+            &engine,
+            |s| matches!(s.pairing, PairingView::Confirming { .. }),
+            "manual-IP TOFU waits for human confirmation",
+        );
+        assert_eq!(
+            lock_unpoisoned(&desktop.pair_names).as_slice(),
+            ["Pixel".to_string()],
+            "desktop receives the phone name"
+        );
+        assert!(
+            storage
+                .registries()
+                .iter()
+                .all(|registry| registry.saved().is_empty()),
+            "manual-IP TOFU must not commit before confirmation"
+        );
+        engine.confirm_pair();
+        let snap = wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && s.desktop_routes.is_some()
+            },
+            "manual-IP TOFU commits and loads routes immediately",
+        );
+        assert!(matches!(snap.connection, ConnectionView::Connected { .. }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let saved = storage
+                .registries()
+                .into_iter()
+                .flat_map(|registry| registry.saved().to_vec())
+                .find(|saved| saved.fingerprint().to_string() == desktop.fp_hex);
+            if let Some(saved) = saved {
+                assert_eq!(saved.name().as_str(), "Omarchy Box");
+                assert_ne!(saved.name().as_str(), "Pixel");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "persisted registry must save the desktop name"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_forget_stops_stream_and_allows_repair_and_select() {
+        let desktop_a = start_desktop(TrustStore::new());
+        let desktop_b = start_desktop(TrustStore::new());
+        let token_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let token_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        desktop_a.set_qr(token_a);
+        desktop_b.set_qr(token_b);
+        let storage = MemStorage::default();
+        let engine = pair_engine(storage, &desktop_a, token_a);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop_a.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "paired with desktop A",
+        );
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop_b.addr,
+                expected_fingerprint: Some(desktop_b.fp_hex.clone()),
+                desktop_name: "Desktop B".to_string(),
+                phone_name: "TestPhone".to_string(),
+                trust: PairTrust::CameraQr {
+                    token: token_b.to_string(),
+                },
+            })
+            .expect("pair B accepted");
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop_b.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+            },
+            "paired with desktop B",
+        );
+        engine.select_desktop(desktop_a.fp_hex.clone());
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop_a.fp_hex.as_str())
+                    && s.mic == DirectionView::Running
+            },
+            "mic running on A",
+        );
+        wait_counter(&desktop_a.mic_datagrams, 3, "mic datagrams on A");
+        engine.forget_desktop(desktop_a.fp_hex.clone());
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.is_none()
+                    && s.intent == AudioIntentView::Stopped
+                    && s.mic == DirectionView::Stopped
+            },
+            "forget stops the A stream",
+        );
+        let stop_deadline = Instant::now() + Duration::from_secs(10);
+        while lock_unpoisoned(&desktop_a.mic_epoch).is_some() {
+            assert!(Instant::now() < stop_deadline, "desktop A mic must stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.select_desktop(desktop_b.fp_hex.clone());
+        engine.connect();
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop_b.fp_hex.as_str())
+                    && matches!(
+                        &s.connection,
+                        ConnectionView::Connected { fingerprint, .. }
+                            if fingerprint == &desktop_b.fp_hex
+                    )
+            },
+            "select B connects",
+        );
+        let repair_token = "cccccccccccccccccccccccccccccccc";
+        desktop_a.set_qr(repair_token);
+        engine
+            .pair(PairingRequest {
+                endpoint: desktop_a.addr,
+                expected_fingerprint: Some(desktop_a.fp_hex.clone()),
+                desktop_name: "Desktop A".to_string(),
+                phone_name: "TestPhone".to_string(),
+                trust: PairTrust::CameraQr {
+                    token: repair_token.to_string(),
+                },
+            })
+            .expect("repair pair accepted");
+        let repaired = wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop_a.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && s.saved
+                        .iter()
+                        .any(|saved| saved.fingerprint == desktop_a.fp_hex)
+            },
+            "forgotten desktop A repaired in same engine",
+        );
+        assert!(matches!(
+            repaired.connection,
+            ConnectionView::Connected { .. }
+        ));
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn phone_engine_v3_set_muted_does_not_reopen_audio_or_resurrect_stopped_session() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "dddddddddddddddddddddddddddddddd";
+        desktop.set_qr(token);
+        let engine = pair_engine(MemStorage::default(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "paired before mute test",
+        );
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine,
+            |s| s.mic == DirectionView::Running,
+            "mic running before mute",
+        );
+        assert_eq!(
+            engine.shared.audio_opens.load(AtomicOrdering::Relaxed),
+            1,
+            "one audio open for the live session"
+        );
+        engine.set_muted(true);
+        wait_until(
+            &engine,
+            |s| {
+                s.intent == AudioIntentView::MicOnly { muted: true }
+                    && s.mic == DirectionView::Stopped
+            },
+            "muted in place",
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            engine.shared.audio_opens.load(AtomicOrdering::Relaxed),
+            1,
+            "muting must not reopen Oboe hardware"
+        );
+        engine.set_muted(false);
+        wait_until(
+            &engine,
+            |s| s.mic == DirectionView::Running,
+            "mic running after unmute",
+        );
+        assert_eq!(
+            engine.shared.audio_opens.load(AtomicOrdering::Relaxed),
+            1,
+            "unmuting must not reopen Oboe hardware"
+        );
+        engine.stop();
+        wait_until(
+            &engine,
+            |s| s.intent == AudioIntentView::Stopped && s.mic == DirectionView::Stopped,
+            "stopped",
+        );
+        engine.set_muted(false);
+        std::thread::sleep(Duration::from_millis(200));
+        let snap = engine.snapshot();
+        assert_eq!(snap.intent, AudioIntentView::Stopped);
+        assert_eq!(snap.mic, DirectionView::Stopped);
+        assert_eq!(
+            engine.shared.audio_opens.load(AtomicOrdering::Relaxed),
+            1,
+            "muting/unmuting must never reopen audio"
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn start_with_changed_audio_path_reopens_hardware_including_raw_supported() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        desktop.set_qr(token);
+        let engine = pair_engine(MemStorage::default(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "paired before audio path change",
+        );
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine,
+            |s| {
+                s.mic == DirectionView::Running
+                    && s.audio.as_ref().is_some_and(|audio| audio.source == 6)
+            },
+            "mic running with default capture source",
+        );
+        wait_counter(&engine.shared.audio_opens, 1, "first audio open");
+        assert_eq!(engine.shared.audio_opens.load(AtomicOrdering::Relaxed), 1);
+        engine.start(AudioSettings {
+            mic: true,
+            raw_supported: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine,
+            |s| {
+                s.mic == DirectionView::Running
+                    && s.audio.as_ref().is_some_and(|audio| audio.source == 9)
+            },
+            "mic running with raw capture source after path change",
+        );
+        wait_counter(
+            &engine.shared.audio_opens,
+            2,
+            "audio reopened for path change",
+        );
+        assert_eq!(
+            engine.shared.audio_opens.load(AtomicOrdering::Relaxed),
+            2,
+            "raw_supported change must reopen hardware exactly once"
+        );
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn shutdown_sets_silenced_immediately_and_stops_audio_before_conn_drain() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "ffffffffffffffffffffffffffffffff";
+        desktop.set_qr(token);
+        let engine = pair_engine(MemStorage::default(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "paired before shutdown",
+        );
+        engine.start(AudioSettings {
+            mic: true,
+            ..AudioSettings::default()
+        });
+        wait_until(
+            &engine,
+            |s| s.mic == DirectionView::Running && s.audio.is_some(),
+            "mic running before shutdown",
+        );
+        let initial = engine.snapshot().version;
+        shutdown_bounded(&engine);
+        assert!(
+            engine.silenced.load(Ordering::Acquire),
+            "shutdown must silence immediately"
+        );
+        assert!(matches!(
+            engine.next_snapshot(initial),
+            Err(Failure::EngineClosed)
+        ));
+        assert!(
+            lock_unpoisoned(&engine.shared.info).is_none(),
+            "audio telemetry must be cleared on shutdown"
+        );
+        assert_eq!(engine.shared.level.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn truncated_control_stream_maps_to_failed_not_ended() {
+        let desktop = start_desktop(TrustStore::new());
+        let token = "abababababababababababababababab";
+        desktop.set_qr(token);
+        let engine = pair_engine(MemStorage::default(), &desktop, token);
+        wait_until(
+            &engine,
+            |s| {
+                s.selected.as_deref() == Some(desktop.fp_hex.as_str())
+                    && s.pairing == PairingView::Idle
+                    && matches!(s.connection, ConnectionView::Connected { .. })
+            },
+            "paired and connected before truncated FIN",
+        );
+        desktop
+            .truncated_fin
+            .send(())
+            .expect("server accepts truncated FIN command");
+        let snap = wait_until(
+            &engine,
+            |s| !matches!(s.connection, ConnectionView::Connected { .. }),
+            "truncated control stream ends the session",
+        );
+        assert_eq!(
+            snap.error,
+            Some(Failure::DesktopUnavailable),
+            "mid-frame truncation must surface as Failed, not clean Ended"
+        );
+        assert_eq!(snap.connection, ConnectionView::Idle);
+        shutdown_bounded(&engine);
+    }
+
+    #[test]
+    fn registry_persist_failure_reports_local_storage_failed_and_clears_on_later_success() {
+        let storage = MemStorage::default();
+        let engine = PhoneEngine::new(None, Box::new(storage.clone())).unwrap();
+        storage.set_fail(true);
+        engine.forget_desktop("11".repeat(32));
+        wait_until(
+            &engine,
+            |s| s.error == Some(Failure::LocalStorageFailed),
+            "failed registry save reports LocalStorageFailed",
+        );
+        storage.set_fail(false);
+        engine.forget_desktop("22".repeat(32));
+        let snap = wait_until(
+            &engine,
+            |s| s.error.is_none(),
+            "later successful registry save clears LocalStorageFailed",
+        );
+        assert_eq!(snap.error, None);
+        shutdown_bounded(&engine);
     }
 }

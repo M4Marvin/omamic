@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 omamic-core = { path = "../core" }
+omamic-state = { path = "../state" }
 tokio.workspace = true
 quinn.workspace = true
 rcgen.workspace = true

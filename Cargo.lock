@@ -1449,6 +1449,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "omamic-core",
+ "omamic-state",
  "proptest",
  "quinn",
  "rcgen",

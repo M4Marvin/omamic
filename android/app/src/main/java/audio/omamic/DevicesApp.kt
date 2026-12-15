@@ -42,12 +42,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.Computer
 import audio.omamic.native.Failure
 import audio.omamic.native.Link
 import audio.omamic.native.Route
-import audio.omamic.native.SavedComputer
-import audio.omamic.native.Settings
 import audio.omamic.native.VoiceEdit
 import kotlinx.coroutines.launch
 
@@ -72,7 +69,7 @@ internal fun DevicesApp(
     edit: (Settings) -> Unit,
     apply: () -> Unit,
     forget: () -> Unit,
-    route: (ULong, Route) -> Unit = { _, _ -> },
+    route: (Route) -> Unit = {},
     refreshRoutes: () -> Unit = {},
     refreshReadings: () -> Unit = {},
     microphoneLevel: () -> Float? = { null },
@@ -84,6 +81,7 @@ internal fun DevicesApp(
 ) {
     val ui = view ?: UiState.empty()
     val context = LocalContext.current
+    val diagnosticsLabel = stringResource(R.string.diagnostics)
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
     BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
     var lastSelected by remember { mutableStateOf(ui.selected) }
@@ -98,7 +96,9 @@ internal fun DevicesApp(
     val selected = ui.saved.firstOrNull { it.fingerprint == ui.selected }
     val wifi = rememberLocalNetworkAvailable().value
     val onUsb = ui.selectedOnUsb || ui.link == Link.USB
-    val noWifi = !wifi && !onUsb    // Before the local-network permission, nothing else exists yet: the onboarding
+    val noWifi =
+        !wifi &&
+            !onUsb // Before the local-network permission, nothing else exists yet: the onboarding
     // screen is the app, and the system dialog only comes when it is asked for.
     if (onboarding) {
         Onboarding(
@@ -119,7 +119,7 @@ internal fun DevicesApp(
     // speaks for itself in its card.
     val failure =
         (ui.session.directionErrors[0]?.takeIf { it.kind != FailureKind.HIDDEN }
-            ?: ui.session.error)
+                ?: ui.session.error)
             ?.takeUnless { ui.quiet && !status.connected }
     var dialogFailure by remember { mutableStateOf<Failure?>(null) }
     val sessionFailure = view?.error
@@ -141,14 +141,16 @@ internal fun DevicesApp(
             .getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(
                 ClipData.newPlainText(
-                    context.getString(R.string.diagnostics),
+                    diagnosticsLabel,
                     diagnosticText(diagnostics(context.inEnglish(), ui, status)),
                 )
             )
     }
     fun act(action: FailureAction, failure: Failure) {
         when (action) {
-            FailureAction.RETRY, FailureAction.RETRY_NOW, FailureAction.TRY_AGAIN -> connect()
+            FailureAction.RETRY,
+            FailureAction.RETRY_NOW,
+            FailureAction.TRY_AGAIN -> connect()
             FailureAction.UNPAIR -> forget()
             FailureAction.REPAIR -> {
                 forget()
@@ -175,8 +177,7 @@ internal fun DevicesApp(
     val scrolls = Screen.entries.associateWith { rememberScrollState() }
     // The paired home is four locked vertical zones; it never scrolls, so expanding
     // Listen can never displace the mic controls.
-    val locked =
-        screen == Screen.Home && selected != null && ui.pairingName == null
+    val locked = screen == Screen.Home && selected != null && ui.pairingName == null
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -227,8 +228,7 @@ internal fun DevicesApp(
                     .fillMaxWidth()
                     .fillMaxHeight()
                     .then(
-                        if (locked) Modifier
-                        else Modifier.verticalScroll(scrolls.getValue(screen))
+                        if (locked) Modifier else Modifier.verticalScroll(scrolls.getValue(screen))
                     )
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -237,18 +237,20 @@ internal fun DevicesApp(
                     ?.takeUnless { ui.messageKind == NoteKind.PAIRED_WITH }
                     ?.takeUnless { it == ui.session.error?.text }
                     ?.let { Notice(it.resolve()) }
-                failure?.takeIf { it.kind == FailureKind.BANNER }?.let { surface ->
-                    val bannerAction: (() -> Unit)? =
-                        if (surface.action != FailureAction.NONE)
-                            ({ sessionFailure?.let { f -> act(surface.action, f) } })
-                        else null
-                    Notice(
-                        surface.text.resolve(),
-                        error = true,
-                        actionText = actionLabel(surface.action),
-                        onAction = bannerAction,
-                    )
-                }
+                failure
+                    ?.takeIf { it.kind == FailureKind.BANNER }
+                    ?.let { surface ->
+                        val bannerAction: (() -> Unit)? =
+                            if (surface.action != FailureAction.NONE)
+                                ({ sessionFailure?.let { f -> act(surface.action, f) } })
+                            else null
+                        Notice(
+                            surface.text.resolve(),
+                            error = true,
+                            actionText = actionLabel(surface.action),
+                            onAction = bannerAction,
+                        )
+                    }
                 when (screen) {
                     Screen.Home ->
                         when {
@@ -297,10 +299,7 @@ internal fun DevicesApp(
                                 )
                                 // The hero sits evenly between the device card and
                                 // Listen: no dead void at the bottom, no drift.
-                                Box(
-                                    Modifier.weight(1f),
-                                    contentAlignment = Alignment.Center,
-                                ) {
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                                     MicHero(
                                         ui.settings,
                                         status,
@@ -385,12 +384,14 @@ internal fun DevicesApp(
 /** Wi-Fi settings, for the No Wi-Fi card's way out. */
 internal fun openWifiSettings(context: android.content.Context) {
     context.startActivity(
-        android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
+        android.content
+            .Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
     )
 }
 
-/** The word on a failure's action button, or null when it has none. */@Composable
+/** The word on a failure's action button, or null when it has none. */
+@Composable
 private fun actionLabel(action: FailureAction): String? =
     when (action) {
         FailureAction.RETRY -> stringResource(R.string.action_retry)

@@ -7,7 +7,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import audio.omamic.native.Settings
 import audio.omamic.native.isCaptureSource
 import kotlinx.coroutines.flow.first
 
@@ -22,9 +21,8 @@ internal fun Settings.toBundle(): Bundle =
         putInt("input", input)
         putInt("source", source)
         putInt("output", output)
-        putBoolean("reconnect", reconnect)
-        takeover?.let { putLong("takeover", it.toLong()) }
         putBoolean("raw_supported", rawSupported)
+        takeover?.let { putLong("takeover", it.toLong()) }
     }
 
 internal fun settingsFrom(bundle: Bundle): Settings =
@@ -36,53 +34,28 @@ internal fun settingsFrom(bundle: Bundle): Settings =
         input = bundle.getInt("input"),
         source = bundle.getInt("source"),
         output = bundle.getInt("output"),
-        reconnect = bundle.getBoolean("reconnect", true),
+        rawSupported = bundle.getBoolean("raw_supported"),
         takeover =
             if (bundle.containsKey("takeover")) bundle.getLong("takeover").toULong() else null,
-        rawSupported = bundle.getBoolean("raw_supported"),
-    )
-
-internal data class PreferenceDraft(
-    val source: Int? = null,
-    val playbackGain: Float? = null,
-    val reconnect: Boolean? = null,
-) {
-    fun withChanges(before: Settings, after: Settings) =
-        copy(
-            source = if (before.source != after.source) after.source else source,
-            playbackGain =
-                if (before.playbackGain != after.playbackGain) after.playbackGain else playbackGain,
-            reconnect = if (before.reconnect != after.reconnect) after.reconnect else reconnect,
-        )
-}
-
-internal fun mergePreferences(actual: Settings, draft: PreferenceDraft?): Settings =
-    actual.copy(
-        playbackGain = draft?.playbackGain ?: actual.playbackGain,
-        source = draft?.source ?: actual.source,
-        reconnect = draft?.reconnect ?: actual.reconnect,
     )
 
 internal class Preferences(private val context: Context) {
     private val source = intPreferencesKey("source")
     private val playbackGain = floatPreferencesKey("playback_gain")
-    private val reconnect = booleanPreferencesKey("reconnect")
     private val trusted = booleanPreferencesKey("trusted")
 
     suspend fun read(): Settings {
         val p = context.preferences.data.first()
         return Settings(
             playbackGain = p[playbackGain]?.takeIf(Float::isFinite)?.coerceIn(0f, 2f) ?: 1f,
-            reconnect = p[reconnect] ?: true,
             source = p[source]?.takeIf(::isCaptureSource) ?: 0,
         )
     }
 
-    suspend fun writeChanged(before: Settings, after: Settings) {
+    suspend fun writeSettings(source: Int?, newGain: Float?) {
         context.preferences.edit { p ->
-            if (before.source != after.source) p[source] = after.source
-            if (before.playbackGain != after.playbackGain) p[playbackGain] = after.playbackGain
-            if (before.reconnect != after.reconnect) p[reconnect] = after.reconnect
+            source?.let { p[this.source] = it }
+            newGain?.let { p[playbackGain] = it }
         }
     }
 
@@ -91,20 +64,5 @@ internal class Preferences(private val context: Context) {
 
     suspend fun writeTrusted(value: Boolean) {
         context.preferences.edit { p -> p[trusted] = value }
-    }
-
-    /** Applies the core's patch; a null field leaves its knob alone. */
-    suspend fun write(
-        newSource: Int?,
-        newGain: Float?,
-        newReconnect: Boolean?,
-        newTrusted: Boolean?,
-    ) {
-        context.preferences.edit { p ->
-            newSource?.let { p[source] = it }
-            newGain?.let { p[playbackGain] = it }
-            newReconnect?.let { p[reconnect] = it }
-            newTrusted?.let { p[trusted] = it }
-        }
     }
 }

@@ -14,10 +14,10 @@ internal object UsbMdns {
         if (!fingerprint.matches(FINGERPRINT) || port !in 1024..65535) return null
         val host = mdnsHost(fingerprint) ?: return null
         val question = query(host)
-        val group = InetAddress.getByName("224.0.0.251")
         for (usb in interfaces) {
             // An interface that cannot send or receive just has no answer; try the next one.
             try {
+                val group = InetAddress.getByName("224.0.0.251")
                 MulticastSocket(null).use { socket ->
                     socket.reuseAddress = true
                     socket.bind(InetSocketAddress(usb.localAddress, 0))

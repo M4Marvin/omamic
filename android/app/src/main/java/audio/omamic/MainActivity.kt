@@ -1,7 +1,6 @@
 package audio.omamic
 
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -9,7 +8,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,30 +25,32 @@ class MainActivity : ComponentActivity() {
         // Edge to edge: the base colour reaches under both system bars.
         enableEdgeToEdge()
         val vm = ViewModelProvider(this)[SessionViewModel::class.java]
-        intent?.dataString?.let { vm.handlePairingUri(it) }
+        if (savedInstanceState == null) {
+            intent?.dataString?.let { uri ->
+                intent.data = null
+                vm.handlePairingUri(uri)
+            }
+        }
         setContent {
-            // The core's permission asks arrive here, through the gate.
-            var pending by remember { mutableStateOf<List<String>>(emptyList()) }
+            // Whether onboarding still owes the local-network ask; it flips as soon
+            // as the permission exists, so the answer itself moves the screens on.
+            var onboarding by remember {
+                mutableStateOf(PermissionGate.needsLocalNetwork(this@MainActivity))
+            }
             val permissions =
                 rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
-                ) {
-                    val granted =
-                        pending.all { permission ->
-                            checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
-                        }
-                    pending = emptyList()
-                    PermissionGate.answered(granted)
+                ) { results ->
+                    PermissionGate.answered(results)
+                    onboarding = PermissionGate.needsLocalNetwork(this@MainActivity)
                 }
-            LaunchedEffect(Unit) {
-                PermissionGate.launcher = { needed ->
-                    pending = needed
-                    permissions.launch(needed.toTypedArray())
-                }
+            DisposableEffect(permissions) {
+                val clear =
+                    PermissionGate.installLauncher { needed ->
+                        permissions.launch(needed.toTypedArray())
+                    }
+                onDispose { clear() }
             }
-            // Whether onboarding still owes the local-network ask; it flips as soon
-            // as the permission exists, so the answer itself moves the screens on.
-            var onboarding by remember { mutableStateOf(PermissionGate.needsLocalNetwork(this)) }
             OmamicTheme {
                 val view by vm.view.collectAsStateWithLifecycle()
                 val owner = LocalLifecycleOwner.current
@@ -82,7 +82,7 @@ class MainActivity : ComponentActivity() {
                     edit = vm::edit,
                     apply = vm::applyGains,
                     forget = vm::forget,
-                    route = { revision, route -> vm.route(revision, route) },
+                    route = { route -> vm.route(route) },
                     refreshRoutes = vm::refreshRoutes,
                     voiceEdit = { edit -> vm.voiceEdit(edit) },
                     refreshReadings = vm::refreshReadings,
@@ -101,8 +101,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         val vm = ViewModelProvider(this)[SessionViewModel::class.java]
-        intent.dataString?.let { vm.handlePairingUri(it) }
+        val uri = intent.dataString
+        if (uri != null) {
+            intent.data = null
+            vm.handlePairingUri(uri)
+        }
+        setIntent(intent)
     }
 }

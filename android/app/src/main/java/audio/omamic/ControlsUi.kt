@@ -39,14 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-
-
 
 @Composable
 internal fun SettingValue(
@@ -168,11 +165,7 @@ internal fun SectionHeader(title: String) {
     Text(
         title.uppercase(),
         Modifier.padding(start = 6.dp, top = 10.dp),
-        style =
-            MaterialTheme.typography.labelSmall.copy(
-                fontSize = 11.sp,
-                letterSpacing = 1.sp,
-            ),
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, letterSpacing = 1.sp),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }

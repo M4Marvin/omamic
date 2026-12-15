@@ -9,9 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -36,14 +34,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.Computer
 import audio.omamic.native.Link
-import audio.omamic.native.SavedComputer
-import audio.omamic.native.SessionState
 
 /**
- * The device card: the connection's whole story, one tappable card. Tapping opens the
- * quick-switch sheet; the card itself never carries a menu.
+ * The device card: the connection's whole story, one tappable card. Tapping opens the quick-switch
+ * sheet; the card itself never carries a menu.
  */
 @Composable
 internal fun DeviceCard(
@@ -71,7 +66,8 @@ internal fun DeviceCard(
     Card(
         onClick = { sheet = true },
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        colors =
+            CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         border = BorderStroke(1.dp, omamic.border),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -98,7 +94,8 @@ internal fun DeviceCard(
                             if (onUsb) R.string.status_connected_usb else R.string.status_connected
                         ) to omamic.success
                     connecting ->
-                        stringResource(R.string.status_connecting) to MaterialTheme.colorScheme.tertiary
+                        stringResource(R.string.status_connecting) to
+                            MaterialTheme.colorScheme.tertiary
                     status.revoked && !status.connected ->
                         stringResource(R.string.status_revoked) to MaterialTheme.colorScheme.error
                     status.inUse ->
@@ -106,7 +103,8 @@ internal fun DeviceCard(
                             MaterialTheme.colorScheme.tertiary
                     nearby != null && ui.session.error != null ->
                         stringResource(R.string.status_not_answering) to omamic.warning
-                    else -> stringResource(R.string.status_offline) to MaterialTheme.colorScheme.error
+                    else ->
+                        stringResource(R.string.status_offline) to MaterialTheme.colorScheme.error
                 }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -118,17 +116,20 @@ internal fun DeviceCard(
                 // engine keeps a dead one alive for seconds after the radio dies.
                 if (!(noWifi && !onUsb))
                     telemetry(status)?.let {
-                    Text(
-                        "·",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        it,
-                        style = OmamicMono.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                        Text(
+                            "·",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            it,
+                            style =
+                                OmamicMono.copy(
+                                    fontSize = MaterialTheme.typography.bodySmall.fontSize
+                                ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
             }
             if (!status.connected && !connecting) {
                 Text(
@@ -224,7 +225,7 @@ private fun QuickSwitchSheet(
             ) {
                 StatusDot(
                     if (online) LocalOmamicColors.current.success
-                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
                 )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(computer.name, style = MaterialTheme.typography.bodyLarge)
@@ -273,7 +274,11 @@ private fun QuickSwitchSheet(
                 }
             }
         }
-        HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 1.dp, color = LocalOmamicColors.current.border)
+        HorizontalDivider(
+            Modifier.padding(horizontal = 16.dp),
+            thickness = 1.dp,
+            color = LocalOmamicColors.current.border,
+        )
         Row(
             Modifier.fillMaxWidth()
                 .clickable {
@@ -308,14 +313,13 @@ internal fun telemetry(status: Snapshot): String? {
             status.running(1) -> audio?.outputRate
             else -> listOfNotNull(audio?.inputRate, audio?.outputRate).firstOrNull { it > 0 }
         }
-    val parts =
-        buildList {
-            status.status?.rttMs?.takeIf { it.isFinite() }?.let {
-                add(String.format(java.util.Locale.ROOT, "%.0f", it) + " ms")
-            }
-            rate?.takeIf { it > 0 }?.let { add(sampleRate(it)) }
-            status.status?.transportDrops?.let { add("$it drops") }
-        }
+    val parts = buildList {
+        status.rttMs
+            ?.takeIf { it.isFinite() }
+            ?.let { add(String.format(java.util.Locale.ROOT, "%.0f", it) + " ms") }
+        rate?.takeIf { it > 0 }?.let { add(sampleRate(it)) }
+        status.transportDrops?.let { add("$it drops") }
+    }
     return parts.joinToString(" · ").ifEmpty { null }
 }
 

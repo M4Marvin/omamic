@@ -11,7 +11,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 // Catppuccin Mocha — the palette. Dark-only in v1: the app lives in dark rooms,
 // on streams, at arm's length. (Latte arrives with v2.)
@@ -93,22 +92,22 @@ internal data class OmamicColors(
     val overlay: Color,
 )
 
-internal val LocalOmamicColors =
-    staticCompositionLocalOf {
-        OmamicColors(
-            success = Mocha.green,
-            warning = Mocha.peach,
-            crust = Mocha.crust,
-            mantle = Mocha.mantle,
-            elevated = Mocha.elevated,
-            border = Mocha.surface0,
-            overlay = Mocha.overlay0,
-        )
-    }
+internal val LocalOmamicColors = staticCompositionLocalOf {
+    OmamicColors(
+        success = Mocha.green,
+        warning = Mocha.peach,
+        crust = Mocha.crust,
+        mantle = Mocha.mantle,
+        elevated = Mocha.elevated,
+        border = Mocha.surface0,
+        overlay = Mocha.overlay0,
+    )
+}
 
 /** Numerals, addresses, timers and readouts: monospace with tabular figures, no jitter. */
 internal val OmamicMono: TextStyle
-    @Composable get() =
+    @Composable
+    get() =
         MaterialTheme.typography.bodyMedium.copy(
             fontFamily = FontFamily.Monospace,
             fontFeatureSettings = "tnum",

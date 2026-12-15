@@ -1,84 +1,85 @@
 package audio.omamic
 
+import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import audio.omamic.native.Computer
-import audio.omamic.native.Engine
+import audio.omamic.native.AudioIntentView
+import audio.omamic.native.AudioSettings
+import audio.omamic.native.ConnectionView
+import audio.omamic.native.DirectionView
 import audio.omamic.native.Failure
-import audio.omamic.native.Identity
 import audio.omamic.native.Link
-import audio.omamic.native.Pairing
-import audio.omamic.native.PairingState
+import audio.omamic.native.PairTrust
+import audio.omamic.native.PairingRequest
+import audio.omamic.native.PairingView
+import audio.omamic.native.PhoneEngine
+import audio.omamic.native.PhoneEngineInterface
+import audio.omamic.native.PhoneStateSnapshot
+import audio.omamic.native.RegistryStorage
 import audio.omamic.native.Route
-import audio.omamic.native.SavedComputer
-import audio.omamic.native.Settings
-import audio.omamic.native.SessionState
-import audio.omamic.native.Status
-import audio.omamic.native.StatusUpdate
+import audio.omamic.native.SavedDesktopView
 import audio.omamic.native.Subnet
 import audio.omamic.native.VoiceEdit
-import audio.omamic.native.VoiceSettings
 import audio.omamic.native.VoiceField
+import audio.omamic.native.changesAudioPath
+import audio.omamic.native.classifyLink
 import audio.omamic.native.defaultPort
 import audio.omamic.native.preferEndpoints
-import audio.omamic.native.VoiceDraft
-import audio.omamic.native.registryCreate
-import audio.omamic.native.registryForget
-import audio.omamic.native.registryPhone
-import audio.omamic.native.registryRemember
-import audio.omamic.native.registrySaved
-import audio.omamic.native.registrySelect
-import audio.omamic.native.registrySelected
-import audio.omamic.native.registryUpdateAddress
+import audio.omamic.native.voiceApplyEdit
 import audio.omamic.native.voiceFromSettings
 import audio.omamic.native.voiceRebase
 import audio.omamic.native.voiceToSettings
-import audio.omamic.native.voiceApplyEdit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import java.net.InetSocketAddress
-import java.net.SocketAddress
 
 /**
- * Only an in-app camera scan carries an out-of-band fingerprint and token, so
- * only it may skip the SAS comparison. Deep links never do.
+ * The trust a pairing attempt carries. Only an in-app camera scan may skip the SAS comparison, and
+ * only when it carries both a bounded token and a full fingerprint. A deep link never forwards its
+ * token; the trusted-mode preference skips the code comparison without forwarding any token either.
  */
-internal fun trustedFromCameraQr(fromCamera: Boolean, token: String?, fingerprint: String): Boolean =
-    fromCamera && token != null && fingerprint.length == 64
+internal fun pairTrust(
+    fromCamera: Boolean,
+    token: String?,
+    fingerprint: String,
+    trustedMode: Boolean,
+): PairTrust =
+    when {
+        fromCamera && token != null && fingerprint.length == 64 -> PairTrust.CameraQr(token)
+        fingerprint.isBlank() -> PairTrust.RequireUserConfirm
+        trustedMode -> PairTrust.UserTrustedMode
+        else -> PairTrust.RequireUserConfirm
+    }
 
 /**
- * The capture source to run. Auto (0) during speaker duplex becomes
- * VOICE_RECOGNITION (6), which engages the platform echo canceller while
- * playback keeps media routing — VoiceCommunication (7) would force call
- * audio. Mic-only or headphones keep Auto so the engine can pick
- * UNPROCESSED when the HAL offers it. An explicit choice always wins.
+ * The capture source to run. Auto (0) during speaker duplex becomes VOICE_RECOGNITION (6), which
+ * engages the platform echo canceller while playback keeps media routing — VoiceCommunication (7)
+ * would force call audio. Mic-only or headphones keep Auto so the engine can pick UNPROCESSED when
+ * the HAL offers it. An explicit choice always wins.
  */
 internal fun effectiveSource(
     requested: Int,
@@ -89,10 +90,9 @@ internal fun effectiveSource(
     if (requested == 0 && mic && playback && !headphones) VOICE_RECOGNITION_SOURCE else requested
 
 /**
- * Reconnect discovery (holds the `omamic-nsd` multicast lock) runs only for
- * a chosen computer, and only while the UI is visible or the engine is
- * actively reconnecting. Backgrounded in any other state it must stop so
- * Wi-Fi multicast filtering is not held idle forever.
+ * Reconnect discovery (holds the `omamic-nsd` multicast lock) runs only for a chosen computer, and
+ * only while the UI is visible or the engine is actively reconnecting. Backgrounded in any other
+ * state it must stop so Wi-Fi multicast filtering is not held idle forever.
  */
 internal fun reconnectDiscoveryWanted(
     visible: Boolean,
@@ -107,81 +107,132 @@ internal fun screensDiscoveryWanted(visible: Boolean, selected: Boolean): Boolea
 /** AudioManager source VOICE_RECOGNITION: AEC without call routing. */
 internal const val VOICE_RECOGNITION_SOURCE = 6
 
-class SessionController(private val app: Application) {
+class SessionController
+internal constructor(
+    private val app: Application,
+    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val engineDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val identityStore: IdentityStore = IdentityStore(app),
+    private val engineFactory: (ByteArray?, RegistryStorage) -> PhoneEngineInterface =
+        { stored, storage ->
+            PhoneEngine(stored, storage)
+        },
+) {
 
     /** The phone names itself: the desktop's name here would be a lie. */
     private fun phoneDisplayName(): String {
-        val clean = android.os.Build.MODEL?.trim().orEmpty()
-            .filter { !it.isISOControl() }
-            .take(64)
+        val clean = Build.MODEL?.trim().orEmpty().filter { !it.isISOControl() }.take(64)
         return clean.ifEmpty { "Android phone" }
     }
-    /// Devices that expose the UNPROCESSED capture source let the engine
-    /// bypass AOSP's processing chain (source 9 instead of 6).
+
     private val rawCaptureSupported: Boolean =
         app.getSystemService(AudioManager::class.java)
             ?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
-    private val identityStore = IdentityStore(app)
     private val preferences = Preferences(app)
-    /** Process-scoped: an Activity swipe-away never cancels it. */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
-    private val _view = MutableStateFlow(UiState.empty())
+    private val mainDispatcher: CoroutineDispatcher = dispatcher
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val _view = MutableStateFlow(UiState())
     internal val view: StateFlow<UiState> = _view.asStateFlow()
 
-    // Test-visible seams (same pattern as `view` above).
-    internal var engine: Engine? = null
-    internal var engineFingerprint: String? = null
-    private var statusLoopJob: Job? = null
-    // Confined to Dispatchers.Main.immediate (`scope`): every applyStatus
-    // caller runs there, so the monotonic guard needs no lock.
-    internal var lastAppliedVersion: ULong = 0uL
-    private val engineLock = Mutex()
-    private val engineDispatcher = Dispatchers.IO
-    private val commandMutex = Mutex()
-    private var confirmedAudioActive: Boolean = false
-    private var pendingGainsJob: Job? = null
-    private var pairing: Pairing? = null
-    internal var storedIdentity: ByteArray? = null
+    /** One process-wide engine; switching desktops selects inside Rust instead of recreating. */
+    private var engine: PhoneEngineInterface? = null
+    private var collectorJob: Job? = null
+    private var engineInitRunning = false
+    private var closedForTest = false
+
+    private data class PendingStart(
+        val token: Long,
+        val requested: Settings,
+        val routed: Settings,
+        val previousUiSettings: Settings,
+    )
+
+    private var startToken: Long = 0L
+    private var pendingStart: PendingStart? = null
+    private var askedNotificationsOnce = false
+    private var wasServiceActive = false
     private var trustedMode: Boolean = false
     private var service: SessionService? = null
     private var visible = false
     private var headphonesConnected = false
+    private var lastSent: Settings? = null
+    private val prefsMutex = Mutex()
+    private val persistIdle = MutableStateFlow(true)
+    private var pendingPersists = 0
+    private var userEditedSettings = false
+    private var userChangedTrusted = false
+    private var pendingPairingUri: Pair<String, Boolean>? = null
+    @Volatile
+    internal var bootstrapComplete: Boolean = false
+        private set
 
     private val nsdThread = HandlerThread("omamic-nsd").apply { start() }
     private val nsdHandler = Handler(nsdThread.looper)
     private val screensDiscovery =
-        NearbyDiscovery(app, nsdHandler, failed = { reason ->
-            _view.value = _view.value.copy(message = UiText(R.string.discovery_unavailable, listOf(reason.resolve(app))), messageKind = NoteKind.DISCOVERY_UNAVAILABLE)
-        }) { nearby ->
+        NearbyDiscovery(
+            app,
+            nsdHandler,
+            failed = { reason ->
+                scope.launch(mainDispatcher) {
+                    _view.value =
+                        _view.value.copy(
+                            message =
+                                UiText(R.string.discovery_unavailable, listOf(reason.resolve(app))),
+                            messageKind = NoteKind.DISCOVERY_UNAVAILABLE,
+                        )
+                }
+            },
+        ) { nearby ->
             scope.launch { onDiscoveryResults(nearby) }
         }
     private val reconnectDiscovery =
         NearbyDiscovery(app, nsdHandler) { nearby ->
             val selected = _view.value.selected ?: return@NearbyDiscovery
-            nearby.firstOrNull { it.compatible && it.fingerprint == selected }?.let {
-                scope.launch { onDiscovered(it.fingerprint, it.endpoint) }
-            }
+            nearby
+                .firstOrNull { it.compatible && it.fingerprint == selected }
+                ?.let { scope.launch { onDiscovered(it.fingerprint, it.endpoint) } }
         }
 
     private val usbScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val usbChecks = Channel<Unit>(Channel.CONFLATED)
-    private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) { checkUsb() }
-    }
+    private val usbReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                checkUsb()
+            }
+        }
 
     init {
         headphonesConnected = headphonesPresent()
-        PermissionGate.onPermissionOutcome = { granted, local ->
-            scope.launch { onPermissionOutcome(granted, local) }
+        PermissionGate.onPermissionOutcome = { granted, localNetwork ->
+            if (!granted) {
+                _view.value =
+                    _view.value.copy(
+                        message =
+                            UiText(
+                                if (localNetwork) R.string.message_local_network_needed
+                                else R.string.message_permission_denied
+                            ),
+                        messageKind =
+                            if (localNetwork) NoteKind.LOCAL_NETWORK_NEEDED
+                            else NoteKind.PERMISSION_DENIED,
+                    )
+            }
         }
-        PermissionGate.onStartDiscovery = { scope.launch { startDiscoveryNow() } }
+        PermissionGate.onStartDiscovery = {
+            scope.launch {
+                if (visible) reconnectIfIdle()
+                startDiscoveryNow()
+                syncDiscovery()
+            }
+        }
         scope.launch { bootstrap() }
         usbScope.launch { usbLoop() }
-        val filter = IntentFilter().apply {
-            addAction("android.net.conn.TETHER_STATE_CHANGED")
-            addAction("android.hardware.usb.action.USB_STATE")
-        }
+        val filter =
+            IntentFilter().apply {
+                addAction("android.net.conn.TETHER_STATE_CHANGED")
+                addAction("android.hardware.usb.action.USB_STATE")
+            }
         if (Build.VERSION.SDK_INT >= 33) {
             app.registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
@@ -189,41 +240,346 @@ class SessionController(private val app: Application) {
         }
     }
 
-    fun onServiceStarted(settings: Settings) {
-        _view.value = _view.value.copy(settings = settings)
+    private suspend fun initEngineAsync() {
+        if (engine != null || engineInitRunning) return
+        engineInitRunning = true
+        try {
+            val created: Result<PhoneEngineInterface>? =
+                withContext(engineDispatcher) {
+                    val loaded =
+                        try {
+                            identityStore.read()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            IdentityLoadResult.Unavailable(e)
+                        }
+                    when (loaded) {
+                        is IdentityLoadResult.Loaded ->
+                            try {
+                                Result.success(
+                                    engineFactory(loaded.bytes, identityStore.asRegistryStorage())
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        IdentityLoadResult.MissingOrCorrupt ->
+                            try {
+                                Result.success(
+                                    engineFactory(null, identityStore.asRegistryStorage())
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        is IdentityLoadResult.Unavailable -> {
+                            Log.w(
+                                "OmamicVM",
+                                "identity unavailable; keeping identity.gcm",
+                                loaded.cause,
+                            )
+                            null
+                        }
+                    }
+                }
+            withContext(mainDispatcher) {
+                if (created != null && created.isSuccess) {
+                    attachEngine(created.getOrThrow())
+                } else {
+                    val error = created?.exceptionOrNull()
+                    if (error != null && error !is CancellationException) {
+                        Log.w("OmamicVM", "engine init failed", error)
+                    }
+                    engine = null
+                    _view.value =
+                        _view.value.copy(
+                            message = UiText(R.string.identity_unavailable),
+                            messageKind = NoteKind.ERROR_TEXT,
+                        )
+                }
+            }
+        } finally {
+            engineInitRunning = false
+        }
     }
 
-    fun onServiceStartedFailed(settings: Settings) {
-        _view.value = _view.value.copy(settings = settings)
+    private fun attachEngine(created: PhoneEngineInterface) {
+        engine = created
+        _view.value = _view.value.copy(message = null, messageKind = null)
+        if (collectorJob == null) {
+            collectorJob = scope.launch { collectSnapshots(created) }
+        }
+        drainPendingPairingUri()
     }
+
+    private fun drainPendingPairingUri() {
+        if (!bootstrapComplete || engine == null) return
+        val pending = pendingPairingUri ?: return
+        pendingPairingUri = null
+        handlePairingUri(pending.first, pending.second)
+    }
+
+    fun retryIdentityLoad() {
+        if (engine != null || engineInitRunning) return
+        _view.value = _view.value.copy(message = null, messageKind = null)
+        scope.launch { initEngineAsync() }
+    }
+
+    internal fun shutdownEngineForTest() {
+        closedForTest = true
+        collectorJob?.cancel()
+        collectorJob = null
+        engine?.shutdown()
+        engine = null
+    }
+
+    internal fun closeForTest() {
+        shutdownEngineForTest()
+        runCatching { screensDiscovery.stop() }
+        runCatching { reconnectDiscovery.stop() }
+        scope.cancel()
+        usbScope.cancel()
+        nsdThread.quit()
+        runCatching { app.unregisterReceiver(usbReceiver) }
+        PermissionGate.onPermissionOutcome = null
+        PermissionGate.onStartDiscovery = null
+        TestControllerCache.clear(app)
+    }
+
+    private suspend fun bootstrap() {
+        val prefs = withContext(engineDispatcher) { runCatching { preferences.read() }.getOrNull() }
+        val trusted =
+            withContext(engineDispatcher) {
+                runCatching { preferences.trustedMode() }.getOrDefault(false)
+            }
+        val current = _view.value
+        val settings =
+            if (userEditedSettings) current.settings.copy(rawSupported = rawCaptureSupported)
+            else
+                current.settings.copy(
+                    source = prefs?.source ?: current.settings.source,
+                    playbackGain = prefs?.playbackGain ?: current.settings.playbackGain,
+                    rawSupported = rawCaptureSupported,
+                )
+        val finalTrusted = if (userChangedTrusted) current.trusted else trusted
+        trustedMode = finalTrusted
+        _view.value = current.copy(settings = settings, trusted = finalTrusted)
+        bootstrapComplete = true
+        initEngineAsync()
+        drainPendingPairingUri()
+        syncDiscovery()
+    }
+
+    private suspend fun collectSnapshots(active: PhoneEngineInterface) {
+        var seen = 0uL
+        var backoff = 250L
+        var first = true
+        while (scope.isActive) {
+            val snapshot =
+                try {
+                    withContext(engineDispatcher) {
+                        val snapshot =
+                            if (first) {
+                                first = false
+                                active.snapshot()
+                            } else {
+                                active.nextSnapshot(seen)
+                            }
+                        seen = snapshot.version
+                        snapshot
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Failure.EngineClosed) {
+                    if (engine === active) {
+                        engine = null
+                        collectorJob = null
+                        if (!closedForTest) {
+                            lastSent = null
+                            pendingStart = null
+                            startToken++
+                            service?.teardownForeground()
+                            _view.value =
+                                _view.value.copy(
+                                    settings =
+                                        _view.value.settings.copy(
+                                            mic = false,
+                                            playback = false,
+                                            muted = false,
+                                        ),
+                                    message = UiText(R.string.identity_unavailable),
+                                    messageKind = NoteKind.ERROR_TEXT,
+                                )
+                        }
+                    }
+                    break
+                } catch (e: Exception) {
+                    Log.w("OmamicVM", "snapshot loop error", e)
+                    delay(backoff)
+                    backoff = (backoff * 2).coerceAtMost(2000L)
+                    continue
+                }
+            backoff = 250L
+            project(snapshot)
+        }
+    }
+
+    private fun project(snapshot: PhoneStateSnapshot, telemetryOnly: Boolean = false) {
+        val previous = _view.value
+        if (snapshot.version < previous.version) return
+        if (snapshot.version == previous.version) {
+            if (!telemetryOnly) return
+            _view.value = previous.copy(snapshot = snapshot)
+            return
+        }
+        val connected = snapshot.connection is ConnectionView.Connected
+        val selectionChanged = previous.snapshot?.selected != snapshot.selected
+        var next = previous.copy(version = snapshot.version, snapshot = snapshot, ready = true)
+        if (!connected || selectionChanged) {
+            next = next.copy(voiceDraft = null, voicePending = emptyList())
+        }
+        if (connected) {
+            snapshot.desktopRoutes?.let { routes ->
+                val current = next.voiceDraft ?: voiceFromSettings(routes.voice)
+                val rebased = voiceRebase(routes.voice, current, next.voicePending)
+                next = next.copy(voiceDraft = rebased.draft, voicePending = rebased.pending)
+            }
+        }
+        _view.value = next
+        reconcileService(snapshot)
+        syncDiscovery()
+    }
+
+    private fun reconcileService(snapshot: PhoneStateSnapshot) {
+        val terminal =
+            snapshot.connection is ConnectionView.Revoked ||
+                snapshot.connection is ConnectionView.NoDesktop
+        val intentActive = snapshot.intent !is AudioIntentView.Stopped && !terminal
+        val runningMic = snapshot.mic == DirectionView.RUNNING
+        val runningPlayback = snapshot.playback == DirectionView.RUNNING
+        val nowActive = intentActive || runningMic || runningPlayback
+        val shouldHold =
+            !terminal &&
+                (nowActive || (snapshot.connection is ConnectionView.Reconnecting && intentActive))
+        if (shouldHold) service?.holdLocks() else service?.releaseLocks()
+        if (nowActive) {
+            val micWanted =
+                snapshot.intent is AudioIntentView.MicOnly ||
+                    snapshot.intent is AudioIntentView.Duplex
+            service?.notify(
+                snapshot.toServiceState(),
+                runningMic,
+                micWanted,
+                intentMuted(snapshot),
+                runningPlayback,
+                desktopLabel(snapshot),
+            )
+        } else {
+            val noStartInFlight = pendingStart == null
+            if ((wasServiceActive || service?.foregroundActive == true) && noStartInFlight) {
+                service?.teardownForeground()
+            }
+            if (
+                noStartInFlight &&
+                    (_view.value.settings.mic || _view.value.settings.playback || lastSent != null)
+            ) {
+                _view.value =
+                    _view.value.copy(
+                        settings =
+                            _view.value.settings.copy(mic = false, playback = false, muted = false)
+                    )
+                lastSent = null
+            }
+        }
+        wasServiceActive = nowActive
+    }
+
+    private fun intentMuted(snapshot: PhoneStateSnapshot): Boolean =
+        when (val intent = snapshot.intent) {
+            is audio.omamic.native.AudioIntentView.MicOnly -> intent.muted
+            is audio.omamic.native.AudioIntentView.Duplex -> intent.muted
+            else -> false
+        }
+
+    private fun desktopLabel(snapshot: PhoneStateSnapshot): String =
+        snapshot.selected?.let { fp -> snapshot.saved.firstOrNull { it.fingerprint == fp }?.name }
+            ?: (snapshot.connection as? ConnectionView.Connected)?.endpoint.orEmpty()
+
+    internal fun acceptsServiceStart(token: Long): Boolean =
+        engine != null && token == startToken && pendingStart?.token == token
+
+    fun onServiceStarted(token: Long, settings: Settings) {
+        val active = engine
+        val pending = pendingStart
+        if (active == null || token != startToken || pending == null || pending.token != token) {
+            if (lastSent?.let { it.mic || it.playback } != true) {
+                service?.teardownForeground()
+            }
+            return
+        }
+        pendingStart = null
+        _view.value = _view.value.copy(settings = pending.requested)
+        lastSent = settings
+        active.start(toAudioSettings(settings))
+    }
+
+    fun onServiceStartedFailed(token: Long, keepExisting: Boolean = false) {
+        val pending = pendingStart
+        if (pending?.token == token) {
+            pendingStart = null
+            val previous = pending.previousUiSettings
+            if (keepExisting) {
+                _view.value = _view.value.copy(settings = previous)
+            } else {
+                _view.value =
+                    _view.value.copy(
+                        settings = previous.copy(mic = false, playback = false, muted = false)
+                    )
+                lastSent = null
+            }
+        }
+    }
+
+    // Compatibility facade for SessionViewModel callers; the service uses token overloads.
+    fun onServiceStarted(settings: Settings) =
+        onServiceStarted(pendingStart?.token ?: startToken, settings)
+
+    fun onServiceStartedFailed(settings: Settings, keepExisting: Boolean = false) =
+        onServiceStartedFailed(pendingStart?.token ?: startToken, keepExisting)
 
     fun onServiceMute() {
+        val active = engine ?: return
         val current = _view.value.settings
         if (current.mic) {
-            val muted = !current.muted
-            _view.value = _view.value.copy(settings = current.copy(muted = muted))
-            val updated = current.copy(muted = muted)
-            scope.launch { engineCommand("mute") { it.applySettings(updated) } }
+            val nextMuted = !current.muted
+            _view.value = _view.value.copy(settings = current.copy(muted = nextMuted))
+            lastSent = lastSent?.copy(muted = nextMuted)
+            active.setMuted(nextMuted)
         }
     }
 
     /** Wired or wireless headphones change which capture source AEC allows. */
     fun onAudioDevicesChanged() {
+        val active = engine ?: return
         val connected = headphonesPresent()
+        active.audioDevicesChanged()
         if (connected == headphonesConnected) return
         headphonesConnected = connected
         val current = _view.value.settings
-        if (confirmedAudioActive && current.source == 0) {
-            scope.launch {
-                engineCommand("audioRouting") { it.applySettings(routed(current)) }
-            }
+        if (lastSent?.let { it.mic || it.playback } == true && current.source == 0) {
+            val effective = routed(current)
+            active.start(toAudioSettings(effective))
+            lastSent = effective
         }
     }
 
     private fun headphonesPresent(): Boolean {
         val outputs =
-            app.getSystemService(AudioManager::class.java)?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                ?: return false
+            app.getSystemService(AudioManager::class.java)
+                ?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return false
         return outputs.any {
             it.type in
                 setOf(
@@ -249,10 +605,19 @@ class SessionController(private val app: Application) {
                 )
         )
 
-    /**
-     * The Activity went away. The controller keeps running: an active stream,
-     * a pairing in progress and the process-scoped coroutines all survive.
-     */
+    private fun toAudioSettings(settings: Settings): AudioSettings =
+        AudioSettings(
+            mic = settings.mic,
+            playback = settings.playback,
+            muted = settings.muted,
+            playbackGain = settings.playbackGain,
+            input = settings.input,
+            source = settings.source,
+            output = settings.output,
+            rawSupported = settings.rawSupported,
+            takeover = settings.takeover,
+        )
+
     fun onUiDetached() {
         visible = false
         syncDiscovery()
@@ -267,390 +632,276 @@ class SessionController(private val app: Application) {
         if (service === s) service = null
     }
 
-    /** Test-visible liveness of the process scope. */
     internal val scopeActive: Boolean
         get() = scope.isActive
+
     internal val serviceAttached: Boolean
         get() = service != null
 
-    private suspend fun bootstrap() {
-        withContext(Dispatchers.IO) {
-            val stored =
-                runCatching { identityStore.readRaw() }
-                    .onFailure { Log.e("OmamicVM", "identity load failed; starting fresh", it) }
-                    .getOrNull()
-            if (stored == null) {
-                val fresh = registryCreate()
-                runCatching { identityStore.writeRaw(fresh) }
-                    .onFailure { Log.e("OmamicVM", "identity save failed", it) }
-                storedIdentity = fresh
-            } else {
-                storedIdentity = stored
-            }
-        }
-        val id = storedIdentity
-        if (id != null) {
-            runCatching { registryPhone(id) }.onSuccess { identity ->
-                _view.value = _view.value.copy(
-                    paired = !identity.desktop.isEmpty(),
-                    desktop = identity.endpoint.toString(),
-                    ready = true,
-                )
-                runCatching { registrySaved(id) }.onSuccess { saved -> _view.value = _view.value.copy(saved = saved) }
-                runCatching { registrySelected(id) }.onSuccess { sel -> _view.value = _view.value.copy(selected = sel) }
-            }.onFailure {
-                _view.value = _view.value.copy(ready = true)
-            }
-        } else {
-            _view.value = _view.value.copy(ready = true)
-        }
-        // read() clamps stored values, so corrupt preferences cannot poison
-        // the settings the engine validates.
-        val prefs = withContext(Dispatchers.IO) { preferences.read() }
-        val trusted = withContext(Dispatchers.IO) { preferences.trustedMode() }
-        _view.value = _view.value.copy(
-            settings = _view.value.settings.copy(
-                source = prefs.source,
-                playbackGain = prefs.playbackGain,
-                reconnect = prefs.reconnect,
-                rawSupported = rawCaptureSupported,
-            ),
-            trusted = trusted,
-        )
-        trustedMode = _view.value.trusted
-        if (_view.value.paired) startDiscoveryNow()
-    }
-
     private fun startDiscoveryNow() {
         _view.value = _view.value.copy(discovering = true, message = null)
-        if (visible) screensDiscovery.start() else syncDiscovery()
+        if (visible && !screensDiscovery.isRunning) screensDiscovery.start()
+        else if (!visible) syncDiscovery()
     }
+
+    private fun hasLocalNetworkPermission(): Boolean = !PermissionGate.needsLocalNetwork(app)
 
     fun visible(value: Boolean) {
         visible = value
-        if (value) reconnect_if_idle()
+        if (value) {
+            headphonesConnected = headphonesPresent()
+            if (hasLocalNetworkPermission()) reconnectIfIdle()
+        }
         syncDiscovery()
     }
 
     fun startDiscovery() {
         _view.value = _view.value.copy(discovering = true, message = null)
-        PermissionGate.ask(false, false, true, app)
+        PermissionGate.request(app, listOf(PermissionGate.LOCAL_NETWORK)) { results ->
+            if (results[PermissionGate.LOCAL_NETWORK] == true) {
+                startDiscoveryNow()
+            } else {
+                _view.value =
+                    _view.value.copy(
+                        discovering = false,
+                        message = UiText(R.string.message_local_network_needed),
+                        messageKind = NoteKind.LOCAL_NETWORK_NEEDED,
+                    )
+            }
+        }
     }
 
     fun refreshDiscovery() {
+        if (!hasLocalNetworkPermission()) {
+            startDiscovery()
+            return
+        }
         _view.value = _view.value.copy(discovering = true)
         screensDiscovery.start()
     }
 
+    private fun showPairingComputer(name: String) {
+        val current = _view.value
+        val pairingIdle = current.snapshot?.pairing.let { it == null || it is PairingView.Idle }
+        _view.value =
+            if (pairingIdle) current.copy(pairingComputer = name, message = null)
+            else current.copy(message = null)
+    }
+
+    private fun sendPair(request: PairingRequest) {
+        val active = engine ?: return
+        try {
+            active.pair(request)
+        } catch (e: Failure) {
+            _view.value =
+                _view.value.copy(
+                    pairingComputer = null,
+                    message = e.text(),
+                    messageKind = NoteKind.PAIRING_FAILED,
+                )
+        }
+    }
+
     /**
-     * A pairing link: from the in-app camera scanner or from an ACTION_VIEW
-     * deep link. Only the scanner can skip SAS; a link from chat or a browser
-     * always shows the 6-digit code (and never forwards the token).
+     * A pairing link: from the in-app camera scanner or from an ACTION_VIEW deep link. Only the
+     * scanner can skip SAS; a link from chat or a browser always shows the 6-digit code (and never
+     * forwards the token).
      */
     fun handlePairingUri(rawUri: String, fromCamera: Boolean = false) {
+        if (!bootstrapComplete || engine == null) {
+            pendingPairingUri = rawUri to fromCamera
+            return
+        }
         val parsed = PairingUriParser.parse(rawUri) ?: return
-        val trusted = trustedFromCameraQr(fromCamera, parsed.token, parsed.fingerprint)
-        pair(
-            Computer(
-                name = parsed.name,
-                fingerprint = parsed.fingerprint,
+        val trust = pairTrust(fromCamera, parsed.token, parsed.fingerprint, trustedMode)
+        val name = parsed.name.ifBlank { parsed.endpoint }
+        showPairingComputer(name)
+        sendPair(
+            PairingRequest(
                 endpoint = parsed.endpoint,
-                endpoints = listOf(parsed.endpoint),
-                version = audio.omamic.native.protocolVersion().toString(),
-            ),
-            trusted = trusted,
-            token = if (trusted) parsed.token else null,
+                expectedFingerprint = parsed.fingerprint.takeIf { it.isNotBlank() },
+                desktopName = name,
+                phoneName = phoneDisplayName(),
+                trust = trust,
+            )
         )
     }
 
-    /** mDNS, manual entry and saved cards always confirm the 6-digit code. */
-    fun pair(computer: Computer) = pair(computer, trusted = false, token = null)
-
-    internal fun pair(computer: Computer, trusted: Boolean, token: String?) {
-        val stored = storedIdentity ?: return
-        // Identity lookup, previous-Pairing cancel and Pairing construction
-        // (whose drop can join a thread) all run off the Main thread.
-        scope.launch(engineDispatcher) {
-            val identity =
-                try {
-                    registryPhone(stored)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("OmamicVM", "pairing identity failed", e)
-                    return@launch
-                }
-            pairing?.cancel()
-            _view.value = _view.value.copy(pairing = PairingView(computer.name, null, false), message = null)
-            val session =
-                try {
-                    Pairing(
-                identity,
-                computer.endpoint,
-                computer.fingerprint,
-                phoneDisplayName(),
-                trusted,
-                token,
+    /** mDNS, manual entry and saved cards confirm the 6-digit code unless trusted mode is on. */
+    fun pair(computer: Computer) {
+        val trust = pairTrust(false, null, computer.fingerprint, trustedMode)
+        val desktopName = computer.name.ifBlank { computer.endpoint }
+        showPairingComputer(desktopName)
+        sendPair(
+            PairingRequest(
+                endpoint = computer.endpoint,
+                expectedFingerprint = computer.fingerprint.takeIf { it.isNotBlank() },
+                desktopName = desktopName,
+                phoneName = phoneDisplayName(),
+                trust = trust,
             )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("OmamicVM", "pairing create failed", e)
-                    _view.value = _view.value.copy(pairing = null)
-                    return@launch
-                }
-            pairing = session
-            var seen: PairingState = PairingState.Connecting
-            while (true) {
-                val next = runCatching { session.nextState(seen) }.getOrElse { break }
-                seen = next
-                when (next) {
-                    is PairingState.Connecting -> {}
-                    is PairingState.Reviewing -> {
-                        _view.value = _view.value.copy(
-                            pairing = PairingView(computer.name, next.code, false)
-                        )
-                    }
-                    is PairingState.Confirming -> {
-                        if (trusted) {
-                            session.confirm()
-                        } else {
-                            _view.value = _view.value.copy(
-                                pairing = PairingView(computer.name, next.code, true)
-                            )
-                        }
-                    }
-                    is PairingState.Accepted -> {
-                        val currentStored = storedIdentity ?: break
-                        runCatching {
-                            registryRemember(
-                                currentStored,
-                                computer.name,
-                                next.certificate,
-                                next.endpoint,
-                            )
-                        }.onSuccess { updated ->
-                            storedIdentity = updated
-                            identityStore.writeRaw(updated)
-                            val saved = runCatching { registrySaved(updated) }.getOrDefault(emptyList())
-                            _view.value = _view.value.copy(
-                                pairing = null,
-                                saved = saved,
-                                selected = next.fingerprint,
-                                paired = true,
-                                desktop = next.endpoint,
-                            )
-                            connect()
-                        }
-                        break
-                    }
-                    is PairingState.Cancelled -> {
-                        _view.value = _view.value.copy(pairing = null)
-                        break
-                    }
-                    is PairingState.Failed -> {
-                        _view.value = _view.value.copy(
-                            pairing = null,
-                            message = failureText(next.failure, host = computer.name),
-                            messageKind = null,
-                        )
-                        break
-                    }
-                }
-            }
-        }
+        )
     }
 
     fun confirmPair() {
-        // confirm() is a blocking native call; never run it on Main.
-        scope.launch(engineDispatcher) { pairing?.confirm() }
+        engine?.confirmPair()
     }
-    fun cancelPair() { pairing?.cancel(); _view.value = _view.value.copy(pairing = null) }
 
-    fun select(computer: SavedComputer) {
-        val stored = storedIdentity ?: return
-        scope.launch {
-            val updated =
-                try {
-                    withContext(engineDispatcher) {
-                        val selectedIdentity = registrySelect(stored, computer.fingerprint)
-                        runCatching { identityStore.writeRaw(selectedIdentity) }
-                            .onFailure { Log.w("OmamicVM", "identity persist failed", it) }
-                        selectedIdentity
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("OmamicVM", "select failed", e)
-                    return@launch
-                }
-            storedIdentity = updated
-            _view.value = _view.value.copy(selected = computer.fingerprint, paired = true, desktop = computer.endpoint.toString())
-            syncDiscovery()
-            connect()
-        }
+    fun cancelPair() {
+        engine?.cancelPair()
+        _view.value = _view.value.copy(pairingComputer = null)
+    }
+
+    fun select(computer: SavedDesktopView) {
+        engine?.selectDesktop(computer.fingerprint)
+        _view.value = _view.value.copy(usb = UsbView(), link = Link.NONE)
+        syncDiscovery()
     }
 
     fun connect() {
-        scope.launch { engineCommand("connect") { it.connect() } }
+        engine?.connect()
     }
 
     fun refreshRoutes() {
-        scope.launch { engineCommand("refreshRoutes") { it.refreshRoutes() } }
+        engine?.refreshRoutes()
     }
 
-    fun route(revision: ULong, route: Route) {
-        scope.launch { engineCommand("route") { it.route(revision, route) } }
+    fun route(route: Route) {
+        engine?.applyRoute(route)
     }
 
     fun setTrusted(value: Boolean) {
+        userChangedTrusted = true
         trustedMode = value
         _view.value = _view.value.copy(trusted = value)
-        scope.launch { withContext(Dispatchers.IO) { preferences.write(null, null, null, value) } }
+        persist { preferences.writeTrusted(value) }
     }
 
-    private fun toNativeDraft(draft: audio.omamic.VoiceDraft) =
-        VoiceDraft(
-            suppression = draft.suppression,
-            levelDb = draft.levelDb.toByte(),
-            highPass = draft.highPass,
-            voiceGate = draft.voiceGate,
-            autoLeveling = draft.autoLeveling,
-            eq = draft.eq.map { it.toByte() },
-        )
-
-    private fun toInternalDraft(draft: VoiceDraft): audio.omamic.VoiceDraft =
-        audio.omamic.VoiceDraft(
-            suppression = draft.suppression,
-            levelDb = draft.levelDb.toInt(),
-            highPass = draft.highPass,
-            voiceGate = draft.voiceGate,
-            autoLeveling = draft.autoLeveling,
-            eq = draft.eq.map { it.toInt() },
-        )
-
-    private fun nativeVoiceField(field: audio.omamic.VoiceField): audio.omamic.native.VoiceField =
-        when (field) {
-            audio.omamic.VoiceField.Suppression -> audio.omamic.native.VoiceField.SUPPRESSION
-            audio.omamic.VoiceField.Level -> audio.omamic.native.VoiceField.LEVEL
-            audio.omamic.VoiceField.HighPass -> audio.omamic.native.VoiceField.HIGH_PASS
-            audio.omamic.VoiceField.VoiceGate -> audio.omamic.native.VoiceField.VOICE_GATE
-            audio.omamic.VoiceField.AutoLeveling -> audio.omamic.native.VoiceField.AUTO_LEVELING
-            audio.omamic.VoiceField.EqLow -> audio.omamic.native.VoiceField.EQ_LOW
-            audio.omamic.VoiceField.EqMid -> audio.omamic.native.VoiceField.EQ_MID
-            audio.omamic.VoiceField.EqHigh -> audio.omamic.native.VoiceField.EQ_HIGH
+    private fun voiceFieldOf(edit: VoiceEdit): VoiceField =
+        when (edit) {
+            is VoiceEdit.Suppression -> VoiceField.SUPPRESSION
+            is VoiceEdit.Level -> VoiceField.LEVEL
+            is VoiceEdit.HighPass -> VoiceField.HIGH_PASS
+            is VoiceEdit.VoiceGate -> VoiceField.VOICE_GATE
+            is VoiceEdit.AutoLeveling -> VoiceField.AUTO_LEVELING
+            is VoiceEdit.Eq ->
+                when (edit.band.toInt() % 3) {
+                    0 -> VoiceField.EQ_LOW
+                    1 -> VoiceField.EQ_MID
+                    else -> VoiceField.EQ_HIGH
+                }
         }
 
-    private fun internalVoiceField(field: audio.omamic.native.VoiceField): audio.omamic.VoiceField =
-        when (field) {
-            audio.omamic.native.VoiceField.SUPPRESSION -> audio.omamic.VoiceField.Suppression
-            audio.omamic.native.VoiceField.LEVEL -> audio.omamic.VoiceField.Level
-            audio.omamic.native.VoiceField.HIGH_PASS -> audio.omamic.VoiceField.HighPass
-            audio.omamic.native.VoiceField.VOICE_GATE -> audio.omamic.VoiceField.VoiceGate
-            audio.omamic.native.VoiceField.AUTO_LEVELING -> audio.omamic.VoiceField.AutoLeveling
-            audio.omamic.native.VoiceField.EQ_LOW -> audio.omamic.VoiceField.EqLow
-            audio.omamic.native.VoiceField.EQ_MID -> audio.omamic.VoiceField.EqMid
-            audio.omamic.native.VoiceField.EQ_HIGH -> audio.omamic.VoiceField.EqHigh
-        }
     fun voiceEdit(edit: VoiceEdit) {
-        val routes = _view.value.status?.desktopRoutes ?: return
-        val current =
-            _view.value.voiceDraft?.let { toNativeDraft(it) } ?: voiceFromSettings(routes.voice)
+        val active = engine ?: return
+        val currentView = _view.value
+        val snapshot = currentView.snapshot ?: return
+        if (snapshot.connection !is ConnectionView.Connected) return
+        val routes = snapshot.desktopRoutes ?: return
+        val current = currentView.voiceDraft ?: voiceFromSettings(routes.voice)
         val applied = voiceApplyEdit(current, edit)
-        val field =
-            when (edit) {
-                is VoiceEdit.Suppression -> audio.omamic.native.VoiceField.SUPPRESSION
-                is VoiceEdit.Level -> audio.omamic.native.VoiceField.LEVEL
-                is VoiceEdit.HighPass -> audio.omamic.native.VoiceField.HIGH_PASS
-                is VoiceEdit.VoiceGate -> audio.omamic.native.VoiceField.VOICE_GATE
-                is VoiceEdit.AutoLeveling -> audio.omamic.native.VoiceField.AUTO_LEVELING
-                is VoiceEdit.Eq ->
-                    when (edit.band.toInt() % 3) {
-                        0 -> audio.omamic.native.VoiceField.EQ_LOW
-                        1 -> audio.omamic.native.VoiceField.EQ_MID
-                        else -> audio.omamic.native.VoiceField.EQ_HIGH
-                    }
-            }
-        val pending = (_view.value.voicePending.map { nativeVoiceField(it) } + field).distinct()
+        val pending = (currentView.voicePending + voiceFieldOf(edit)).distinct()
         val rebased = voiceRebase(routes.voice, applied, pending)
-        _view.value =
-            _view.value.copy(
-                voiceDraft = toInternalDraft(rebased.draft),
-                voicePending = rebased.pending.map { internalVoiceField(it) },
-            )
-        val revision = routes.revision
-        val settings = voiceToSettings(rebased.draft)
-        scope.launch { engineCommand("setVoice") { it.setVoice(revision, settings) } }
+        _view.value = currentView.copy(voiceDraft = rebased.draft, voicePending = rebased.pending)
+        active.applyVoice(voiceToSettings(rebased.draft))
     }
 
     fun edit(settings: Settings) {
+        userEditedSettings = true
         _view.value = _view.value.copy(settings = settings)
-        scope.launch { withContext(Dispatchers.IO) { preferences.write(settings.source, settings.playbackGain, settings.reconnect, null) } }
+        persistPreferences(settings)
+    }
+
+    private fun persist(block: suspend () -> Unit) {
+        pendingPersists++
+        persistIdle.value = false
+        scope.launch {
+            try {
+                prefsMutex.withLock { withContext(engineDispatcher) { runCatching { block() } } }
+            } finally {
+                pendingPersists--
+                if (pendingPersists == 0) persistIdle.value = true
+            }
+        }
+    }
+
+    internal val persistenceIdle: Boolean
+        get() = persistIdle.value
+
+    private fun persistPreferences(settings: Settings) {
+        persist { preferences.writeSettings(settings.source, settings.playbackGain) }
     }
 
     fun applyGains() {
-        val settings = _view.value.settings
-        // Coalesce slider storms: cancel the queued gains RPC so only the
-        // latest settings are sent instead of N serialized applySettings.
-        pendingGainsJob?.cancel()
-        // Routed exactly like authorize(): a speaker-duplex gain drag must
-        // keep VOICE_RECOGNITION (6) instead of reverting to Auto/unprocessed.
-        pendingGainsJob = scope.launch { engineCommand("applySettings") { it.applySettings(routed(settings)) } }
+        userEditedSettings = true
+        headphonesConnected = headphonesPresent()
+        val requested = _view.value.settings
+        val routedSettings = routed(requested)
+        if (!requested.mic && !requested.playback) {
+            engine?.stop()
+            lastSent = requested
+            service?.teardownForeground()
+            persistPreferences(requested)
+            return
+        }
+        val active = lastSent?.let { it.mic || it.playback } == true
+        if (!active) {
+            persistPreferences(requested)
+            return
+        }
+        val previous = lastSent
+        if (
+            previous != null &&
+                !changesAudioPath(toAudioSettings(previous), toAudioSettings(routedSettings))
+        ) {
+            engine?.setPlaybackGain(routedSettings.playbackGain)
+            lastSent = previous.copy(playbackGain = routedSettings.playbackGain)
+        } else {
+            engine?.start(toAudioSettings(routedSettings))
+            lastSent = routedSettings
+        }
+        persistPreferences(requested)
     }
 
     fun stop() {
+        startToken++
+        pendingStart = null
         val current = _view.value.settings
         val stopped = current.copy(mic = false, playback = false, muted = false)
         _view.value = _view.value.copy(settings = stopped)
-        // Runs on the process scope: a notification STOP must work even when
-        // the Activity is gone and the ViewModel is already cleared.
-        scope.launch {
-            // Preempt any in-flight Connect/Set before queueing behind
-            // commandMutex; cancel() is a non-blocking atomic + notify.
-            engine?.cancel()
-            pendingGainsJob?.cancel()
-            engineCommand("stop") { it.applySettings(stopped) }
-            // applyStatus tears the service down on the confirmed inactive
-            // edge; this backstop covers an engine that never answered.
-            if (confirmedAudioActive) {
-                confirmedAudioActive = false
-                service?.releaseLocks()
-                service?.stopIfForeground()
-            }
-            syncDiscovery()
-        }
+        lastSent = null
+        engine?.stop()
+        service?.teardownForeground()
+        syncDiscovery()
     }
 
-    /**
-     * The service's two-second fallback: a hung engine RPC must never leave a
-     * ghost microphone after the notification was dismissed.
-     */
-    fun forceStopEngine() {
-        scope.launch { forceStopEngineSuspend() }
-    }
-
-    /**
-     * Awaitable forced stop for the service fallback: cancel() preempts any
-     * in-flight RPC, then the stop RPC runs on IO under a timeout so a hung
-     * engine cannot block the caller forever. Returns only after the attempt
-     * finishes or times out.
-     */
-    suspend fun forceStopEngineSuspend() {
-        engine?.cancel()
-        val stopped = _view.value.settings.copy(mic = false, playback = false, muted = false)
-        withTimeoutOrNull(1_500) {
-            withContext(Dispatchers.IO) {
-                commandMutex.withLock {
-                    runCatching { engine?.applySettings(stopped) }
-                        .onFailure { Log.w("OmamicVM", "forced stop failed", it) }
-                }
-            }
-        }
-        confirmedAudioActive = false
+    private fun beginServiceStart(next: Settings) {
+        val token = ++startToken
+        val routedNext = routed(next)
+        pendingStart =
+            PendingStart(
+                token = token,
+                requested = next,
+                routed = routedNext,
+                previousUiSettings = _view.value.settings,
+            )
+        serviceStart(routedNext, token)
     }
 
     fun authorize(settings: Settings?) {
+        userEditedSettings = true
         val next = (settings ?: _view.value.settings).copy(rawSupported = rawCaptureSupported)
+        if (engine == null) {
+            if (_view.value.message == null) {
+                _view.value =
+                    _view.value.copy(
+                        message = UiText(R.string.identity_unavailable),
+                        messageKind = NoteKind.ERROR_TEXT,
+                    )
+            }
+            return
+        }
+        headphonesConnected = headphonesPresent()
         // Never start the foreground service with both directions off:
         // startForegroundService would fail promotion and crash on Android 12+.
         if (!next.mic && !next.playback) {
@@ -658,273 +909,107 @@ class SessionController(private val app: Application) {
             applyGains()
             return
         }
-        _view.value = _view.value.copy(settings = next)
-        val effective = routed(next)
-        scope.launch { engineCommand("authorize") { it.applySettings(effective) } }
-        // Pre-validate before startForegroundService: never start a service
-        // that cannot promote (mic without RECORD_AUDIO would be rejected).
-        if (next.mic &&
-            app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
-                android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            Log.w("OmamicVM", "authorize blocked: RECORD_AUDIO not granted")
+        var askNotifications = false
+        val needed = buildList {
+            if (
+                next.mic &&
+                    app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                        PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (
+                Build.VERSION.SDK_INT >= 33 &&
+                    !askedNotificationsOnce &&
+                    app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                        PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                askNotifications = true
+            }
+        }
+        if (askNotifications) askedNotificationsOnce = true
+        if (needed.isNotEmpty()) {
+            val requested =
+                (if (next.mic) listOf(Manifest.permission.RECORD_AUDIO) else emptyList()) + needed
+            PermissionGate.request(app, requested.distinct()) { results ->
+                if (!next.mic || results[Manifest.permission.RECORD_AUDIO] == true) {
+                    beginServiceStart(next)
+                } else {
+                    _view.value =
+                        _view.value.copy(
+                            settings = _view.value.settings.copy(mic = false),
+                            message = UiText(R.string.message_permission_denied),
+                            messageKind = NoteKind.PERMISSION_DENIED,
+                        )
+                }
+            }
             return
         }
-        // start service
-        serviceStart(effective)
+        beginServiceStart(next)
     }
 
     fun forget() {
         val selected = _view.value.selected ?: return
-        val stored = storedIdentity ?: return
-        val wasActive = confirmedAudioActive
-        _view.value = _view.value.copy(selected = null, paired = false, desktop = null, settings = _view.value.settings.copy(mic = false, playback = false))
+        val activeEngine = engine
+        activeEngine?.forgetDesktop(selected)
+        val current = _view.value.settings
+        val active =
+            current.mic ||
+                current.playback ||
+                _view.value.microphoneRunning ||
+                _view.value.listeningRunning ||
+                lastSent?.let { it.mic || it.playback } == true
+        startToken++
+        pendingStart = null
+        _view.value =
+            _view.value.copy(
+                settings = current.copy(mic = false, playback = false, muted = false),
+                pairingComputer = null,
+                voiceDraft = null,
+                voicePending = emptyList(),
+                usb = UsbView(),
+                link = Link.NONE,
+            )
+        lastSent = null
+        if (active) activeEngine?.stop()
+        service?.teardownForeground()
         syncDiscovery()
-        scope.launch {
-            try {
-                withContext(engineDispatcher) {
-                    val updated = registryForget(stored, selected)
-                    runCatching { identityStore.writeRaw(updated) }
-                        .onFailure { Log.w("OmamicVM", "identity persist failed", it) }
-                    storedIdentity = updated
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w("OmamicVM", "forget registry failed", e)
-            }
-            // Forgetting the selected computer destroys its engine: the pin
-            // is gone, so the cached engine must never be reused.
-            engineLock.withLock { shutdownEngineLocked() }
-            confirmedAudioActive = false
-            if (wasActive) service?.stopIfForeground()
-        }
     }
 
     fun refreshReadings() {
+        val active = engine ?: return
         scope.launch {
-            val e = engine ?: return@launch
-            try {
-                val update = withContext(engineDispatcher) { e.status() }
-                applyStatus(update)
-            } catch (ex: CancellationException) {
-                throw ex
-            } catch (ex: Exception) {
-                Log.w("OmamicVM", "refreshReadings failed", ex)
+            val snapshot =
+                withContext(engineDispatcher) { runCatching { active.snapshot() }.getOrNull() }
+                    ?: return@launch
+            if (snapshot.version >= _view.value.version) {
+                project(snapshot, telemetryOnly = snapshot.version == _view.value.version)
             }
         }
     }
 
-    // Non-blocking atomic read in the core; safe to call on any thread.
-    fun microphoneLevel(): Float? = engine?.microphoneLevel()
+    fun microphoneLevel(): Float? =
+        engine?.let { active -> runCatching { active.microphoneLevel() }.getOrNull() }
 
-    // Construction is serialized and runs on IO: concurrent callers (pairing
-    // acceptance, UI taps) must not build two Engines and drop-join one on Main.
-    // The selected computer's fingerprint is re-read from the registry on
-    // every call: switching computers recreates the engine instead of reusing
-    // the first pin forever (which failed with IdentityChanged).
-    private suspend fun ensureEngine(): Engine? = engineLock.withLock {
-        val stored = storedIdentity ?: return@withLock engine
-        val fingerprint =
-            withContext(engineDispatcher) {
-                runCatching { registrySelected(stored) }.getOrNull()
-            }
-        if (engine != null && fingerprint == engineFingerprint) {
-            engine
-        } else {
-            val identity =
-                withContext(engineDispatcher) {
-                    runCatching { registryPhone(stored) }.getOrNull()
-                } ?: return@withLock engine
-            recreateEngineLocked(identity, fingerprint)
-        }
-    }
-
-    // Caller must hold engineLock. Replaces the cached engine when the
-    // selected computer changed, so a switch never reuses the old pin.
-    // `fingerprint` is null only before any computer is paired/selected.
-    private suspend fun recreateEngineLocked(identity: Identity, fingerprint: String?): Engine? {
-        if (engine != null && engineFingerprint != fingerprint) {
-            shutdownEngineLocked()
-        }
-        return engine ?: withContext(engineDispatcher) {
-            val created =
-                try {
-                    Engine(identity)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("OmamicVM", "engine create failed", e)
-                    return@withContext null
-                }
-            engine = created
-            engineFingerprint = fingerprint
-            statusLoopJob = statusLoop(created)
-            created
-        }
-    }
-
-    // Caller must hold engineLock. Cancels the status loop, shuts the old
-    // engine down on IO (shutdown joins its worker thread), and resets the
-    // monotonic guard for the next engine's fresh version sequence.
-    private suspend fun shutdownEngineLocked() {
-        statusLoopJob?.cancel()
-        statusLoopJob = null
-        val old = engine
-        engine = null
-        engineFingerprint = null
-        lastAppliedVersion = 0uL
-        if (old != null) {
-            withContext(engineDispatcher) {
-                runCatching { old.shutdown() }
-                    .onFailure { Log.w("OmamicVM", "engine shutdown failed", it) }
-                runCatching { old.close() }
-            }
-        }
-    }
-
-    // Every Engine RPC goes through here so it runs on IO and failures are
-    // logged and resynced instead of silently diverging optimistic UI state.
-    private suspend fun engineCommand(op: String, call: suspend (Engine) -> StatusUpdate) {
-        val active = ensureEngine() ?: return
-        try {
-            // Serialize every blocking RPC: one in flight at a time, and
-            // applyStatus inside the lock so updates cannot land out of order.
-            commandMutex.withLock {
-                val update = withContext(engineDispatcher) { call(active) }
-                applyStatus(update)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w("OmamicVM", op + " failed", e)
-            refreshStatusAfterFailure(active)
-        }
-    }
-
-    private suspend fun refreshStatusAfterFailure(active: Engine) {
-        try {
-            val update = withContext(engineDispatcher) { active.status() }
-            applyStatus(update)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w("OmamicVM", "status refresh failed", e)
-        }
-    }
-
-    private fun serviceStart(settings: Settings) {
-        val intent = Intent(app, SessionService::class.java).setAction(SessionService.START).putExtra("settings", settings.toBundle())
-        if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent) else app.startService(intent)
-    }
-
-    internal fun applyStatus(update: StatusUpdate) {
-        // Monotonic guard: a late statusLoop tick must never resurrect state
-        // that a newer reply already superseded (e.g. a stopped mic).
-        if (update.version <= lastAppliedVersion) return
-        lastAppliedVersion = update.version
-        val status = update.status
-        // The engine reports raw_supported=false; the device knows better.
-        // Auto (0) stays Auto in the UI even when the engine resolved it to
-        // VOICE_RECOGNITION for speaker duplex.
-        val desired =
-            status.desired.copy(
-                rawSupported = rawCaptureSupported,
-                source = if (_view.value.settings.source == 0) 0 else status.desired.source,
-            )
-        val connected = status.state == SessionState.AUTHENTICATED || status.state == SessionState.STREAMING
-        val inUse = connected && status.owner?.trim()?.isNotEmpty() == true && !status.owned
-        _view.value = _view.value.copy(
-            settings = desired,
-            status = status,
-            state = status.state,
-            connected = connected,
-            pending = false,
-            audioPending = false,
-            error = status.error,
-            microphoneError = status.microphone.error,
-            listeningError = status.listening.error,
-            microphoneRunning = status.microphone.running,
-            listeningRunning = status.listening.running,
-            revoked = status.revoked,
-            reconnectAllowed = status.reconnectAllowed,
-            inUse = inUse,
-            owner = status.owner,
-            generation = status.ownershipGeneration ?: 0uL,
-            owned = status.owned,
-            endpoint = status.connectedEndpoint?.toString(),
-        )
-        status.desktopRoutes?.let { routes ->
-            val current =
-                _view.value.voiceDraft?.let { toNativeDraft(it) } ?: voiceFromSettings(routes.voice)
-            val dirty = _view.value.voicePending.map { nativeVoiceField(it) }
-            val rebased = voiceRebase(routes.voice, current, dirty)
-            _view.value =
-                _view.value.copy(
-                    voiceDraft = toInternalDraft(rebased.draft),
-                    voicePending = rebased.pending.map { internalVoiceField(it) },
-                )
-        }
-        // Confirmed engine state drives locks/service teardown — never the
-        // optimistic UI settings, which stop() mutates before the RPC lands.
-        val nowActive = desired.mic || desired.playback
-        val shouldHoldLocks =
-            status.microphone.running || status.listening.running || status.state == SessionState.RECONNECTING
-        if (shouldHoldLocks) {
-            service?.holdLocks()
-        } else {
-            service?.releaseLocks()
-        }
-        if (nowActive) {
-            service?.notify(status.state.toServiceState(), status.microphone.running, desired.muted, status.listening.running, _view.value.desktop ?: "")
-        } else if (confirmedAudioActive) {
-            // Confirmed active -> inactive edge (UI stop or engine stop):
-            // tear the foreground service down exactly once here.
-            service?.releaseLocks()
-            service?.stopIfForeground()
-        }
-        confirmedAudioActive = nowActive
-        syncDiscovery()
-    }
-
-    private fun statusLoop(engine: Engine): Job {
-        val job = scope.launch {
-            var seen = 0uL
-            var backoffMs = 250L
-            while (isActive) {
-                val update =
-                    try {
-                        withContext(engineDispatcher) { engine.changes(seen) }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Failure.EngineClosed) {
-                        Log.i("OmamicVM", "statusLoop exiting: engine closed")
-                        break
-                    } catch (e: Exception) {
-                        Log.e("OmamicVM", "statusLoop error", e)
-                        if (this@SessionController.engine !== engine) break
-                        delay(backoffMs)
-                        backoffMs = (backoffMs * 2).coerceAtMost(2000L)
-                        continue
-                    }
-                backoffMs = 250L
-                seen = update.version
-                applyStatus(update)
-            }
-        }
-        return job
-    }
-
-    private suspend fun onPermissionOutcome(granted: Boolean, localNetwork: Boolean) {
-        // Simplified: permission results are reflected by service/engine calls.
+    private fun serviceStart(settings: Settings, token: Long) {
+        val intent =
+            Intent(app, SessionService::class.java)
+                .setAction(SessionService.START)
+                .putExtra("settings", settings.toBundle())
+                .putExtra(SessionService.EXTRA_START_TOKEN, token)
+        if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent)
+        else app.startService(intent)
     }
 
     private fun currentSubnets(): List<Subnet> =
         UsbRoutes.subnets().map { Subnet(it.address.toUInt(), it.prefixLength.toUByte()) }
 
     /** USB tether addresses win over Wi-Fi, so a cable move costs no reconnect. */
-    private fun preferred(endpoints: List<String>, subnets: List<Subnet> = currentSubnets()): List<String> =
-        preferEndpoints(endpoints.distinct(), subnets)
+    private fun preferred(
+        endpoints: List<String>,
+        subnets: List<Subnet> = currentSubnets(),
+    ): List<String> = preferEndpoints(endpoints.distinct(), subnets)
 
     private fun onDiscoveryResults(nearby: List<NearbyComputer>) {
         val subnets = currentSubnets()
@@ -939,26 +1024,42 @@ class SessionController(private val app: Application) {
                     it.version,
                 )
             }
+        val current = _view.value
+        val compatible = computers.filter { it.compatible() }
+        val incompatible = computers.filterNot { it.compatible() }
         _view.value =
-            _view.value.copy(
-                nearby = computers,
-                incompatible = computers.filter { !it.compatible() },
-                discovering = false,
-            )
-        syncDiscovery()
+            current.copy(nearby = compatible, incompatible = incompatible, discovering = false)
+        val saved = current.saved.map { it.fingerprint }.toSet()
+        for (computer in compatible) {
+            if (computer.fingerprint in saved) {
+                val best = preferred(computer.endpoints + computer.endpoint, subnets).firstOrNull()
+                if (best != null) engine?.discoveryAdvert(computer.fingerprint, best)
+            }
+        }
+        if (visible) {
+            syncDiscovery()
+        } else {
+            val selected = _view.value.selected != null
+            val state = _view.value.state
+            if (reconnectDiscoveryWanted(false, selected, state)) reconnectDiscovery.start()
+            else reconnectDiscovery.stop()
+        }
     }
 
     /**
-     * Single writer for both discoveries (and their multicast locks).
-     * Backgrounded and not reconnecting: both stop, releasing
-     * `omamic-nsd` immediately. While visible, screens discovery is left
-     * alone once a computer is chosen so explicit user scans survive;
-     * [syncDiscovery] only starts it before a choice and stops it in
-     * the background.
+     * Single writer for both discoveries (and their multicast locks). Backgrounded and not
+     * reconnecting: both stop, releasing `omamic-nsd` immediately. While visible, screens discovery
+     * is left alone once a computer is chosen so explicit user scans survive.
      */
     private fun syncDiscovery() {
+        if (!hasLocalNetworkPermission()) {
+            screensDiscovery.stop()
+            reconnectDiscovery.stop()
+            if (_view.value.discovering) _view.value = _view.value.copy(discovering = false)
+            return
+        }
         val selected = _view.value.selected != null
-        val state = _view.value.status?.state
+        val state = _view.value.state
         if (screensDiscoveryWanted(visible, selected)) {
             screensDiscovery.start()
         } else if (!visible) {
@@ -973,73 +1074,67 @@ class SessionController(private val app: Application) {
     }
 
     private fun onDiscovered(fingerprint: String, endpoint: String) {
-        if (fingerprint != _view.value.selected) return
-        val known =
-            _view.value.nearby
-                .filter { it.fingerprint == fingerprint }
-                .flatMap { it.endpoints }
-        val best = preferred(known + endpoint).firstOrNull() ?: endpoint
-        scope.launch {
-            rememberEndpoint(fingerprint, best)
-            if (_view.value.selected != fingerprint) return@launch
-            if (_view.value.endpoint == best && _view.value.state != SessionState.RECONNECTING) {
-                return@launch
-            }
-            // No engine means no session to hand over; the saved address is enough.
-            if (engine == null) return@launch
-            engineCommand("address") { it.address(best) }
-        }
+        val active = engine ?: return
+        val current = _view.value
+        if (fingerprint != current.selected) return
+        val known = current.nearby.filter { it.fingerprint == fingerprint }.flatMap { it.endpoints }
+        val subnets = currentSubnets()
+        val best = preferred(listOf(endpoint) + known, subnets).firstOrNull() ?: endpoint
+        _view.value =
+            current.copy(
+                usb = UsbView(subnets, UsbEndpoint(fingerprint, best)),
+                link = classifyLink(subnets, best),
+            )
+        active.discoveryAdvert(fingerprint, best)
     }
 
-    /** Keeps the saved card's address in step with DHCP and USB tethering. */
-    private suspend fun rememberEndpoint(fingerprint: String, endpoint: String) {
-        val stored = storedIdentity ?: return
-        val updated =
-            withContext(engineDispatcher) {
-                runCatching { registryUpdateAddress(stored, fingerprint, endpoint) }
-                    .onFailure { Log.w("OmamicVM", "endpoint update failed", it) }
-                    .getOrNull()
-            } ?: return
-        storedIdentity = updated
-        withContext(Dispatchers.IO) {
-            runCatching { identityStore.writeRaw(updated) }
-                .onFailure { Log.w("OmamicVM", "identity persist failed", it) }
-        }
-    }
-
-    private fun reconnect_if_idle(): Boolean {
-        if (_view.value.selected == null || _view.value.error != null) return false
-        if (_view.value.status?.state != SessionState.IDLE) return false
+    private fun reconnectIfIdle(): Boolean {
+        val current = _view.value
+        if (current.selected == null || current.error != null) return false
+        if (current.snapshot?.connection !is ConnectionView.Idle) return false
         connect()
         return true
     }
 
     private suspend fun usbLoop() {
         while (true) {
-            followUsb()
+            try {
+                followUsb()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("OmamicVM", "USB discovery check failed", e)
+            }
             usbChecks.receive()
             delay(1000)
         }
     }
 
-    private fun followUsb() {
-        val fingerprint = _view.value.selected ?: return
+    private suspend fun followUsb() {
+        val current = withContext(mainDispatcher) { _view.value }
+        val fingerprint = current.selected ?: return
         val interfaces = runCatching { UsbRoutes.interfaces() }.getOrDefault(emptyList())
         if (interfaces.isEmpty()) return
         val subnets = UsbRoutes.subnets()
-        val known = _view.value.nearby.firstOrNull { it.fingerprint == fingerprint }?.endpoints.orEmpty()
+        val known =
+            current.nearby.firstOrNull { it.fingerprint == fingerprint }?.endpoints.orEmpty()
         // NSD already found a USB address; nothing to ask the tether directly.
         if (known.any { endpoint -> subnets.any { it.contains(endpoint) } }) return
         val resolved = UsbMdns.resolve(fingerprint, defaultPort().toInt(), interfaces) ?: return
-        onDiscovered(fingerprint, resolved)
+        withContext(mainDispatcher) { onDiscovered(fingerprint, resolved) }
     }
 
-    private fun checkUsb() { usbChecks.trySend(Unit) }
+    private fun checkUsb() {
+        usbChecks.trySend(Unit)
+    }
 }
 
-private fun SessionState.toServiceState(): ServiceState = when (this) {
-    SessionState.IDLE -> ServiceState.IDLE
-    SessionState.AUTHENTICATED -> ServiceState.CONNECTED
-    SessionState.STREAMING -> ServiceState.STREAMING
-    SessionState.RECONNECTING -> ServiceState.RECONNECTING
-}
+private fun PhoneStateSnapshot.toServiceState(): ServiceState =
+    when {
+        connection is ConnectionView.Reconnecting -> ServiceState.RECONNECTING
+        connection is ConnectionView.Connected &&
+            (mic == DirectionView.RUNNING || playback == DirectionView.RUNNING) ->
+            ServiceState.STREAMING
+        connection is ConnectionView.Connected -> ServiceState.CONNECTED
+        else -> ServiceState.IDLE
+    }

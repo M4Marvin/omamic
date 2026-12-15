@@ -18,45 +18,57 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.util.Log
 import android.os.PowerManager
+import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
-import audio.omamic.native.Settings
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 
 /**
  * The foreground shell: the notification, the wake and wifi locks and the audio-device watch. Every
- * decision comes from the core; the engine lives there too.
+ * decision comes from the core; the service is only a Main-thread OS actuator.
  */
 class SessionService : Service() {
-    private val controller get() = application.sessionController()
+    private var controllerOverride: SessionController? = null
+    private val controller
+        get() = controllerOverride ?: application.sessionController()
+
     private lateinit var audio: AudioManager
     private lateinit var wake: PowerManager.WakeLock
     // Wi-Fi power save delivers incoming audio in ~100 ms beacon bursts.
     private lateinit var wifiLocks: List<WifiManager.WifiLock>
     private var foreground = false
+    private var destroying = false
+    private var lastNotification: Notification? = null
+    private var lastTypes: Int = 0
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var stopGeneration: Long = 0
-    private var stopFallback: Runnable? = null
-    private var foregroundTypes = 0
     private var desktop = ""
 
     private val devices =
         object : AudioDeviceCallback() {
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-                controller.onAudioDevicesChanged()
+                audioDevicesChanged()
             }
 
             override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
-                controller.onAudioDevicesChanged()
+                audioDevicesChanged()
             }
         }
+
+    private fun audioDevicesChanged() {
+        if (!foreground) return
+        controller.onAudioDevicesChanged()
+    }
+
+    internal fun attachControllerForTest(controller: SessionController) {
+        controllerOverride = controller
+    }
+
+    internal val foregroundActive: Boolean
+        get() = foreground
+
+    internal fun locksHeld(): Boolean =
+        (::wake.isInitialized && wake.isHeld) ||
+            (::wifiLocks.isInitialized && wifiLocks.any { it.isHeld })
 
     override fun onCreate() {
         super.onCreate()
@@ -101,78 +113,54 @@ class SessionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.d(TAG, "onStartCommand action=${intent?.action} gen=$stopGeneration startId=$startId")
+        Log.d(TAG, "onStartCommand action=${intent?.action} startId=$startId")
         when (intent?.action) {
             START -> {
-                // A new start supersedes any pending stop fallback.
-                stopGeneration++
-                cancelStopFallback()
-                try {
-                    val settings =
-                        settingsFrom(intent.getBundleExtra("settings") ?: error("Missing settings"))
-                    // Only the visible screens issue START. No boot receiver,
-                    // sticky restart, remote command, or notification can enable mic.
-                    require(settings.mic || settings.playback)
-                    if (settings.mic)
-                        require(
-                            checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                                PackageManager.PERMISSION_GRANTED
-                        )
-                    promote(settings)
-                    controller.onServiceStarted(settings)
-                } catch (e: Exception) {
-                    val settings =
-                        intent.getBundleExtra("settings")?.let {
-                            runCatching { settingsFrom(it) }.getOrNull()
-                        }
-                    controller.onServiceStartedFailed(settings ?: Settings())
-                    // startForegroundService set fgRequired: stopSelf() alone
-                    // crashes in bringDownServiceLocked. Satisfy the contract
-                    // with a minimal fallback promotion first, then tear down.
-                    if (!foreground) {
-                        runCatching {
-                            startForeground(
-                                NOTIFICATION,
-                                notification(
-                                    getString(R.string.notification_idle),
-                                    R.string.diagnostics_off,
-                                    R.string.diagnostics_off,
-                                ),
-                            )
-                        }
-                        removeForeground()
-                        stopSelf()
+                val token = intent.getLongExtra(EXTRA_START_TOKEN, -1L)
+                val settings =
+                    intent.getBundleExtra("settings")?.let {
+                        runCatching { settingsFrom(it) }.getOrNull()
                     }
+                val wasForeground = foreground
+                if (!controller.acceptsServiceStart(token)) {
+                    if (wasForeground) {
+                        satisfyExistingForegroundContract()
+                        return START_NOT_STICKY
+                    }
+                    satisfyFreshStartContractSafely()
+                    return START_NOT_STICKY
                 }
+                if (
+                    settings == null ||
+                        !(settings.mic || settings.playback) ||
+                        (settings.mic && !hasRecordAudio())
+                ) {
+                    controller.onServiceStartedFailed(token, keepExisting = wasForeground)
+                    if (wasForeground) {
+                        satisfyExistingForegroundContract()
+                        return START_NOT_STICKY
+                    }
+                    satisfyFreshStartContractSafely()
+                    return START_NOT_STICKY
+                }
+                if (!promote(settings)) {
+                    controller.onServiceStartedFailed(token, keepExisting = wasForeground)
+                    if (wasForeground) {
+                        satisfyExistingForegroundContract()
+                        return START_NOT_STICKY
+                    }
+                    satisfyFreshStartContractSafely()
+                    return START_NOT_STICKY
+                }
+                foreground = true
+                holdLocks()
+                controller.onServiceStarted(token, settings)
             }
             MUTE -> controller.onServiceMute()
             STOP -> {
                 // The controller runs on a process scope, so this works even
                 // after the Activity was swiped away.
                 controller.stop()
-                notify(ServiceState.IDLE, false, false, false, desktop)
-                // Remove any previously scheduled fallback first: a double
-                // STOP must never orphan a runnable that fires early.
-                stopFallback?.let { mainHandler.removeCallbacks(it) }
-                stopFallback = null
-                stopGeneration++
-                val gen = stopGeneration
-                stopFallback = Runnable {
-                        Log.d(TAG, "stop fallback firing gen=$gen current=$stopGeneration")
-                        if (stopGeneration != gen) return@Runnable
-                        // A hung RPC must never leave a ghost microphone.
-                        // Await the forced stop, and only tear down after it
-                        // returns (serviceScope is Main.immediate, so the
-                        // generation check below still runs on Main).
-                        serviceScope.launch {
-                            controller.forceStopEngineSuspend()
-                            if (stopGeneration != gen) return@launch
-                            Log.d(TAG, "stop fallback tearing down gen=$gen")
-                            releaseLocks()
-                            removeForeground()
-                            stopSelf()
-                        }
-                    }.also { mainHandler.postDelayed(it, 2000) }
             }
         }
         return START_NOT_STICKY
@@ -181,51 +169,133 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        Log.d(TAG, "onDestroy gen=$stopGeneration")
-        cancelStopFallback()
-        serviceScope.cancel()
-        audio.unregisterAudioDeviceCallback(devices)
+        destroying = true
+        val wasActive = foreground
+        if (wasActive) {
+            controller.stop()
+        }
+        notificationManager()?.cancel(NOTIFICATION)
+        unregisterAudioDeviceCallback()
         releaseLocks()
+        foreground = false
+        lastNotification = null
         controller.detachServiceIf(this)
+        controllerOverride = null
         super.onDestroy()
     }
 
-    private fun cancelStopFallback() {
-        stopFallback?.let { mainHandler.removeCallbacks(it) }
-        stopFallback = null
+    private fun unregisterAudioDeviceCallback() {
+        if (::audio.isInitialized) runCatching { audio.unregisterAudioDeviceCallback(devices) }
     }
+
+    private fun hasRecordAudio(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     @RequiresApi(29)
     private fun serviceTypes(s: Settings): Int =
-        (if (s.mic && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        (if (s.mic && hasRecordAudio() && Build.VERSION.SDK_INT >= 30)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         else 0) or (if (s.playback) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
 
     /** Brings the service to the foreground with the settings' types. */
-    fun promote(s: Settings) {
+    fun promote(s: Settings): Boolean {
         val types = if (Build.VERSION.SDK_INT >= 29) serviceTypes(s) else 0
-        // Android 14+ checks microphone while-in-use permissions here.
-        if (Build.VERSION.SDK_INT >= 29 && types != 0)
-            startForeground(
-                NOTIFICATION,
-                notification(
-                    getString(R.string.notification_connecting),
-                    if (s.mic && !s.muted) R.string.diagnostics_on else R.string.diagnostics_off,
-                    if (s.playback) R.string.diagnostics_on else R.string.diagnostics_off,
-                ),
-                types,
+        val microphone =
+            when {
+                s.mic && s.muted -> R.string.diagnostics_muted
+                s.mic -> R.string.diagnostics_on
+                else -> R.string.diagnostics_off
+            }
+        val n =
+            notification(
+                getString(R.string.notification_connecting),
+                microphone,
+                if (s.playback) R.string.diagnostics_on else R.string.diagnostics_off,
             )
-        else
-            startForeground(
-                NOTIFICATION,
-                notification(
-                    getString(R.string.notification_connecting),
-                    if (s.mic && !s.muted) R.string.diagnostics_on else R.string.diagnostics_off,
-                    if (s.playback) R.string.diagnostics_on else R.string.diagnostics_off,
-                ),
-            )
-        foreground = true
-        foregroundTypes = types
+        return try {
+            // Android 14+ checks microphone while-in-use permissions here.
+            if (Build.VERSION.SDK_INT >= 29 && types != 0) startForeground(NOTIFICATION, n, types)
+            else startForeground(NOTIFICATION, n)
+            lastNotification = n
+            lastTypes = types
+            true
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startForeground denied types=$types", e)
+            false
+        }
     }
+
+    /**
+     * Re-posts the existing session notification so a rejected second START still satisfies the
+     * contract.
+     */
+    private fun satisfyExistingForegroundContract() {
+        val n =
+            lastNotification
+                ?: notification(
+                    getString(R.string.notification_idle),
+                    R.string.diagnostics_off,
+                    R.string.diagnostics_off,
+                )
+        runCatching {
+                if (Build.VERSION.SDK_INT >= 29 && lastTypes != 0)
+                    startForeground(NOTIFICATION, n, lastTypes)
+                else startForeground(NOTIFICATION, n)
+            }
+            .onFailure { Log.w(TAG, "existing foreground contract re-post failed", it) }
+    }
+
+    /**
+     * startForegroundService set fgRequired: a fresh START that cannot promote still has to satisfy
+     * the contract with a permission-safe notification. Only a satisfied contract may tear the
+     * service down.
+     */
+    private fun satisfyFreshStartContractSafely() {
+        val n =
+            notification(
+                getString(R.string.notification_idle),
+                R.string.diagnostics_off,
+                R.string.diagnostics_off,
+            )
+        val satisfied =
+            try {
+                if (Build.VERSION.SDK_INT >= 29)
+                    startForeground(
+                        NOTIFICATION,
+                        n,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    )
+                else startForeground(NOTIFICATION, n)
+                true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "fallback startForeground denied", e)
+                false
+            }
+        if (!satisfied) {
+            releaseLocks()
+            foreground = false
+            stopSelf()
+            return
+        }
+        foreground = true
+        teardownForeground()
+    }
+
+    /** Main-thread synchronous teardown: no delayed Runnables, no stuck Idle notification. */
+    internal fun teardownForeground() {
+        releaseLocks()
+        if (!destroying) {
+            removeForeground()
+            notificationManager()?.cancel(NOTIFICATION)
+            stopSelf()
+        } else {
+            foreground = false
+        }
+        lastNotification = null
+    }
+
+    private fun notificationManager(): NotificationManager? =
+        getSystemService(NotificationManager::class.java)
 
     /** Held for exactly as long as audio flows; releaseLocks() ends it. */
     @SuppressLint("WakelockTimeout")
@@ -235,16 +305,8 @@ class SessionService : Service() {
     }
 
     fun releaseLocks() {
-        if (wake.isHeld) wake.release()
-        wifiLocks.forEach { if (it.isHeld) it.release() }
-    }
-
-    /** Engine-confirmed teardown: never stopSelf() a service that never promoted. */
-    internal fun stopIfForeground() {
-        if (foreground) {
-            removeForeground()
-            stopSelf()
-        }
+        if (::wake.isInitialized && wake.isHeld) wake.release()
+        if (::wifiLocks.isInitialized) wifiLocks.forEach { if (it.isHeld) it.release() }
     }
 
     @SuppressLint("ObsoleteSdkInt") // The foss flavor still runs on Android 6.
@@ -258,20 +320,22 @@ class SessionService : Service() {
     internal fun notify(
         state: ServiceState,
         microphoneRunning: Boolean,
+        micWanted: Boolean,
         muted: Boolean,
         listeningRunning: Boolean,
         desktop: String,
     ) {
+        if (!foreground) return
         this.desktop = desktop
         val microphone =
             when {
+                muted && (micWanted || microphoneRunning) -> R.string.diagnostics_muted
                 microphoneRunning -> R.string.diagnostics_on
-                muted -> R.string.diagnostics_muted
                 else -> R.string.diagnostics_off
             }
-        // The state leads the title; while the mic runs muted, Muted is the state.
+        // The state leads the title; while the mic is wanted muted, Muted is the state.
         val word =
-            if (state == ServiceState.STREAMING && microphoneRunning && muted)
+            if (muted && (micWanted || microphoneRunning) && !listeningRunning)
                 getString(R.string.notification_muted)
             else getString(stateText(state))
         val notification =
@@ -280,7 +344,7 @@ class SessionService : Service() {
                 microphone,
                 if (listeningRunning) R.string.diagnostics_on else R.string.diagnostics_off,
             )
-        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION, notification)
+        notificationManager()?.notify(NOTIFICATION, notification)
     }
 
     @StringRes
@@ -317,7 +381,12 @@ class SessionService : Service() {
         // The address reads as the machine's voice: monospace.
         val body =
             android.text.SpannableString(
-                getString(R.string.notification_text, desktop, getString(microphone), getString(listen))
+                getString(
+                    R.string.notification_text,
+                    desktop,
+                    getString(microphone),
+                    getString(listen),
+                )
             )
         if (desktop.isNotEmpty())
             body.setSpan(
@@ -326,40 +395,61 @@ class SessionService : Service() {
                 desktop.length,
                 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
-        return builder
-            .setSmallIcon(R.drawable.ic_stat_omamic)
-            .setColor(0xFFB4BEFE.toInt())
-            .setContentTitle(getString(R.string.notification_title, state))
-            .setContentText(body)
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .addAction(
-                Notification.Action.Builder(
-                        android.graphics.drawable.Icon.createWithResource(this@SessionService, R.drawable.ic_x),
-                        getString(R.string.notification_stop),
-                        action(STOP, 1),
-                    )
-                    .build()
-            )
-            .apply {
-                // Mute shows only while the microphone runs unmuted.
-                if (microphone == R.string.diagnostics_on)
-                    addAction(
-                        Notification.Action.Builder(
-                                android.graphics.drawable.Icon.createWithResource(this@SessionService, R.drawable.ic_mic),
-                                getString(R.string.notification_mute),
-                                action(MUTE, 2),
-                            )
-                            .build()
-                    )
-            }
-            .build()
+        val notification =
+            builder
+                .setSmallIcon(R.drawable.ic_stat_omamic)
+                .setColor(0xFFB4BEFE.toInt())
+                .setContentTitle(getString(R.string.notification_title, state))
+                .setContentText(body)
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .addAction(
+                    Notification.Action.Builder(
+                            android.graphics.drawable.Icon.createWithResource(
+                                this@SessionService,
+                                R.drawable.ic_x,
+                            ),
+                            getString(R.string.notification_stop),
+                            action(STOP, 1),
+                        )
+                        .build()
+                )
+                .apply {
+                    if (microphone == R.string.diagnostics_on)
+                        addAction(
+                            Notification.Action.Builder(
+                                    android.graphics.drawable.Icon.createWithResource(
+                                        this@SessionService,
+                                        R.drawable.ic_mic,
+                                    ),
+                                    getString(R.string.notification_mute),
+                                    action(MUTE, 2),
+                                )
+                                .build()
+                        )
+                    if (microphone == R.string.diagnostics_muted)
+                        addAction(
+                            Notification.Action.Builder(
+                                    android.graphics.drawable.Icon.createWithResource(
+                                        this@SessionService,
+                                        R.drawable.ic_mic,
+                                    ),
+                                    getString(R.string.notification_unmute),
+                                    action(MUTE, 2),
+                                )
+                                .build()
+                        )
+                }
+                .build()
+        lastNotification = notification
+        return notification
     }
 
     companion object {
         internal const val START = "audio.omamic.dx.START"
         internal const val STOP = "audio.omamic.dx.STOP"
+        internal const val EXTRA_START_TOKEN = "start_token"
         private const val MUTE = "audio.omamic.dx.MUTE"
         private const val CHANNEL = "session"
         private const val NOTIFICATION = 1

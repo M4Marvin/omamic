@@ -39,14 +39,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.Settings
 import kotlin.math.max
 import kotlinx.coroutines.delay
 
 /**
- * The centerpiece: the hero orb is the only primary mic control. Its state is the
- * interface — idle, live (pulsing with the input level), muted, or waiting for a
- * connection it cannot start.
+ * The centerpiece: the hero orb is the only primary mic control. Its state is the interface — idle,
+ * live (pulsing with the input level), muted, or waiting for a connection it cannot start.
  */
 @Composable
 internal fun MicHero(
@@ -70,15 +68,16 @@ internal fun MicHero(
     // A refused mic is a question answered, not one still in flight: show
     // the orb at rest and let the banner explain, instead of "Connecting…".
     val refused =
-        settings.mic && !running && !inUse &&
+        settings.mic &&
+            !running &&
+            !inUse &&
             (status.error(0)?.takeIf { it.kind != FailureKind.HIDDEN } != null)
     val pending = settings.mic && !running && !inUse && !refused
     val takeover = status.generation.takeIf { status.inUse }
     val waiting = !available
     var takeOver by remember { mutableStateOf(false) }
     Column(
-        Modifier.fillMaxWidth()
-            .then(if (waiting) Modifier.alpha(0.38f) else Modifier),
+        Modifier.fillMaxWidth().then(if (waiting) Modifier.alpha(0.38f) else Modifier),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -119,7 +118,16 @@ internal fun MicHero(
                         )
                     else if (state == OrbState.LIVE || state == OrbState.MUTED)
                         start(settings.copy(muted = !settings.muted))
-                    else start(settings.copy(mic = false, muted = false, input = 0, output = 0, takeover = null))
+                    else
+                        start(
+                            settings.copy(
+                                mic = false,
+                                muted = false,
+                                input = 0,
+                                output = 0,
+                                takeover = null,
+                            )
+                        )
                 }
             },
         )
@@ -128,7 +136,15 @@ internal fun MicHero(
         if (settings.mic && takeover == null && available) {
             TextButton(
                 onClick = {
-                    start(settings.copy(mic = false, muted = false, input = 0, output = 0, takeover = null))
+                    start(
+                        settings.copy(
+                            mic = false,
+                            muted = false,
+                            input = 0,
+                            output = 0,
+                            takeover = null,
+                        )
+                    )
                 },
                 modifier = Modifier.semantics { contentDescription = "Stop microphone" },
             ) {
@@ -338,9 +354,7 @@ private fun HeroOrb(
                         cap = StrokeCap.Round,
                         pathEffect =
                             if (state == OrbState.MUTED)
-                                PathEffect.dashPathEffect(
-                                    floatArrayOf(8.dp.toPx(), 6.dp.toPx())
-                                )
+                                PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 6.dp.toPx()))
                             else null,
                     ),
             )
@@ -380,7 +394,13 @@ private fun HeroOrb(
                 stroke.width,
                 StrokeCap.Round,
             )
-            drawLine(glyph, Offset(u(9f), v(22f)), Offset(u(15f), v(22f)), stroke.width, StrokeCap.Round)
+            drawLine(
+                glyph,
+                Offset(u(9f), v(22f)),
+                Offset(u(15f), v(22f)),
+                stroke.width,
+                StrokeCap.Round,
+            )
             if (state == OrbState.MUTED)
                 drawLine(
                     omamic.warning.copy(alpha = glyphAlpha),

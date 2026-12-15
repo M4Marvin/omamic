@@ -27,10 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.Settings
 import audio.omamic.native.VoiceEdit
 import kotlinx.coroutines.delay
 
@@ -165,10 +163,7 @@ internal fun SettingsScreen(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 border = BorderStroke(1.dp, LocalOmamicColors.current.border),
             ) {
-                Column(
-                    Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     sections.forEach { section ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
@@ -187,9 +182,11 @@ internal fun SettingsScreen(
                                     Text(
                                         value,
                                         Modifier.weight(1.4f),
-                                        style = OmamicMono.copy(
-                                            fontSize = MaterialTheme.typography.bodySmall.fontSize,
-                                        ),
+                                        style =
+                                            OmamicMono.copy(
+                                                fontSize =
+                                                    MaterialTheme.typography.bodySmall.fontSize
+                                            ),
                                         textAlign = TextAlign.End,
                                     )
                                 }

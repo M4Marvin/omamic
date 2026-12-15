@@ -2,10 +2,11 @@ package audio.omamic
 
 import audio.omamic.native.Code
 import audio.omamic.native.Failure
+import audio.omamic.native.PairOutcome
 
 /**
- * How a failure earns its place on the screen. The engine reports what happened; this decides
- * where it shows and what the person can do about it. Raw engine detail never reaches the UI.
+ * How a failure earns its place on the screen. The engine reports what happened; this decides where
+ * it shows and what the person can do about it. Raw engine detail never reaches the UI.
  */
 internal enum class FailureKind {
     /** Nothing to show: dismissed quietly. */
@@ -41,29 +42,57 @@ internal data class FailureSurface(
 )
 
 /**
- * Words and a place for the failures the native engine reports. `direction` is 0 for the
- * microphone and 1 for listening when the failure belongs to one of them; `host` is the
- * computer's name, so the words can name it.
+ * Words and a place for the failures the native engine reports. `direction` is 0 for the microphone
+ * and 1 for listening when the failure belongs to one of them; `host` is the computer's name, so
+ * the words can name it.
  */
-internal fun failureSurface(failure: Failure, direction: Int? = null, host: String? = null): FailureSurface {
+internal fun failureSurface(
+    failure: Failure,
+    direction: Int? = null,
+    host: String? = null,
+): FailureSurface {
     fun text(id: Int, vararg args: Any) = UiText(id, args.toList())
     fun hostText(id: Int) = UiText(id, listOfNotNull(host))
     return when (failure) {
         is Failure.Cancelled -> FailureSurface(text(R.string.failure_cancelled), FailureKind.HIDDEN)
         is Failure.ConnectTimeout ->
-            FailureSurface(hostText(R.string.failure_connect_timeout), FailureKind.BANNER, FailureAction.RETRY)
+            FailureSurface(
+                hostText(R.string.failure_connect_timeout),
+                FailureKind.BANNER,
+                FailureAction.RETRY,
+            )
         is Failure.ControlTimeout ->
-            FailureSurface(hostText(R.string.failure_control_timeout), FailureKind.BANNER, FailureAction.RETRY)
-        is Failure.AudioDiscontinuity ->
-            FailureSurface(text(R.string.failure_audio_discontinuity), FailureKind.TOAST)
-        is Failure.ConnectionLost ->
-            FailureSurface(hostText(R.string.failure_connection_lost), FailureKind.BANNER, FailureAction.RETRY_NOW)
+            FailureSurface(
+                hostText(R.string.failure_control_timeout),
+                FailureKind.BANNER,
+                FailureAction.RETRY,
+            )
+        is Failure.IdentityChanged ->
+            FailureSurface(
+                hostText(R.string.failure_identity_changed),
+                FailureKind.DIALOG,
+                FailureAction.REPAIR,
+            )
+        is Failure.ProtocolMismatch ->
+            FailureSurface(
+                text(R.string.failure_protocol_mismatch),
+                FailureKind.DIALOG,
+                FailureAction.DISMISS,
+            )
         is Failure.Revoked ->
-            FailureSurface(hostText(R.string.failure_revoked), FailureKind.DIALOG, FailureAction.UNPAIR)
+            FailureSurface(
+                hostText(R.string.failure_revoked),
+                FailureKind.DIALOG,
+                FailureAction.UNPAIR,
+            )
         is Failure.Moved ->
             FailureSurface(text(R.string.failure_moved), FailureKind.BANNER, FailureAction.RETRY)
-        is Failure.Refused ->
-            FailureSurface(hostText(R.string.failure_refused), FailureKind.BANNER, FailureAction.RETRY)
+        is Failure.InUse ->
+            FailureSurface(
+                hostText(R.string.failure_in_use),
+                FailureKind.BANNER,
+                FailureAction.TAKE_OVER,
+            )
         is Failure.ComputerRefused ->
             FailureSurface(
                 computerRefused(failure.reason, direction, host),
@@ -71,38 +100,88 @@ internal fun failureSurface(failure: Failure, direction: Int? = null, host: Stri
                 FailureAction.RETRY,
             )
         is Failure.UnexpectedReply ->
-            FailureSurface(hostText(R.string.failure_unexpected_reply), FailureKind.BANNER, FailureAction.RETRY)
-        is Failure.ProtocolMismatch ->
-            FailureSurface(text(R.string.failure_protocol_mismatch), FailureKind.DIALOG, FailureAction.DISMISS)
-        is Failure.IdentityChanged ->
-            FailureSurface(hostText(R.string.failure_identity_changed), FailureKind.DIALOG, FailureAction.REPAIR)
-        is Failure.InUse ->
-            FailureSurface(hostText(R.string.failure_in_use), FailureKind.BANNER, FailureAction.TAKE_OVER)
-        is Failure.OutputsChanged ->
-            FailureSurface(text(R.string.failure_outputs_changed), FailureKind.TOAST, FailureAction.SWITCH)
-        is Failure.NotConnected ->
-            FailureSurface(text(R.string.failure_not_connected), FailureKind.INLINE)
+            FailureSurface(
+                hostText(R.string.failure_unexpected_reply),
+                FailureKind.BANNER,
+                FailureAction.RETRY,
+            )
+        is Failure.NoDesktopSelected ->
+            FailureSurface(text(R.string.failure_no_desktop_selected), FailureKind.INLINE)
         is Failure.AudioUnavailable ->
-            FailureSurface(text(R.string.failure_audio_unavailable), FailureKind.BANNER, FailureAction.RETRY)
-        is Failure.AudioDeviceDisconnected ->
+            FailureSurface(
+                text(R.string.failure_audio_unavailable),
+                FailureKind.BANNER,
+                FailureAction.RETRY,
+            )
+        is Failure.AudioFault ->
             FailureSurface(text(R.string.failure_audio_device_disconnected), FailureKind.TOAST)
-        is Failure.RouteDisconnected ->
-            FailureSurface(text(R.string.failure_route_disconnected), FailureKind.BANNER, FailureAction.RETRY)
-        is Failure.PairingUnavailable ->
-            FailureSurface(hostText(R.string.failure_pairing_unavailable), FailureKind.INLINE)
-        is Failure.PairingDeclined ->
-            FailureSurface(hostText(R.string.failure_pairing_declined), FailureKind.INLINE, FailureAction.TRY_AGAIN)
-        is Failure.PairingFull ->
-            FailureSurface(hostText(R.string.failure_pairing_full), FailureKind.INLINE)
-        is Failure.PromptUnavailable ->
-            FailureSurface(text(R.string.failure_prompt_unavailable), FailureKind.INLINE, FailureAction.RETRY)
+        is Failure.PairingRejected ->
+            FailureSurface(
+                hostText(R.string.failure_pairing_declined),
+                FailureKind.INLINE,
+                FailureAction.TRY_AGAIN,
+            )
+        is Failure.PairingTimedOut ->
+            FailureSurface(
+                text(R.string.failure_pairing_timed_out),
+                FailureKind.INLINE,
+                FailureAction.RETRY,
+            )
+        is Failure.PairingFailed ->
+            when (failure.outcome) {
+                PairOutcome.BUSY ->
+                    FailureSurface(
+                        hostText(R.string.failure_pairing_unavailable),
+                        FailureKind.INLINE,
+                        FailureAction.TRY_AGAIN,
+                    )
+                PairOutcome.FULL ->
+                    FailureSurface(
+                        hostText(R.string.failure_pairing_full),
+                        FailureKind.INLINE,
+                        FailureAction.TRY_AGAIN,
+                    )
+                PairOutcome.CANCELLED ->
+                    FailureSurface(
+                        text(R.string.failure_pairing_failed),
+                        FailureKind.INLINE,
+                        FailureAction.TRY_AGAIN,
+                    )
+            }
+        is Failure.DesktopUnavailable ->
+            FailureSurface(
+                hostText(R.string.failure_desktop_unavailable),
+                FailureKind.BANNER,
+                FailureAction.RETRY,
+            )
+        is Failure.DesktopStorageFailed ->
+            FailureSurface(
+                text(R.string.failure_desktop_storage_failed),
+                FailureKind.BANNER,
+                FailureAction.COPY_LOGS,
+            )
+        is Failure.LocalStorageFailed ->
+            FailureSurface(
+                text(R.string.failure_local_storage_failed),
+                FailureKind.BANNER,
+                FailureAction.RETRY,
+            )
+        is Failure.EpochExhausted ->
+            FailureSurface(text(R.string.failure_epoch_exhausted), FailureKind.TOAST)
         is Failure.EngineClosed ->
-            FailureSurface(text(R.string.failure_internal), FailureKind.BANNER, FailureAction.COPY_LOGS)
-        is Failure.EngineBusy ->
-            FailureSurface(text(R.string.failure_internal), FailureKind.TOAST)
+            FailureSurface(
+                text(R.string.failure_internal),
+                FailureKind.BANNER,
+                FailureAction.COPY_LOGS,
+            )
+        is Failure.EngineBusy -> FailureSurface(text(R.string.failure_internal), FailureKind.TOAST)
         is Failure.Internal ->
             // The detail stays out of the UI; it lives in the diagnostics report.
-            FailureSurface(text(R.string.failure_internal), FailureKind.BANNER, FailureAction.COPY_LOGS)
+            FailureSurface(
+                text(R.string.failure_internal),
+                FailureKind.BANNER,
+                FailureAction.COPY_LOGS,
+            )
     }
 }
 

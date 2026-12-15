@@ -7,9 +7,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * The screens' voice: tight, weighted headlines; quiet body; monospace for anything the
- * computer said (codes, addresses, numbers). Sizes stay close to Material's scale so
- * components keep their rhythm.
+ * The screens' voice: tight, weighted headlines; quiet body; monospace for anything the computer
+ * said (codes, addresses, numbers). Sizes stay close to Material's scale so components keep their
+ * rhythm.
  */
 internal val OmamicTypography =
     Typography(

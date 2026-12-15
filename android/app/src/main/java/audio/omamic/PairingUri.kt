@@ -11,13 +11,13 @@ internal data class ParsedPairingUri(
     val name: String,
     val token: String?,
 ) {
-    val endpoint: String get() = "$ip:$port"
+    val endpoint: String
+        get() = "$ip:$port"
 }
 
 /**
- * The Rust parser is the single source of truth for pairing URIs: this only
- * maps its validated result, so Kotlin cannot drift on tokens, duplicates or
- * percent-decoding.
+ * The Rust parser is the single source of truth for pairing URIs: this only maps its validated
+ * result, so Kotlin cannot drift on tokens, duplicates or percent-decoding.
  */
 internal object PairingUriParser {
     fun parse(raw: String): ParsedPairingUri? {

@@ -248,6 +248,7 @@
     <string name="notification_muted">Muted</string>
     <string name="notification_stop">Stop</string>
     <string name="notification_mute">Mute microphone</string>
+    <string name="notification_unmute">Unmute microphone</string>
 
     <!-- Messages from the phone -->
     <string name="message_service_stopped">omamic stopped. Turn a direction on to start again.</string>
@@ -256,6 +257,7 @@
     <string name="message_directions_stopped">Audio stopped</string>
     <string name="message_device_disconnected">The selected audio device was disconnected, so the phone uses its default one.</string>
     <string name="message_local_network_needed">Allow local network access to find nearby computers.</string>
+    <string name="identity_unavailable">Your saved phone identity is temporarily unavailable. Tap Retry.</string>
     <string name="message_permission_denied">Permission denied. Allow local network access and, for the microphone, microphone access in Android settings, then try again.</string>
     <string name="discovery_failed">Nearby discovery failed (%1$d). Check network permissions and tap Refresh.</string>
     <string name="discovery_unavailable">Nearby discovery unavailable: %1$s. Tap Refresh to try again.</string>
@@ -284,6 +286,13 @@
     <string name="failure_in_use">%1$s is already connected to another phone.</string>
     <string name="failure_outputs_changed">Desktop audio output changed.</string>
     <string name="failure_not_connected">Not connected</string>
+    <string name="failure_no_desktop_selected">Pair a computer first</string>
+    <string name="failure_pairing_timed_out">Pairing timed out</string>
+    <string name="failure_pairing_failed">Pairing failed</string>
+    <string name="failure_desktop_unavailable">%1$s is unavailable</string>
+    <string name="failure_desktop_storage_failed">The computer could not save its data and must restart</string>
+    <string name="failure_local_storage_failed">Could not save your paired computer on this phone. Check free storage and try again.</string>
+    <string name="failure_epoch_exhausted">The audio session restarted</string>
     <string name="failure_audio_unavailable">Phone mic is in use by another app.</string>
     <string name="failure_audio_device_disconnected">Audio device disconnected — switched route.</string>
     <string name="failure_route_disconnected">Audio route lost.</string>

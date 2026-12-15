@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -22,10 +21,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import audio.omamic.native.Suppression
-import audio.omamic.UiState
 import audio.omamic.native.VoiceEdit
 import kotlin.math.log10
 import kotlin.math.max
@@ -44,26 +41,21 @@ internal fun VoiceControls(
     voiceEdit: (VoiceEdit) -> Unit,
 ) {
     val draft = view.voiceDraft ?: return
-    val routes = view.status?.desktopRoutes
+    val routes = view.snapshot?.desktopRoutes
     val algorithms =
         listOf(
-                Triple(Suppression.NONE, stringResource(R.string.noise_suppression_off), null),
-                Triple(
-                    Suppression.RNNOISE,
-                    "RNNoise",
-                    stringResource(R.string.noise_suppression_rnnoise_description),
-                ),
-                Triple(
-                    Suppression.DEEP_FILTER_NET,
-                    "DeepFilterNet",
-                    stringResource(R.string.noise_suppression_deep_filter_description),
-                ),
-                Triple(
-                    Suppression.DPDF_NET,
-                    "DPDFNet",
-                    stringResource(R.string.noise_suppression_dpdfnet_description),
-                ),
-            )
+            Triple(Suppression.NONE, stringResource(R.string.noise_suppression_off), null),
+            Triple(
+                Suppression.RNNOISE,
+                "RNNoise",
+                stringResource(R.string.noise_suppression_rnnoise_description),
+            ),
+            Triple(
+                Suppression.DEEP_FILTER_NET,
+                "DeepFilterNet",
+                stringResource(R.string.noise_suppression_deep_filter_description),
+            ),
+        )
     val bands =
         listOf(
             stringResource(R.string.equalizer_low),
@@ -80,16 +72,15 @@ internal fun VoiceControls(
             enabled = enabled,
             onClick = { suppressionSheet = true },
         )
-        if (draft.suppression == Suppression.DEEP_FILTER_NET ||
-            draft.suppression == Suppression.DPDF_NET) {
+        if (draft.suppression == Suppression.DEEP_FILTER_NET) {
             RowDivider()
             SettingRow(
                 stringResource(R.string.suppression_level),
-                when (draft.levelDb) {
+                when (draft.levelDb.toInt()) {
                     9 -> stringResource(R.string.suppression_level_light)
                     18 -> stringResource(R.string.suppression_level_balanced)
                     100 -> stringResource(R.string.suppression_level_max)
-                    else -> stringResource(R.string.suppression_level_custom, draft.levelDb)
+                    else -> stringResource(R.string.suppression_level_custom, draft.levelDb.toInt())
                 },
                 enabled = enabled,
                 onClick = { levelSheet = true },
@@ -162,9 +153,10 @@ internal fun VoiceControls(
                             R.string.decibels,
                             "${if (draft.eq[index].toInt() > 0) "+" else ""}${draft.eq[index].toInt()}",
                         ),
-                        style = OmamicMono.copy(
-                            fontSize = MaterialTheme.typography.bodyMedium.fontSize,
-                        ),
+                        style =
+                            OmamicMono.copy(
+                                fontSize = MaterialTheme.typography.bodyMedium.fontSize
+                            ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -231,7 +223,7 @@ internal fun VoiceControls(
                 .forEach { (db, label, description) ->
                     AudioChoiceRow(
                         label,
-                        selected = draft.levelDb == db,
+                        selected = draft.levelDb.toInt() == db,
                         enabled = enabled,
                         description = description,
                     ) {
@@ -239,7 +231,7 @@ internal fun VoiceControls(
                         voiceEdit(VoiceEdit.Level(db.toByte()))
                     }
                 }
-        }    // A failed apply resets the card's opinions; the core rebased the draft
+        } // A failed apply resets the card's opinions; the core rebased the draft
     // back to the computer's word already.
     LaunchedEffect(failure) {
         if (failure != null) {

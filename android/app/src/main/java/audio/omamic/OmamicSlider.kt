@@ -26,9 +26,9 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 
 /**
- * The precision slider: a thin 4 dp track, a small solid thumb, a 48 dp touch target.
- * `bipolar` fills from the centre outwards with a gentle snap at zero, for gains that
- * mean ±. `level` draws the live input under the value, for the threshold meter.
+ * The precision slider: a thin 4 dp track, a small solid thumb, a 48 dp touch target. `bipolar`
+ * fills from the centre outwards with a gentle snap at zero, for gains that mean ±. `level` draws
+ * the live input under the value, for the threshold meter.
  */
 @Composable
 internal fun OmamicSlider(
@@ -53,11 +53,12 @@ internal fun OmamicSlider(
     fun update(x: Float, width: Float) {
         val fraction = ((x - insetPx) / (width - insetPx * 2)).coerceIn(0f, 1f)
         var next = valueRange.start + fraction * range
-        val detent = when {
-            bipolar -> 0f
-            center != null -> center
-            else -> null
-        }
+        val detent =
+            when {
+                bipolar -> 0f
+                center != null -> center
+                else -> null
+            }
         if (detent != null) {
             val crossed =
                 (last.floatValue < detent && next >= detent) ||
@@ -76,8 +77,7 @@ internal fun OmamicSlider(
             .height(48.dp)
             .then(if (enabled) Modifier else Modifier.alpha(0.38f))
             .then(
-                if (!enabled)
-                    Modifier
+                if (!enabled) Modifier
                 else
                     Modifier.pointerInput(valueRange, bipolar, center) {
                         awaitEachGesture {
@@ -91,8 +91,7 @@ internal fun OmamicSlider(
                                 var dragged = sloped
                                 while (true) {
                                     val change =
-                                        awaitHorizontalDragOrCancellation(dragged.id)
-                                            ?: break
+                                        awaitHorizontalDragOrCancellation(dragged.id) ?: break
                                     update(change.position.x, size.width.toFloat())
                                     dragged = change
                                 }
@@ -100,13 +99,13 @@ internal fun OmamicSlider(
                             }
                             onFinished?.invoke()
                         }
-                    },
+                    }
             )
             .then(
                 if (contentDescription != null)
                     Modifier.semantics { this.contentDescription = contentDescription }
-                else Modifier,
-            ),
+                else Modifier
+            )
     ) {
         Canvas(Modifier.fillMaxSize()) {
             val inset = 8.dp.toPx() / 2f
@@ -114,7 +113,8 @@ internal fun OmamicSlider(
             val y = size.height / 2f
             val start = Offset(inset, y)
             val end = Offset(inset + trackWidth, y)
-            fun xOf(v: Float) = inset + ((v - valueRange.start) / range).coerceIn(0f, 1f) * trackWidth
+            fun xOf(v: Float) =
+                inset + ((v - valueRange.start) / range).coerceIn(0f, 1f) * trackWidth
             val valueX = xOf(value)
             // The resting track, rounded ends.
             drawLine(omamic.border, start, end, 4.dp.toPx(), cap = StrokeCap.Round)
@@ -124,7 +124,8 @@ internal fun OmamicSlider(
                 val reached = level() >= value
                 if (levelX > inset)
                     drawLine(
-                        if (reached) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.38f),
+                        if (reached) colors.primary
+                        else colors.onSurfaceVariant.copy(alpha = 0.38f),
                         start,
                         Offset(levelX, y),
                         4.dp.toPx(),
@@ -144,11 +145,7 @@ internal fun OmamicSlider(
             // The thumb: a solid 16 dp circle with a base-coloured edge.
             val radius = 8.dp.toPx()
             drawCircle(colors.background, radius = radius, center = Offset(valueX, y))
-            drawCircle(
-                colors.onSurface,
-                radius = radius - 2.dp.toPx(),
-                center = Offset(valueX, y),
-            )
+            drawCircle(colors.onSurface, radius = radius - 2.dp.toPx(), center = Offset(valueX, y))
             // The detent tick, drawn over the thumb so it survives the thumb resting
             // on it: the 0 dB centre, or the 100% no-boost mark.
             if (bipolar || center != null) {

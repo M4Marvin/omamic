@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import java.util.ArrayDeque
 
 /**
  * The one place effects meet the activity's permission launcher: the core asks, the activity runs
@@ -17,97 +18,125 @@ object PermissionGate {
     @Volatile var onPermissionOutcome: ((granted: Boolean, localNetwork: Boolean) -> Unit)? = null
     @Volatile var onStartDiscovery: (() -> Unit)? = null
 
-    /** The outcome callback of the ask in flight. */
-    @Volatile private var waiting: ((granted: Boolean, localNetwork: Boolean) -> Unit)? = null
+    private data class PendingRequest(
+        val permissions: List<String>,
+        val onResult: (Map<String, Boolean>) -> Unit,
+    )
+
+    private val lock = Any()
+    private var activeRequest: PendingRequest? = null
+    private val queue = ArrayDeque<PendingRequest>()
 
     /** Android 17 asks the person before an app may reach the local network. */
     internal fun needsLocalNetwork(context: Context): Boolean =
         Build.VERSION.SDK_INT >= 37 &&
             context.checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
 
-    /** Asks for what the effect wanted. With nothing to ask, the outcome is granted at once. */
-    fun ask(microphone: Boolean, notifications: Boolean, localNetwork: Boolean, context: Context) {
-        val needed = buildList {
-            if (
-                microphone &&
-                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
-                        PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.RECORD_AUDIO)
-            }
-            if (
-                notifications &&
-                    Build.VERSION.SDK_INT >= 33 &&
-                    context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                        PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            if (localNetwork && needsLocalNetwork(context)) {
-                add(LOCAL_NETWORK)
+    private fun applicable(permission: String): Boolean =
+        when (permission) {
+            Manifest.permission.POST_NOTIFICATIONS -> Build.VERSION.SDK_INT >= 33
+            LOCAL_NETWORK -> Build.VERSION.SDK_INT >= 37
+            else -> true
+        }
+
+    fun installLauncher(fn: (List<String>) -> Unit): () -> Unit {
+        var launch: List<String>? = null
+        synchronized(lock) {
+            launcher = fn
+            if (activeRequest == null) {
+                val next = queue.pollFirst()
+                if (next != null) {
+                    activeRequest = next
+                    launch = next.permissions
+                }
             }
         }
-        if (needed.isEmpty()) {
-            answer(granted = true, localNetwork = false)
+        launch?.let(fn)
+        return { synchronized(lock) { if (launcher === fn) launcher = null } }
+    }
+
+    fun request(
+        context: Context,
+        permissions: List<String>,
+        onResult: (Map<String, Boolean>) -> Unit,
+    ) {
+        val alreadyGranted = LinkedHashMap<String, Boolean>()
+        val missing = ArrayList<String>()
+        for (permission in permissions.distinct()) {
+            if (!applicable(permission)) {
+                alreadyGranted[permission] = true
+            } else if (
+                context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            ) {
+                alreadyGranted[permission] = true
+            } else {
+                missing.add(permission)
+            }
+        }
+        if (missing.isEmpty()) {
+            onResult(alreadyGranted)
             return
         }
-        waiting = { granted, wasLocal -> answer(granted, wasLocal) }
-        val launcher = launcher
-        if (launcher == null) {
-            waiting = null
-            answer(granted = false, localNetwork = localNetwork)
-        } else {
-            launcher(needed)
+        val pending = PendingRequest(missing) { result -> onResult(alreadyGranted + result) }
+        var launch: Pair<List<String>, (List<String>) -> Unit>? = null
+        var fail: PendingRequest? = null
+        synchronized(lock) {
+            if (activeRequest == null) {
+                val current = launcher
+                if (current == null) {
+                    fail = pending
+                } else {
+                    activeRequest = pending
+                    launch = pending.permissions to current
+                }
+            } else {
+                queue.addLast(pending)
+            }
         }
+        fail?.let { it.onResult(it.permissions.associateWith { false }) }
+        launch?.let { (needed, current) -> current(needed) }
     }
 
     /**
-     * The shell wants discovery but the person hasn't been asked yet: park the ask
-     * behind the onboarding screen. The dialog appears only when they tap the
-     * allow button, so it can never race a banner on cold open.
-     */
-    @Volatile internal var deferredLocalNetwork: Boolean = false
-
-    fun deferLocalNetwork() {
-        deferredLocalNetwork = true
-    }
-
-    /**
-     * The onboarding button: runs the system dialog now. A yes starts discovery; a no
-     * tells the core, which says why not on the onboarding screen.
+     * The onboarding button: runs the system dialog now. A yes starts discovery; a no tells the
+     * core, which says why not on the onboarding screen.
      */
     fun requestLocalNetwork(context: Context) {
         if (!needsLocalNetwork(context)) {
-            deferredLocalNetwork = false
             onStartDiscovery?.invoke()
             return
         }
-        waiting = { granted, _ ->
-            deferredLocalNetwork = false
+        request(context, listOf(LOCAL_NETWORK)) { results ->
+            val granted = results[LOCAL_NETWORK] == true
             if (granted) {
                 onStartDiscovery?.invoke()
             } else {
                 onPermissionOutcome?.invoke(false, true)
             }
         }
-        val launcher = launcher
-        if (launcher == null) {
-            waiting = null
-            onPermissionOutcome?.invoke(false, true)
-        } else {
-            launcher(listOf(LOCAL_NETWORK))
+    }
+
+    /** The activity's launcher answer: per-permission results from the system dialog. */
+    fun answered(results: Map<String, Boolean>) {
+        var done: PendingRequest? = null
+        var launch: Pair<List<String>, (List<String>) -> Unit>? = null
+        synchronized(lock) {
+            done = activeRequest
+            activeRequest = null
+            if (done != null) {
+                val current = launcher
+                if (current != null) {
+                    val next = queue.pollFirst()
+                    if (next != null) {
+                        activeRequest = next
+                        launch = next.permissions to current
+                    }
+                }
+            }
         }
+        launch?.let { (needed, current) -> current(needed) }
+        done?.onResult?.invoke(results)
     }
 
-    /** The activity's launcher answer: were all the asked-for ones granted? */
-    fun answered(granted: Boolean) {
-        waiting?.invoke(granted, false)
-        waiting = null
-    }
-
-    private fun answer(granted: Boolean, localNetwork: Boolean) {
-        onPermissionOutcome?.invoke(granted, localNetwork)
-    }
-
-    private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+    internal const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 }

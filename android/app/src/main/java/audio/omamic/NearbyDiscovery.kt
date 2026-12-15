@@ -54,9 +54,8 @@ internal class NearbyDiscovery(
     private val nsd = context.getSystemService(NsdManager::class.java)
 
     /**
-     * Android drops mDNS multicast while the Wi-Fi firmware is in power save,
-     * which makes computers invisible to a scanning phone. Held only while
-     * discovery runs.
+     * Android drops mDNS multicast while the Wi-Fi firmware is in power save, which makes computers
+     * invisible to a scanning phone. Held only while discovery runs.
      */
     private val multicastLock by lazy {
         (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
@@ -69,6 +68,11 @@ internal class NearbyDiscovery(
     private val queue = ArrayDeque<NsdServiceInfo>()
     private var listener: NsdManager.DiscoveryListener? = null
     private var wanted = false
+    private var multicastHeld = false
+    @Volatile
+    internal var isRunning: Boolean = false
+        private set
+
     private var epoch = 0
     private var resolving = false
     private var resolution = 0L
@@ -86,7 +90,11 @@ internal class NearbyDiscovery(
         }
         wanted = true
         if (listener != null) return
-        multicastLock?.let { lock -> runCatching { if (!lock.isHeld) lock.acquire() } }
+        if (!multicastHeld) {
+            multicastLock?.let { lock ->
+                runCatching { if (!lock.isHeld) lock.acquire() }.onSuccess { multicastHeld = true }
+            }
+        }
         val next =
             object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(type: String) = Unit
@@ -104,6 +112,7 @@ internal class NearbyDiscovery(
                     worker.post {
                         if (listener === this) {
                             listener = null
+                            isRunning = false
                             clear()
                             releaseMulticastLock()
                         }
@@ -114,6 +123,7 @@ internal class NearbyDiscovery(
                     worker.post {
                         if (listener === this) {
                             listener = null
+                            isRunning = false
                             if (wanted) runCatching { start() }
                         }
                     }
@@ -154,6 +164,7 @@ internal class NearbyDiscovery(
                 }
             }
         listener = next
+        isRunning = true
         try {
             nsd.discoverServices("_omamic._udp.", NsdManager.PROTOCOL_DNS_SD, next)
         } catch (error: Exception) {
@@ -174,7 +185,7 @@ internal class NearbyDiscovery(
                 }
         )
 
-    private fun clear() {
+    private fun clear(notify: Boolean = true) {
         epoch++
         resolution++
         resolving = false
@@ -191,16 +202,16 @@ internal class NearbyDiscovery(
         found.clear()
         entries.clear()
         queue.clear()
-        publish()
+        if (notify) publish()
     }
 
     /** Parses the burst's last update per service and publishes once. */
+    @androidx.annotation.RequiresApi(34)
     private fun flushStaged() {
         flusher = null
         if (staged.isEmpty()) return
         for ((name, info) in staged) {
-            parse(info, info.hostAddresses)?.let { entries[name] = it }
-                ?: entries.remove(name)
+            parse(info, info.hostAddresses)?.let { entries[name] = it } ?: entries.remove(name)
         }
         staged.clear()
         publish()
@@ -232,6 +243,11 @@ internal class NearbyDiscovery(
 
                 override fun onServiceLost() {
                     if (updates[info.serviceName] === this) {
+                        updates.remove(info.serviceName)?.let {
+                            runCatching { nsd.unregisterServiceInfoCallback(it) }
+                        }
+                        found.remove(info.serviceName)
+                        staged.remove(info.serviceName)
                         entries.remove(info.serviceName)
                         publish()
                     }
@@ -336,7 +352,10 @@ internal class NearbyDiscovery(
     }
 
     private fun releaseMulticastLock() {
-        multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+        if (multicastHeld) {
+            multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
+            multicastHeld = false
+        }
     }
 
     fun stop() {
@@ -344,11 +363,27 @@ internal class NearbyDiscovery(
             worker.post { stop() }
             return
         }
+        val idle =
+            listener == null &&
+                !wanted &&
+                !multicastHeld &&
+                entries.isEmpty() &&
+                found.isEmpty() &&
+                staged.isEmpty() &&
+                updates.isEmpty() &&
+                queue.isEmpty() &&
+                !resolving &&
+                timeout == null &&
+                flusher == null
         wanted = false
         releaseMulticastLock()
-        clear()
+        if (idle) return
+        val hadEntries = entries.isNotEmpty()
+        clear(notify = false)
         val previous = listener
         listener = null
+        isRunning = false
+        if (hadEntries) publish()
         previous?.let { runCatching { nsd.stopServiceDiscovery(it) } }
     }
 }

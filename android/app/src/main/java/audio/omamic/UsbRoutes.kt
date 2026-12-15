@@ -5,7 +5,7 @@ import java.net.NetworkInterface
 
 internal data class UsbSubnet(val address: Int, val prefixLength: Int) {
     fun contains(endpoint: String): Boolean {
-        val host = endpoint.substringBeforeLast(':', "")
+        val host = endpoint.substringBeforeLast(':', endpoint)
         val octets = host.split('.')
         if (octets.size != 4) return false
         val value =

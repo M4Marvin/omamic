@@ -5,71 +5,124 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Log
-import audio.omamic.native.Identity
-import audio.omamic.native.SavedComputer
-import audio.omamic.native.registryCreate
-import audio.omamic.native.registryForget
-import audio.omamic.native.registryPhone
-import audio.omamic.native.registryRemember
-import audio.omamic.native.registrySaved
-import audio.omamic.native.registrySelect
-import audio.omamic.native.registrySelected
-import audio.omamic.native.registryUpdateAddress
+import audio.omamic.native.Failure
+import audio.omamic.native.RegistryStorage
 import java.io.File
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** A sealed identity load: only Loaded and MissingOrCorrupt may reach the engine. */
+internal sealed interface IdentityLoadResult {
+    data class Loaded(val bytes: ByteArray) : IdentityLoadResult
+
+    data object MissingOrCorrupt : IdentityLoadResult
+
+    data class Unavailable(val cause: Throwable) : IdentityLoadResult
+}
+
 /**
  * App-private, backup-excluded, atomic ciphertext. Keys never leave Keystore. TLS signing is native
  * software signing; this does NOT claim hardware TLS keys. The plaintext is the native engine's
- * registry, which only the engine reads and changes.
+ * registry blob, which only the engine reads and changes; this store is a pure encrypted blob
+ * holder implementing [RegistryStorage] for it.
  */
 internal class IdentityStore(
     context: Context,
     private val keyProvider: () -> SecretKey = ::identityKey,
-) {
+    private val file: AtomicFile = AtomicFile(File(context.noBackupFilesDir, "identity.gcm")),
+) : RegistryStorage {
     companion object {
         private val monitor = Any()
     }
 
-    private val file = AtomicFile(File(context.noBackupFilesDir, "identity.gcm"))
+    private fun discardCorrupt(reason: String, cause: Throwable? = null) {
+        Log.e("OmamicStore", "$reason; regenerating identity", cause)
+        runCatching { file.delete() }
+            .onFailure { Log.w("OmamicStore", "could not delete damaged identity.gcm", it) }
+    }
 
-    private fun read(): ByteArray? {
+    private fun readLocked(): IdentityLoadResult {
         // A crash mid-write leaves only the .bak; openRead restores it.
-        if (!file.baseFile.exists() && !java.io.File(file.baseFile.path + ".bak").exists()) return null
-        return try {
-            val bytes =
+        val baseExists = file.baseFile.exists()
+        val bakExists = File(file.baseFile.path + ".bak").exists()
+        if (!baseExists && !bakExists) {
+            return IdentityLoadResult.MissingOrCorrupt
+        }
+        val minCiphertext = IV_BYTES + TAG_BITS / 8
+        val bytes =
+            try {
                 file.openRead().use {
-                    require(it.channel.size() <= MAX_STORED) { "Invalid protected identity size" }
+                    val fileSize = it.channel.size()
+                    if (fileSize < minCiphertext || fileSize > MAX_CIPHERTEXT) {
+                        discardCorrupt("invalid protected identity size=$fileSize")
+                        return IdentityLoadResult.MissingOrCorrupt
+                    }
                     it.readBytes()
                 }
-            require(bytes.size in IV_BYTES + TAG_BITS / 8 + 1..MAX_STORED) {
-                "Invalid protected identity"
+            } catch (e: java.io.FileNotFoundException) {
+                // File or .bak existed milliseconds ago: on Android FileNotFoundException
+                // also signals permission/locking/unreadable existing file. NEVER overwrite!
+                Log.e("OmamicStore", "existing identity file unreadable; keeping identity.gcm", e)
+                return IdentityLoadResult.Unavailable(e)
+            } catch (e: IOException) {
+                Log.e("OmamicStore", "transient identity read failure; keeping identity.gcm", e)
+                return IdentityLoadResult.Unavailable(e)
+            } catch (e: RuntimeException) {
+                Log.e("OmamicStore", "identity read failed; keeping identity.gcm", e)
+                return IdentityLoadResult.Unavailable(e)
             }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        if (bytes.size < minCiphertext || bytes.size > MAX_CIPHERTEXT) {
+            discardCorrupt("invalid protected identity length=${bytes.size}")
+            return IdentityLoadResult.MissingOrCorrupt
+        }
+        val cipher =
+            try {
+                Cipher.getInstance("AES/GCM/NoPadding")
+            } catch (e: GeneralSecurityException) {
+                Log.e("OmamicStore", "identity cipher unavailable; keeping identity.gcm", e)
+                return IdentityLoadResult.Unavailable(e)
+            } catch (e: RuntimeException) {
+                Log.e("OmamicStore", "identity cipher unavailable; keeping identity.gcm", e)
+                return IdentityLoadResult.Unavailable(e)
+            }
+        try {
             cipher.init(
                 Cipher.DECRYPT_MODE,
                 keyProvider(),
-                GCMParameterSpec(TAG_BITS, bytes.copyOfRange(0, IV_BYTES)),
+                GCMParameterSpec(TAG_BITS, bytes, 0, IV_BYTES),
             )
-            cipher.doFinal(bytes.copyOfRange(IV_BYTES, bytes.size))
-        } catch (_: java.io.FileNotFoundException) {
-            null
-        } catch (e: Exception) {
-            // Truncated bytes, a bad GCM tag, or a rotated Keystore key must
-            // never crash launch: drop the file and let the core mint a new
-            // identity, so the phone re-pairs instead of boot-looping.
-            Log.e("OmamicStore", "corrupt or undecryptable identity.gcm; regenerating", e)
-            runCatching { file.delete() }
-                .onFailure { Log.w("OmamicStore", "could not delete damaged identity.gcm", it) }
-            null
+        } catch (e: GeneralSecurityException) {
+            Log.e("OmamicStore", "identity Keystore init failed; keeping identity.gcm", e)
+            return IdentityLoadResult.Unavailable(e)
+        } catch (e: IOException) {
+            Log.e("OmamicStore", "identity Keystore init failed; keeping identity.gcm", e)
+            return IdentityLoadResult.Unavailable(e)
+        } catch (e: RuntimeException) {
+            Log.e("OmamicStore", "identity Keystore init failed; keeping identity.gcm", e)
+            return IdentityLoadResult.Unavailable(e)
+        }
+        return try {
+            IdentityLoadResult.Loaded(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES))
+        } catch (e: AEADBadTagException) {
+            discardCorrupt("corrupt identity.gcm failed GCM authentication", e)
+            IdentityLoadResult.MissingOrCorrupt
+        } catch (e: GeneralSecurityException) {
+            Log.e("OmamicStore", "identity decryption failed; keeping identity.gcm", e)
+            IdentityLoadResult.Unavailable(e)
+        } catch (e: RuntimeException) {
+            Log.e("OmamicStore", "identity decryption failed; keeping identity.gcm", e)
+            IdentityLoadResult.Unavailable(e)
         }
     }
 
     private fun write(registry: ByteArray) {
+        require(registry.size <= MAX_STORED) { "stored registry exceeds ${MAX_STORED} bytes" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
         val payload = cipher.iv + cipher.doFinal(registry)
@@ -87,58 +140,30 @@ internal class IdentityStore(
         }
     }
 
-    private fun registry(): ByteArray =
-        synchronized(monitor) { read() ?: registryCreate().also(::write) }
+    /** The sealed stored identity; only Loaded/MissingOrCorrupt may reach the engine. */
+    fun read(): IdentityLoadResult = synchronized(monitor) { readLocked() }
 
-    /** The stored bytes, for the core, which decides what to create. */
-    fun readRaw(): ByteArray? = synchronized(monitor) { read() }
-
-    /** Replaces the stored bytes; the core computed them. */
+    /** Replaces the stored blob; the engine computed it. Throws on oversize/IO failure. */
     fun writeRaw(bytes: ByteArray) = synchronized(monitor) { write(bytes) }
 
-    fun remember(name: String, certificate: ByteArray, endpoint: String) =
-        synchronized(monitor) {
-            val created = registryRemember(registry(), name, certificate, endpoint)
-            write(created)
+    /** The engine-facing adapter: every persist failure surfaces as `Failure.Internal`. */
+    override fun save(blob: ByteArray) {
+        try {
+            writeRaw(blob)
+        } catch (e: Exception) {
+            throw Failure.Internal(e.message ?: e.javaClass.simpleName)
         }
-
-    fun select(fingerprint: String) =
-        synchronized(monitor) { write(registrySelect(registry(), fingerprint)) }
-
-    fun saved(): List<SavedComputer> {
-        val r = readRaw() ?: return emptyList()
-        return registrySaved(r)
     }
 
-    fun phone(): Identity = registryPhone(registry())
-
-    /** The phone, its saved computers and the selected one, from one decryption. */
-    fun computers(): StoredComputers =
-        registry().let {
-            StoredComputers(registryPhone(it), registrySaved(it), registrySelected(it))
-        }
-
-    fun readSelected(): Identity? = phone().takeIf { it.desktop.isNotEmpty() }
-
-    fun forget(fingerprint: String) =
-        synchronized(monitor) { write(registryForget(registry(), fingerprint)) }
-
-    fun updateAddress(fingerprint: String, endpoint: String): Boolean =
-        synchronized(monitor) {
-            registryUpdateAddress(registry(), fingerprint, endpoint)?.also(::write) != null
-        }
+    fun asRegistryStorage(): RegistryStorage = this
 }
 
-internal data class StoredComputers(
-    val phone: Identity,
-    val saved: List<SavedComputer>,
-    val selected: String?,
-)
+internal const val MAX_STORED = 524_288
 
-private const val MAX_STORED = 32768
 /** The GCM nonce Keystore generates, stored before the ciphertext. */
 private const val IV_BYTES = 12
 private const val TAG_BITS = 128
+internal const val MAX_CIPHERTEXT = MAX_STORED + IV_BYTES + (TAG_BITS / 8)
 
 private fun identityKey(): SecretKey {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

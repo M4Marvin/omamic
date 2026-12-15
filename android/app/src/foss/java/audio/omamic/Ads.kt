@@ -8,9 +8,7 @@ internal object Ads {
     fun start(activity: ComponentActivity) = Unit
 }
 
-@Composable
-internal fun AdBanner() = Unit
+@Composable internal fun AdBanner() = Unit
 
 // The foss flavor has no ad SDK, so there are no privacy choices to offer.
-@Composable
-internal fun StoreOptions() = Unit
+@Composable internal fun StoreOptions() = Unit

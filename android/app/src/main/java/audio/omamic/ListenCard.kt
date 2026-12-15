@@ -37,13 +37,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.DesktopRoutes
+import audio.omamic.native.DesktopRoutesView
 import audio.omamic.native.Route
-import audio.omamic.native.Settings
 
 /**
- * The monitor direction: a quiet card that grows its volume and source controls while
- * it is on. When the connection is gone, the card dims and its controls sleep.
+ * The monitor direction: a quiet card that grows its volume and source controls while it is on.
+ * When the connection is gone, the card dims and its controls sleep.
  */
 @Composable
 internal fun ListenCard(
@@ -54,7 +53,7 @@ internal fun ListenCard(
     start: (Settings) -> Unit,
     edit: (Settings) -> Unit,
     apply: () -> Unit,
-    route: (ULong, Route) -> Unit,
+    route: (Route) -> Unit,
     refreshRoutes: () -> Unit,
     showToast: (String) -> Unit = {},
 ) {
@@ -66,15 +65,10 @@ internal fun ListenCard(
     val subtitle = stringResource(R.string.monitor_description)
     val listeningVolume = stringResource(R.string.volume_listening)
     Surface(
-        Modifier.fillMaxWidth()
-            .then(if (available) Modifier else Modifier.alpha(0.38f)),
+        Modifier.fillMaxWidth().then(if (available) Modifier else Modifier.alpha(0.38f)),
         shape = RoundedCornerShape(14.dp),
         color = colors.surfaceContainer,
-        border =
-            BorderStroke(
-                1.dp,
-                if (on) colors.secondary.copy(alpha = 0.35f) else omamic.border,
-            ),
+        border = BorderStroke(1.dp, if (on) colors.secondary.copy(alpha = 0.35f) else omamic.border),
     ) {
         Column {
             Row(
@@ -112,11 +106,7 @@ internal fun ListenCard(
                         color = colors.onSurfaceVariant,
                     )
                 }
-                Switch(
-                    checked = on,
-                    onCheckedChange = null,
-                    enabled = !busy && available,
-                )
+                Switch(checked = on, onCheckedChange = null, enabled = !busy && available)
             }
             AnimatedVisibility(
                 visible = on && available,
@@ -197,15 +187,15 @@ internal fun ListenCard(
 
 @Composable
 private fun ComputerOutput(
-    routes: DesktopRoutes?,
+    routes: DesktopRoutesView?,
     enabled: Boolean,
-    route: (ULong, Route) -> Unit,
+    route: (Route) -> Unit,
     refresh: () -> Unit,
 ) {
     var outputs by remember { mutableStateOf(false) }
     SettingRow(
         stringResource(R.string.sound_from),
-        routes?.let { routeDescription(it.effective, it) } ?: stringResource(R.string.unavailable),
+        routes?.let { routeDescription(it) } ?: stringResource(R.string.unavailable),
         enabled = enabled && routes != null,
         onClick = {
             refresh()
@@ -213,15 +203,18 @@ private fun ComputerOutput(
         },
     )
     if (outputs && routes != null) {
-        val mirror = routes.effective as? Route.Mirror
+        val selectedName = routes.effectiveRoute
         fun choose(name: String?) {
-            route(routes.revision, Route.Mirror(name))
+            route(Route.Mirror(name))
             outputs = false
         }
-        AudioChoiceSheet(stringResource(R.string.output_sheet_title), dismiss = { outputs = false }) {
+        AudioChoiceSheet(
+            stringResource(R.string.output_sheet_title),
+            dismiss = { outputs = false },
+        ) {
             AudioChoiceRow(
                 stringResource(R.string.output_default),
-                selected = mirror != null && mirror.name == null,
+                selected = selectedName == null,
                 enabled = enabled,
                 description = stringResource(R.string.output_default_description),
             ) {
@@ -229,7 +222,7 @@ private fun ComputerOutput(
             }
             routes.endpoints.forEach { endpoint ->
                 val (clean, id) = formatSinkName(endpoint.label)
-                val chosen = mirror?.name == endpoint.name
+                val chosen = selectedName == endpoint.name
                 AudioChoiceRow(
                     clean,
                     selected = chosen,

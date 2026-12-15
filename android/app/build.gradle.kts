@@ -222,7 +222,7 @@ fun registerRustTask(name: String, release: Boolean) = tasks.register<BuildRust>
         androidComponents.sdkComponents.sdkDirectory.map { it.file("cmake/$cmakeVersionName/source.properties") })
     cmakeMakeProgram.set(providers.environmentVariable("OMAMIC_CMAKE_MAKE_PROGRAM"))
     releaseBuild.set(release)
-    rustInputs.from(fileTree("../../crates/phone"), fileTree("../../crates/core"),
+    rustInputs.from(fileTree("../../crates/phone"), fileTree("../../crates/core"), fileTree("../../crates/state"),
         file("../../Cargo.toml"), file("../../Cargo.lock"), file("../../rust-toolchain.toml"), fileTree("../../.cargo"))
 }
 
@@ -298,7 +298,7 @@ abstract class BuildHostLibrary : DefaultTask() {
 
 // JVM tests call the real bridge through JNA, against a host build of the library.
 val hostLibrary = tasks.register<BuildHostLibrary>("buildHostLibrary") {
-    rustInputs.from(fileTree("../../crates/phone"), fileTree("../../crates/core"),
+    rustInputs.from(fileTree("../../crates/phone"), fileTree("../../crates/core"), fileTree("../../crates/state"),
         file("../../Cargo.toml"), file("../../Cargo.lock"), file("../../rust-toolchain.toml"))
     repository.set(rootProject.layout.projectDirectory.dir(".."))
     targetDirectory.set(layout.buildDirectory.dir("rust-host-library"))

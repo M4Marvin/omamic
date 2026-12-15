@@ -31,8 +31,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import audio.omamic.native.Computer
-import audio.omamic.native.SavedComputer
 import audio.omamic.native.manualEndpoint
 import audio.omamic.native.protocolVersion
 
@@ -86,7 +84,7 @@ private fun SelectedComputerCard(computer: SavedComputer, ui: UiState) {
             StatusDot(
                 color =
                     if (reachable) LocalOmamicColors.current.success
-                    else MaterialTheme.colorScheme.outline,
+                    else MaterialTheme.colorScheme.outline
             )
         }
     }
@@ -134,7 +132,10 @@ internal fun AddComputer(
             )
         }
     }
-    val nearby = ui.nearby.filter { n -> ui.saved.none { it.fingerprint == n.fingerprint } }
+    val nearby =
+        ui.nearby.filter { n ->
+            n.compatible() && ui.saved.none { it.fingerprint == n.fingerprint }
+        }
     if (nearby.isEmpty() && ui.incompatible.isEmpty())
         Text(
             stringResource(if (ui.discovering) R.string.nearby_looking else R.string.nearby_none),
@@ -156,10 +157,7 @@ internal fun AddComputer(
             enabled = false,
         ) {}
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
             onClick = { scanDialog = true },
             enabled = !busy,
@@ -242,8 +240,7 @@ private fun ChoiceCard(name: String, state: String, enabled: Boolean, action: ()
     Surface(
         onClick = action,
         enabled = enabled,
-        modifier =
-            Modifier.fillMaxWidth().then(if (enabled) Modifier else Modifier.alpha(0.55f)),
+        modifier = Modifier.fillMaxWidth().then(if (enabled) Modifier else Modifier.alpha(0.55f)),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
@@ -281,10 +278,7 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
         onDismissRequest = dismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         title = {
-            Text(
-                stringResource(R.string.pair_by_ip),
-                style = MaterialTheme.typography.titleLarge,
-            )
+            Text(stringResource(R.string.pair_by_ip), style = MaterialTheme.typography.titleLarge)
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -319,10 +313,10 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
                             Computer(
                                 name = name.trim().ifEmpty { defaultName },
                                 fingerprint = "",
-                                endpoint = it.toString(),
-                                endpoints = listOf(it.toString()),
+                                endpoint = it,
+                                endpoints = listOf(it),
                                 version = protocolVersion().toString(),
-                            ),
+                            )
                         )
                         dismiss()
                     }
@@ -343,28 +337,25 @@ private fun ScanQrDialog(dismiss: () -> Unit, scan: (String, Boolean) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var rawUri by remember { mutableStateOf("") }
     val parsed = PairingUriParser.parse(rawUri)
-    val scanner = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val contents = result.data?.getStringExtra("SCAN_RESULT")
-            ?: result.data?.dataString
-        if (contents != null) {
-            if (PairingUriParser.parse(contents) != null) {
-                scan(contents, true)
-                dismiss()
-            } else {
-                rawUri = contents
+    val scanner =
+        androidx.activity.compose.rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            val contents = result.data?.getStringExtra("SCAN_RESULT") ?: result.data?.dataString
+            if (contents != null) {
+                if (PairingUriParser.parse(contents) != null) {
+                    scan(contents, true)
+                    dismiss()
+                } else {
+                    rawUri = contents
+                }
             }
         }
-    }
     AlertDialog(
         onDismissRequest = dismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         title = {
-            Text(
-                stringResource(R.string.scan_qr),
-                style = MaterialTheme.typography.titleLarge,
-            )
+            Text(stringResource(R.string.scan_qr), style = MaterialTheme.typography.titleLarge)
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -375,16 +366,21 @@ private fun ScanQrDialog(dismiss: () -> Unit, scan: (String, Boolean) -> Unit) {
                 )
                 Button(
                     onClick = {
-                        val intent = android.content.Intent("com.google.zxing.client.android.SCAN").apply {
-                            putExtra("SCAN_MODE", "QR_CODE_MODE")
-                        }
-                        runCatching { scanner.launch(intent) }.onFailure {
-                            runCatching {
-                                context.startActivity(
-                                    android.content.Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-                                )
+                        val intent =
+                            android.content.Intent("com.google.zxing.client.android.SCAN").apply {
+                                putExtra("SCAN_MODE", "QR_CODE_MODE")
                             }
-                        }
+                        runCatching { scanner.launch(intent) }
+                            .onFailure {
+                                runCatching {
+                                    context.startActivity(
+                                        android.content.Intent(
+                                            android.provider.MediaStore
+                                                .INTENT_ACTION_STILL_IMAGE_CAMERA
+                                        )
+                                    )
+                                }
+                            }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -394,7 +390,7 @@ private fun ScanQrDialog(dismiss: () -> Unit, scan: (String, Boolean) -> Unit) {
                     value = rawUri,
                     onValueChange = { rawUri = it },
                     label = { Text(stringResource(R.string.scan_qr_uri_label)) },
-                    placeholder = { Text("https://omamic.m4marvin.com/pair#v=1&...") },
+                    placeholder = { Text("https://omamic.m4marvin.com/pair#v=3&...") },
                     singleLine = true,
                     textStyle = TextStyle(fontFamily = FontFamily.Monospace),
                     isError = rawUri.isNotBlank() && parsed == null,

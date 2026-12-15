@@ -23,16 +23,30 @@ pub const AUDIO_OPEN_TIMEOUT_MS: u64 = 2_000;
 pub const CONNECT_DEADLINE_MS: u64 = 5_000;
 /// Reconnect backoff cap: 500 << attempt.min(5) ms, capped, plus jitter.
 pub const RECONNECT_CAP_MS: u64 = 15_000;
+pub const START_RETRY_CAP_MS: u64 = 2_000;
 
 fn reconnect_delay(attempt: u32, jitter_sample: u64) -> MonoMs {
     let base = (500u64 << attempt.min(5)).min(RECONNECT_CAP_MS);
     MonoMs(base + jitter_sample % 250)
 }
 
+fn start_retry_delay(attempt: u32) -> MonoMs {
+    MonoMs((250u64 << attempt.min(3)).min(START_RETRY_CAP_MS))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioPathPrefs {
+    pub input: i32,
+    pub source: i32,
+    pub output: i32,
+    pub raw_supported: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioRouteConfig {
     pub voice: VoiceSettings,
     pub gain: GainDb,
+    pub path: AudioPathPrefs,
 }
 
 /// Which directions an active intent drives. The neither-direction
@@ -74,21 +88,80 @@ impl AudioIntent {
             }
         )
     }
+    pub fn mic_wanted(&self) -> bool {
+        matches!(
+            self,
+            AudioIntent::Active {
+                directions: ActiveDirections::MicOnly { .. } | ActiveDirections::Duplex { .. },
+                ..
+            }
+        )
+    }
+    pub fn mic_present(&self) -> bool {
+        self.mic_wanted()
+    }
+    pub fn playback_present(&self) -> bool {
+        matches!(
+            self,
+            AudioIntent::Active {
+                directions: ActiveDirections::PlaybackOnly | ActiveDirections::Duplex { .. },
+                ..
+            }
+        )
+    }
     pub fn is_active(&self) -> bool {
         matches!(self, AudioIntent::Active { .. })
     }
 }
 
-/// How a pairing attempt was authorized. The expected desktop fingerprint
-/// is mandatory in all cases; only CameraQr forwards its token, and only
-/// CameraQr/UserTrustedMode may auto-confirm the SAS code.
+/// How a pairing attempt was authorized. CameraQr and UserTrustedMode pin
+/// the expected desktop fingerprint at compile time; only manual-IP TOFU
+/// may omit it and always requires human confirmation. Only CameraQr
+/// forwards its token, and only CameraQr/UserTrustedMode may auto-confirm
+/// the SAS code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairTrust {
-    RequireUserConfirm,
+    RequireUserConfirm {
+        expected: Option<Fingerprint>,
+    },
     CameraQr {
+        expected: Fingerprint,
         token: crate::pairing_uri::PairingToken,
     },
-    UserTrustedMode,
+    UserTrustedMode {
+        expected: Fingerprint,
+    },
+}
+impl PairTrust {
+    pub fn expected(self) -> Option<Fingerprint> {
+        match self {
+            PairTrust::RequireUserConfirm { expected } => expected,
+            PairTrust::CameraQr { expected, .. } | PairTrust::UserTrustedMode { expected } => {
+                Some(expected)
+            }
+        }
+    }
+    fn auto_confirms(self) -> bool {
+        matches!(
+            self,
+            PairTrust::CameraQr { .. } | PairTrust::UserTrustedMode { .. }
+        )
+    }
+    fn token(self) -> Option<PairToken> {
+        match self {
+            PairTrust::CameraQr { token, .. } => PairToken::new(token.to_string()),
+            PairTrust::RequireUserConfirm { .. } | PairTrust::UserTrustedMode { .. } => None,
+        }
+    }
+}
+
+/// How the shell must authenticate the next desktop connection: pinned to
+/// the saved certificate, or provisional (pairing, fingerprint checked by
+/// the core before any PairRequest is sent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectTls {
+    Pinned { cert: CertDer },
+    Provisional,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,11 +196,13 @@ pub enum HardwareAudioState {
         op: OpId,
         want_mic: bool,
         want_playback: bool,
+        path: AudioPathPrefs,
         deadline: MonoMs,
     },
     Open {
         has_mic: bool,
         has_playback: bool,
+        path: AudioPathPrefs,
     },
     Closing {
         op: OpId,
@@ -164,6 +239,8 @@ impl InFlightKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InFlightRpc {
     pub kind: InFlightKind,
+    pub conn: ConnId,
+    pub session_gen: u64,
     pub deadline: MonoMs,
 }
 
@@ -177,8 +254,8 @@ pub enum PairingClientState {
         endpoint: SocketAddr,
         deadline: MonoMs,
         id: DeviceId,
-        name: DisplayName,
-        expected: Fingerprint,
+        phone_name: DisplayName,
+        desktop_name: DisplayName,
         trust: PairTrust,
         phone_nonce: [u8; 32],
     },
@@ -189,7 +266,7 @@ pub enum PairingClientState {
         commitment: [u8; 32],
         phone_nonce: [u8; 32],
         trust: PairTrust,
-        name: DisplayName,
+        desktop_name: DisplayName,
         endpoint: SocketAddr,
         desktop_cert: CertDer,
         deadline: MonoMs,
@@ -201,7 +278,7 @@ pub enum PairingClientState {
         code: String,
         trusted_qr: bool,
         desktop_cert: CertDer,
-        name: DisplayName,
+        desktop_name: DisplayName,
         endpoint: SocketAddr,
         deadline: MonoMs,
     },
@@ -211,7 +288,7 @@ pub enum PairingClientState {
         code: String,
         trusted_qr: bool,
         desktop_cert: CertDer,
-        name: DisplayName,
+        desktop_name: DisplayName,
         endpoint: SocketAddr,
         deadline: MonoMs,
     },
@@ -220,7 +297,7 @@ pub enum PairingClientState {
         req: ReqId,
         id: DeviceId,
         desktop_cert: CertDer,
-        name: DisplayName,
+        desktop_name: DisplayName,
         endpoint: SocketAddr,
         deadline: MonoMs,
     },
@@ -297,6 +374,19 @@ pub enum PhoneEvent {
         config: AudioRouteConfig,
     },
     UserStop,
+    /// Update mute in place; never closes hardware and never resurrects
+    /// a stopped intent.
+    UserSetMuted {
+        muted: bool,
+    },
+    /// Connect to the selected desktop without starting audio intent, so
+    /// routes/ownership are live before the user starts streaming.
+    UserConnect,
+    /// Manual disconnect: stops intent, closes the connection, and stays
+    /// idle (no auto-reconnect) until the user connects or starts again.
+    UserDisconnect,
+    /// Abort any active pairing phase; a live session is untouched.
+    UserCancelPair,
     UserSelectDesktop {
         fingerprint: Fingerprint,
     },
@@ -313,8 +403,8 @@ pub enum PhoneEvent {
     UserPair {
         endpoint: SocketAddr,
         id: DeviceId,
-        name: DisplayName,
-        expected: Fingerprint,
+        phone_name: DisplayName,
+        desktop_name: DisplayName,
         trust: PairTrust,
         phone_nonce: [u8; 32],
     },
@@ -346,6 +436,9 @@ pub enum PhoneEvent {
     },
     AudioDeviceChanged,
     RegistryPersistFailed {
+        seq: u64,
+    },
+    RegistryPersisted {
         seq: u64,
     },
     HandoffFailed {
@@ -384,9 +477,13 @@ pub enum PhoneEffect {
     OpenConnection {
         op: OpId,
         endpoint: SocketAddr,
+        tls: ConnectTls,
     },
     CloseConnection {
         conn: ConnId,
+    },
+    CancelDial {
+        op: OpId,
     },
     OpenAudio {
         op: OpId,
@@ -417,15 +514,23 @@ impl std::fmt::Debug for PhoneEffect {
                 .field("conn", conn)
                 .field("id", &record.id)
                 .finish(),
-            PhoneEffect::OpenConnection { op, endpoint } => f
+            PhoneEffect::OpenConnection { op, endpoint, tls } => f
                 .debug_struct("OpenConnection")
                 .field("op", op)
                 .field("endpoint", endpoint)
+                .field(
+                    "tls",
+                    &match tls {
+                        ConnectTls::Pinned { .. } => "pinned",
+                        ConnectTls::Provisional => "provisional",
+                    },
+                )
                 .finish(),
             PhoneEffect::CloseConnection { conn } => f
                 .debug_struct("CloseConnection")
                 .field("conn", conn)
                 .finish(),
+            PhoneEffect::CancelDial { op } => f.debug_struct("CancelDial").field("op", op).finish(),
             PhoneEffect::OpenAudio {
                 op,
                 want_mic,
@@ -455,6 +560,84 @@ enum IntentStage {
     StartingStreams,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AudioFailures {
+    mic: bool,
+    playback: bool,
+}
+impl AudioFailures {
+    fn mark_stream(&mut self, stream: Stream) {
+        match stream {
+            Stream::Mic => self.mic = true,
+            Stream::Playback => self.playback = true,
+        }
+    }
+    fn blocks(self, mic: bool, playback: bool) -> bool {
+        (mic && self.mic) || (playback && self.playback)
+    }
+    fn contains(&self, stream: Stream) -> bool {
+        match stream {
+            Stream::Mic => self.mic,
+            Stream::Playback => self.playback,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StreamSignalState {
+    #[default]
+    Idle,
+    /// `Start` RPC sent; awaiting desktop reply or authoritative `Status`.
+    Starting { req: ReqId, epoch: Epoch },
+    /// Authoritatively running on the desktop at `epoch`.
+    Running { epoch: Epoch },
+    /// Desktop reported `mic_available == false` or `Code::RouteConflict`.
+    BlockedRoute,
+    /// Transient desktop refusal (e.g. `Code::Busy`); eligible after `retry_at`.
+    Backoff { retry_at: MonoMs, attempt: u32 },
+    /// Non-retryable desktop refusal until user action or reconnect.
+    LatchedError,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StreamTrack {
+    epoch: u32,
+    state: StreamSignalState,
+}
+
+impl StreamTrack {
+    fn running_epoch(&self) -> Option<Epoch> {
+        match self.state {
+            StreamSignalState::Running { epoch } => Some(epoch),
+            _ => None,
+        }
+    }
+
+    fn is_starting(&self) -> bool {
+        matches!(self.state, StreamSignalState::Starting { .. })
+    }
+
+    fn is_active_or_starting(&self) -> bool {
+        matches!(
+            self.state,
+            StreamSignalState::Starting { .. } | StreamSignalState::Running { .. }
+        )
+    }
+
+    fn can_start(&self) -> bool {
+        matches!(self.state, StreamSignalState::Idle)
+    }
+
+    fn clear_on_disconnect(&mut self) {
+        self.epoch = 0;
+        self.state = StreamSignalState::Idle;
+    }
+
+    fn reset_desktop_state(&mut self) {
+        self.state = StreamSignalState::Idle;
+    }
+}
+
 pub struct PhoneCore {
     registry: PhoneRegistry,
     discovery: BTreeMap<Fingerprint, Vec<SocketAddr>>,
@@ -465,7 +648,7 @@ pub struct PhoneCore {
     in_flight: BTreeMap<ReqId, InFlightRpc>,
     desktop_routes: Option<DesktopRoutes>,
     ownership: Option<Ownership>,
-    running: RunningStreams,
+    min_ownership_gen: Generation,
     revision: Revision,
     error: Option<Failure>,
     stage: IntentStage,
@@ -474,16 +657,16 @@ pub struct PhoneCore {
     persist_seq: u64,
     session_gen: u64,
     snapshot_version: u64,
-    mic_epoch: u32,
-    playback_epoch: u32,
-    mic_sent_epoch: Option<Epoch>,
-    playback_sent_epoch: Option<Epoch>,
+    mic: StreamTrack,
+    playback: StreamTrack,
+    reconnect_attempt: u32,
     jitter_sample: u64,
     pairing_forgotten: std::collections::BTreeSet<Fingerprint>,
+    audio_failures: AudioFailures,
 }
 
 impl PhoneCore {
-    pub fn new(incarnation: u64, registry: PhoneRegistry, reconnect_jitter_sample: u64) -> Self {
+    pub fn new(incarnation: u32, registry: PhoneRegistry, reconnect_jitter_sample: u64) -> Self {
         let lifecycle = if registry.selected().is_some() {
             ConnLifecycle::Idle
         } else {
@@ -499,21 +682,21 @@ impl PhoneCore {
             in_flight: BTreeMap::new(),
             desktop_routes: None,
             ownership: None,
-            running: RunningStreams::default(),
+            min_ownership_gen: Generation(0),
             revision: Revision(0),
             error: None,
             stage: IntentStage::Synced,
-            next_req: 0,
+            next_req: 1,
             next_op: 0,
             persist_seq: 0,
             session_gen: 0,
-            snapshot_version: incarnation.saturating_mul(1 << 32),
-            mic_epoch: 0,
-            playback_epoch: 0,
-            mic_sent_epoch: None,
-            playback_sent_epoch: None,
+            snapshot_version: u64::from(incarnation) << 32,
+            mic: StreamTrack::default(),
+            playback: StreamTrack::default(),
+            reconnect_attempt: 0,
             jitter_sample: reconnect_jitter_sample,
             pairing_forgotten: std::collections::BTreeSet::new(),
+            audio_failures: AudioFailures::default(),
         }
     }
 
@@ -530,31 +713,41 @@ impl PhoneCore {
                 playback,
                 config,
             } => {
-                let directions = match (mic, playback) {
-                    (true, true) => ActiveDirections::Duplex { muted },
-                    (true, false) => ActiveDirections::MicOnly { muted },
-                    (false, true) => ActiveDirections::PlaybackOnly,
-                    (false, false) => ActiveDirections::MicOnly { muted: true },
-                };
-                self.user_start(
-                    AudioIntent::Active {
-                        directions,
-                        config,
-                        takeover,
-                    },
-                    now,
-                    &mut fx,
-                )
+                if !mic && !playback {
+                    self.user_stop(now, &mut fx);
+                } else {
+                    let directions = match (mic, playback) {
+                        (true, true) => ActiveDirections::Duplex { muted },
+                        (true, false) => ActiveDirections::MicOnly { muted },
+                        (false, true) => ActiveDirections::PlaybackOnly,
+                        (false, false) => unreachable!("handled above"),
+                    };
+                    self.user_start(
+                        AudioIntent::Active {
+                            directions,
+                            config,
+                            takeover,
+                        },
+                        now,
+                        &mut fx,
+                    );
+                }
             }
             PhoneEvent::UserStop => self.user_stop(now, &mut fx),
+            PhoneEvent::UserSetMuted { muted } => self.user_set_muted(now, muted, &mut fx),
+            PhoneEvent::UserConnect => self.user_connect(now, &mut fx),
+            PhoneEvent::UserDisconnect => self.user_disconnect(now, &mut fx),
+            PhoneEvent::UserCancelPair => self.user_cancel_pair(&mut fx),
             PhoneEvent::UserSelectDesktop { fingerprint } => {
                 self.user_select(now, fingerprint, &mut fx)
             }
-            PhoneEvent::UserForgetDesktop { fingerprint } => self.user_forget(fingerprint, &mut fx),
+            PhoneEvent::UserForgetDesktop { fingerprint } => {
+                self.user_forget(now, fingerprint, &mut fx)
+            }
             PhoneEvent::UserApplyRoute { route } => {
                 if let Some(conn) = self.active_conn() {
                     let revision = self.revision;
-                    self.send(
+                    self.send_session(
                         now,
                         conn,
                         InFlightKind::ApplyRoute,
@@ -569,7 +762,7 @@ impl PhoneCore {
             PhoneEvent::UserApplyVoice { voice } => {
                 if let Some(conn) = self.active_conn() {
                     let revision = self.revision;
-                    self.send(
+                    self.send_session(
                         now,
                         conn,
                         InFlightKind::ApplyVoice,
@@ -583,7 +776,7 @@ impl PhoneCore {
             }
             PhoneEvent::UserRefreshRoutes => {
                 if let Some(conn) = self.active_conn() {
-                    self.send(
+                    self.send_session(
                         now,
                         conn,
                         InFlightKind::Capabilities,
@@ -595,8 +788,8 @@ impl PhoneCore {
             PhoneEvent::UserPair {
                 endpoint,
                 id,
-                name,
-                expected,
+                phone_name,
+                desktop_name,
                 trust,
                 phone_nonce,
             } => {
@@ -605,18 +798,23 @@ impl PhoneCore {
                         outcome: crate::wire::PairFinalOutcome::Cancelled,
                     });
                 } else if matches!(self.pairing, PairingClientState::Idle) {
+                    self.pairing_forgotten.clear();
                     let op = self.next_op();
                     self.pairing = PairingClientState::Connecting {
                         op,
                         endpoint,
                         deadline: MonoMs(now.0.saturating_add(CONNECT_DEADLINE_MS)),
                         id,
-                        name,
-                        expected,
+                        phone_name,
+                        desktop_name,
                         trust,
                         phone_nonce,
                     };
-                    fx.push(PhoneEffect::OpenConnection { op, endpoint });
+                    fx.push(PhoneEffect::OpenConnection {
+                        op,
+                        endpoint,
+                        tls: ConnectTls::Provisional,
+                    });
                 }
             }
             PhoneEvent::UserPairConfirm { accepted } => {
@@ -647,7 +845,9 @@ impl PhoneCore {
                 self.on_disconnected(now, conn, code, &mut fx)
             }
             PhoneEvent::ConnectionFailed { op, failure }
-            | PhoneEvent::HandoffFailed { op, failure } => self.connect_failed(now, op, failure),
+            | PhoneEvent::HandoffFailed { op, failure } => {
+                self.connect_failed(now, op, failure, &mut fx)
+            }
             PhoneEvent::RpcReply { conn, record } => self.on_rpc_reply(now, conn, record, &mut fx),
             PhoneEvent::AudioOpened {
                 op,
@@ -655,39 +855,54 @@ impl PhoneCore {
                 has_playback,
             } => self.on_audio_opened(now, op, has_mic, has_playback, &mut fx),
             PhoneEvent::AudioOpenFailed { op, failure } => {
-                if matches!(&self.hardware, HardwareAudioState::Opening { op: opening, .. } if *opening == op)
+                if let HardwareAudioState::Opening {
+                    op: opening,
+                    want_mic,
+                    want_playback,
+                    ..
+                } = &self.hardware
+                    && *opening == op
                 {
-                    self.hardware = HardwareAudioState::Closed;
-                    self.error = Some(failure);
+                    let (want_mic, want_playback) = (*want_mic, *want_playback);
+                    self.fail_audio_open(want_mic, want_playback, failure);
                 }
             }
             PhoneEvent::AudioClosed { op } => {
                 if matches!(&self.hardware, HardwareAudioState::Closing { op: closing, .. } if *closing == op)
                 {
                     self.hardware = HardwareAudioState::Closed;
-                    if self.intent.is_active()
-                        && (self.intent.mic_effective() || self.intent.playback_effective())
-                    {
-                        self.ensure_streams_started(now, &mut fx);
-                    }
                 }
             }
             PhoneEvent::AudioFault { direction } => {
                 match direction {
-                    Stream::Mic => self.mic_sent_epoch = None,
-                    Stream::Playback => self.playback_sent_epoch = None,
+                    Stream::Mic => self.mic.state = StreamSignalState::Idle,
+                    Stream::Playback => self.playback.state = StreamSignalState::Idle,
                 }
+                self.audio_failures.mark_stream(direction);
                 self.error = Some(Failure::AudioFault { stream: direction });
                 self.close_hardware(now, &mut fx);
             }
             PhoneEvent::AudioDeviceChanged => {
-                if matches!(self.error, Some(Failure::AudioFault { .. })) {
+                self.audio_failures = AudioFailures::default();
+                if matches!(
+                    self.error,
+                    Some(Failure::AudioUnavailable | Failure::AudioFault { .. })
+                ) {
                     self.error = None;
                 }
                 self.close_hardware(now, &mut fx);
             }
-            PhoneEvent::RegistryPersistFailed { seq: _ } => {
-                self.error = Some(Failure::DesktopUnavailable);
+            PhoneEvent::RegistryPersistFailed { seq } => {
+                if seq == self.persist_seq {
+                    self.error = Some(Failure::LocalStorageFailed);
+                }
+            }
+            PhoneEvent::RegistryPersisted { seq } => {
+                if seq == self.persist_seq
+                    && matches!(self.error, Some(Failure::LocalStorageFailed))
+                {
+                    self.error = None;
+                }
             }
         }
         self.reconcile(now, &mut fx);
@@ -743,6 +958,24 @@ impl PhoneCore {
         }
     }
 
+    /// Exact validated stream epochs the shell may encode/decode against.
+    pub fn running_streams(&self) -> RunningStreams {
+        RunningStreams {
+            mic: self.mic.running_epoch(),
+            playback: self.playback.running_epoch(),
+        }
+    }
+
+    /// The phone's own pinned identity (certificate DER, private key).
+    pub fn client_identity(&self) -> (&CertDer, &[u8]) {
+        (self.registry.certificate(), self.registry.private_key())
+    }
+
+    /// Serializes the registry for initial creation and tests.
+    pub fn registry_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        serde_json::to_vec(&self.registry).map_err(|_| "registry encode failed")
+    }
+
     fn direction_view(&self, stream: Stream) -> DirectionView {
         let active = match stream {
             Stream::Mic => self.intent.mic_effective(),
@@ -757,7 +990,11 @@ impl PhoneCore {
             (Stream::Playback, HardwareAudioState::Open { has_playback, .. }) => *has_playback,
             _ => false,
         };
-        if connected && hw_open && self.running.epoch(stream).is_some() {
+        let track = match stream {
+            Stream::Mic => &self.mic,
+            Stream::Playback => &self.playback,
+        };
+        if connected && hw_open && track.running_epoch().is_some() {
             return DirectionView::Running;
         }
         let opening = match (stream, &self.hardware) {
@@ -765,15 +1002,18 @@ impl PhoneCore {
             (Stream::Playback, HardwareAudioState::Opening { want_playback, .. }) => *want_playback,
             _ => false,
         };
-        let kind = match stream {
-            Stream::Mic => InFlightKind::StartMic,
-            Stream::Playback => InFlightKind::StartPlayback,
-        };
-        if opening || self.has_inflight(kind) {
+        if opening || track.is_starting() {
             return DirectionView::Starting;
         }
         if matches!(&self.error, Some(Failure::AudioFault { stream: fault }) if *fault == stream) {
             return DirectionView::Error(Failure::AudioFault { stream });
+        }
+        if self.audio_failures.contains(stream) {
+            let err = match &self.error {
+                Some(Failure::AudioUnavailable) => Failure::AudioUnavailable,
+                _ => Failure::AudioFault { stream },
+            };
+            return DirectionView::Error(err);
         }
         match &self.error {
             Some(error @ Failure::ComputerRefused { .. }) => DirectionView::Error(error.clone()),
@@ -787,20 +1027,12 @@ impl PhoneCore {
     }
 
     fn alloc_req(&mut self) -> ReqId {
-        loop {
-            self.next_req = self.next_req.wrapping_add(1);
-            if self.next_req == 0 {
-                self.next_req = 1;
-            }
-            if let Some(req) = ReqId::new(self.next_req)
-                && !self.in_flight.contains_key(&req)
-            {
-                return req;
-            }
-        }
+        let id = ReqId::new(self.next_req).unwrap_or(ReqId::MIN);
+        self.next_req = self.next_req.saturating_add(1).max(1);
+        id
     }
 
-    fn send(
+    fn send_session(
         &mut self,
         now: MonoMs,
         conn: ConnId,
@@ -808,40 +1040,45 @@ impl PhoneCore {
         message: ClientMessage,
         fx: &mut Vec<PhoneEffect>,
     ) -> ReqId {
-        let req = self.alloc_req();
+        debug_assert!(!kind.is_pairing());
+        let id = self.alloc_req();
         self.in_flight.insert(
-            req,
+            id,
             InFlightRpc {
                 kind,
-                deadline: MonoMs(now.0.saturating_add(match kind {
-                    InFlightKind::PairRequest => PAIR_NONCE_TIMEOUT_MS,
-                    InFlightKind::PairReveal | InFlightKind::PairConfirm => {
-                        crate::wire::APPROVAL_WINDOW_MS
-                    }
-                    _ => RPC_TIMEOUT_MS,
-                })),
+                conn,
+                session_gen: self.session_gen,
+                deadline: MonoMs(now.0.saturating_add(RPC_TIMEOUT_MS)),
             },
         );
         fx.push(PhoneEffect::SendWire {
             conn,
-            record: ClientRecord::new(req, message),
+            record: ClientRecord::new(id, message),
         });
-        req
+        id
+    }
+
+    fn send_pairing(
+        &mut self,
+        conn: ConnId,
+        message: ClientMessage,
+        fx: &mut Vec<PhoneEffect>,
+    ) -> ReqId {
+        let id = self.alloc_req();
+        fx.push(PhoneEffect::SendWire {
+            conn,
+            record: ClientRecord::new(id, message),
+        });
+        id
     }
 
     fn has_inflight(&self, kind: InFlightKind) -> bool {
-        self.in_flight.values().any(|rpc| rpc.kind == kind)
+        self.in_flight
+            .values()
+            .any(|rpc| rpc.kind == kind && rpc.session_gen == self.session_gen)
     }
 
-    fn current_attempt(&self) -> u32 {
-        match &self.lifecycle {
-            ConnLifecycle::Connecting { attempt, .. }
-            | ConnLifecycle::Reconnecting { attempt, .. } => *attempt,
-            _ => 0,
-        }
-    }
-
-    fn active_conn(&self) -> Option<ConnId> {
+    pub fn active_conn(&self) -> Option<ConnId> {
         match &self.lifecycle {
             ConnLifecycle::Connected(active) => Some(active.conn),
             _ => None,
@@ -860,7 +1097,7 @@ impl PhoneCore {
                 blob,
             }),
             Err(_) => {
-                self.error = Some(Failure::DesktopUnavailable);
+                self.error = Some(Failure::LocalStorageFailed);
             }
         }
     }
@@ -897,23 +1134,39 @@ impl PhoneCore {
         for rpc in self.in_flight.values() {
             consider(Some(rpc.deadline));
         }
+        for track in [&self.mic, &self.playback] {
+            if let StreamSignalState::Backoff { retry_at, .. } = track.state {
+                consider(Some(retry_at));
+            }
+        }
         best
     }
 
+    fn prune_failed_candidate(&mut self, failed: SocketAddr) {
+        if let Some(selected) = self.registry.selected()
+            && let Some(candidates) = self.discovery.get_mut(&selected)
+        {
+            candidates.retain(|&ep| ep != failed);
+        }
+    }
+
     fn sweep(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
-        // RPC deadlines: drop the tracking entry; a late reply is folded
-        // monotonically by the reply handler instead of corrupting state.
-        let expired: Vec<(ReqId, InFlightKind)> = self
+        // 1. Session RPC deadlines: ignore stale-generation entries.
+        let expired: Vec<(ReqId, InFlightRpc)> = self
             .in_flight
             .iter()
             .filter(|(_, rpc)| now.0 >= rpc.deadline.0)
-            .map(|(req, rpc)| (*req, rpc.kind))
+            .map(|(req, rpc)| (*req, *rpc))
             .collect();
         if !expired.is_empty() {
-            for (req, kind) in &expired {
+            let mut active_timeout = false;
+            for (req, rpc) in &expired {
                 self.in_flight.remove(req);
-                // Unwedge the stage/markers a timed-out RPC was driving.
-                match kind {
+                if rpc.session_gen != self.session_gen {
+                    continue;
+                }
+                active_timeout = true;
+                match rpc.kind {
                     InFlightKind::GetState | InFlightKind::GetOwnership => {
                         if self.stage == IntentStage::Handshaking {
                             self.stage = IntentStage::Synced;
@@ -924,25 +1177,67 @@ impl PhoneCore {
                             self.stage = IntentStage::Synced;
                         }
                     }
-                    InFlightKind::StartMic => self.mic_sent_epoch = None,
-                    InFlightKind::StartPlayback => self.playback_sent_epoch = None,
+                    InFlightKind::StartMic => {
+                        if matches!(self.mic.state, StreamSignalState::Starting { req: r, .. } if r == *req)
+                        {
+                            self.mic.state = StreamSignalState::Idle;
+                        }
+                    }
+                    InFlightKind::StartPlayback => {
+                        if matches!(self.playback.state, StreamSignalState::Starting { req: r, .. } if r == *req)
+                        {
+                            self.playback.state = StreamSignalState::Idle;
+                        }
+                    }
                     _ => {}
                 }
             }
-            self.error = Some(Failure::ControlTimeout);
+            if active_timeout {
+                self.error = Some(Failure::ControlTimeout);
+            }
         }
-        // Hardware open/close deadlines: a lost callback must not wedge.
-        let opening_expired = matches!(&self.hardware, HardwareAudioState::Opening { deadline, .. } if now.0 >= deadline.0);
-        if opening_expired {
-            self.hardware = HardwareAudioState::Closed;
+
+        // 2. Start backoff timers (#7).
+        if matches!(self.mic.state, StreamSignalState::Backoff { retry_at, .. } if now.0 >= retry_at.0)
+        {
+            self.mic.state = StreamSignalState::Idle;
+        }
+        if matches!(self.playback.state, StreamSignalState::Backoff { retry_at, .. } if now.0 >= retry_at.0)
+        {
+            self.playback.state = StreamSignalState::Idle;
+        }
+
+        // 3. Hardware open timeout (#2): transition Opening -> Closing and emit CloseAudio
+        //    so a late-completing Oboe open cannot leak capturing hardware.
+        let opening_expired = match &self.hardware {
+            HardwareAudioState::Opening {
+                want_mic,
+                want_playback,
+                deadline,
+                ..
+            } if now.0 >= deadline.0 => Some((*want_mic, *want_playback)),
+            _ => None,
+        };
+        if let Some((want_mic, want_playback)) = opening_expired {
+            if want_mic {
+                self.audio_failures.mark_stream(Stream::Mic);
+            }
+            if want_playback {
+                self.audio_failures.mark_stream(Stream::Playback);
+            }
             self.error = Some(Failure::AudioUnavailable);
+            self.close_hardware(now, fx);
         }
-        let closing_expired = matches!(&self.hardware, HardwareAudioState::Closing { deadline, .. } if now.0 >= deadline.0);
+
+        let closing_expired = matches!(
+            &self.hardware,
+            HardwareAudioState::Closing { deadline, .. } if now.0 >= deadline.0
+        );
         if closing_expired {
             self.hardware = HardwareAudioState::Closed;
         }
-        // Pairing deadlines (every phase, including Confirming).
-        let pairing_conn = self.pairing_conn();
+
+        // 4. Pairing deadlines (every phase, including Confirming).
         let pairing_expired = match &self.pairing {
             PairingClientState::Idle => false,
             PairingClientState::Connecting { deadline, .. }
@@ -952,17 +1247,21 @@ impl PhoneCore {
             | PairingClientState::AwaitingFinal { deadline, .. } => now.0 >= deadline.0,
         };
         if pairing_expired {
-            self.pairing = PairingClientState::Idle;
-            self.error = Some(Failure::PairingTimedOut);
-            if let Some(conn) = pairing_conn {
-                fx.push(PhoneEffect::CloseConnection { conn });
-            }
+            self.abort_pairing(fx, Some(Failure::PairingTimedOut));
         }
-        // Connection deadline.
-        let connecting_expired = matches!(&self.lifecycle, ConnLifecycle::Connecting { deadline, .. } if now.0 >= deadline.0);
-        if connecting_expired {
-            self.lifecycle = if self.intent.is_active() {
-                let attempt = self.current_attempt().saturating_add(1);
+
+        // 5. Connection deadline (#17): prune failed candidate and advance reconnect_attempt.
+        let connecting_expired = match &self.lifecycle {
+            ConnLifecycle::Connecting {
+                endpoint, deadline, ..
+            } if now.0 >= deadline.0 => Some(*endpoint),
+            _ => None,
+        };
+        if let Some(failed_endpoint) = connecting_expired {
+            self.prune_failed_candidate(failed_endpoint);
+            let next = if self.intent.is_active() {
+                self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                let attempt = self.reconnect_attempt;
                 ConnLifecycle::Reconnecting {
                     attempt,
                     retry_at: MonoMs(
@@ -971,21 +1270,27 @@ impl PhoneCore {
                     ),
                 }
             } else {
+                self.reconnect_attempt = 0;
                 ConnLifecycle::Idle
             };
+            self.set_lifecycle(next, fx);
             self.error = Some(Failure::ConnectTimeout);
         }
-        // Reconnect retry.
-        let retry_due = matches!(&self.lifecycle, ConnLifecycle::Reconnecting { retry_at, .. } if now.0 >= retry_at.0);
+
+        // 6. Reconnect retry.
+        let retry_due = matches!(
+            &self.lifecycle,
+            ConnLifecycle::Reconnecting { retry_at, .. } if now.0 >= retry_at.0
+        );
         if retry_due && self.intent.is_active() {
-            let attempt = self.current_attempt();
+            let attempt = self.reconnect_attempt;
             self.start_connecting(now, attempt, fx);
         }
     }
 
     fn start_connecting(&mut self, now: MonoMs, attempt: u32, fx: &mut Vec<PhoneEffect>) {
         let Some(selected) = self.registry.selected_desktop().cloned() else {
-            self.lifecycle = ConnLifecycle::NoDesktop;
+            self.set_lifecycle(ConnLifecycle::NoDesktop, fx);
             self.error = Some(Failure::NoDesktopSelected);
             return;
         };
@@ -999,31 +1304,57 @@ impl PhoneCore {
             .and_then(|candidates| candidates.last())
             .copied()
             .unwrap_or_else(|| selected.verified_endpoint());
-        self.lifecycle = ConnLifecycle::Connecting {
+        self.set_lifecycle(
+            ConnLifecycle::Connecting {
+                op,
+                endpoint,
+                deadline: MonoMs(now.0.saturating_add(CONNECT_DEADLINE_MS)),
+                attempt,
+            },
+            fx,
+        );
+        fx.push(PhoneEffect::OpenConnection {
             op,
             endpoint,
-            deadline: MonoMs(now.0.saturating_add(CONNECT_DEADLINE_MS)),
-            attempt,
-        };
-        fx.push(PhoneEffect::OpenConnection { op, endpoint });
+            tls: ConnectTls::Pinned {
+                cert: selected.certificate().clone(),
+            },
+        });
     }
 
     fn user_start(&mut self, intent: AudioIntent, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
         self.intent = intent;
         self.error = None;
+        self.audio_failures = AudioFailures::default();
+        if matches!(
+            self.mic.state,
+            StreamSignalState::BlockedRoute
+                | StreamSignalState::Backoff { .. }
+                | StreamSignalState::LatchedError
+        ) {
+            self.mic.state = StreamSignalState::Idle;
+        }
+        if matches!(
+            self.playback.state,
+            StreamSignalState::BlockedRoute
+                | StreamSignalState::Backoff { .. }
+                | StreamSignalState::LatchedError
+        ) {
+            self.playback.state = StreamSignalState::Idle;
+        }
         match &self.lifecycle {
             ConnLifecycle::Connected(active) => {
                 let conn = active.conn;
                 match self.stage {
                     IntentStage::Synced => self.begin_apply(now, conn, fx),
                     IntentStage::StartingStreams => self.ensure_streams_started(now, fx),
-                    IntentStage::Handshaking | IntentStage::Acquiring => {
-                        self.ensure_streams_started(now, fx)
-                    }
+                    // Never open hardware or send Start before handshake/Acquire completes (#15).
+                    IntentStage::Handshaking | IntentStage::Acquiring => {}
                 }
             }
             ConnLifecycle::Connecting { .. } => {}
             ConnLifecycle::Reconnecting { .. } | ConnLifecycle::Idle => {
+                self.reconnect_attempt = 0;
                 self.start_connecting(now, 0, fx);
             }
             ConnLifecycle::NoDesktop => self.error = Some(Failure::NoDesktopSelected),
@@ -1031,66 +1362,137 @@ impl PhoneCore {
         }
     }
 
+    fn stop_active_streams(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
+        let Some(conn) = self.active_conn() else {
+            return;
+        };
+        if self.mic.is_active_or_starting() && !self.has_inflight(InFlightKind::StopMic) {
+            self.send_session(
+                now,
+                conn,
+                InFlightKind::StopMic,
+                ClientMessage::Stop {
+                    stream: Stream::Mic,
+                },
+                fx,
+            );
+        }
+        if self.playback.is_active_or_starting() && !self.has_inflight(InFlightKind::StopPlayback) {
+            self.send_session(
+                now,
+                conn,
+                InFlightKind::StopPlayback,
+                ClientMessage::Stop {
+                    stream: Stream::Playback,
+                },
+                fx,
+            );
+        }
+        self.mic.state = StreamSignalState::Idle;
+        self.playback.state = StreamSignalState::Idle;
+        if self.owned_by_self() && !self.has_inflight(InFlightKind::Release) {
+            if let Some(current) = self.ownership.take() {
+                self.min_ownership_gen = Generation(current.generation.0.saturating_add(1));
+            }
+            self.send_session(
+                now,
+                conn,
+                InFlightKind::Release,
+                ClientMessage::Release {},
+                fx,
+            );
+        }
+    }
+
     fn user_stop(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
         self.intent = AudioIntent::Stopped;
         self.stage = IntentStage::Synced;
+        self.reconnect_attempt = 0;
         self.session_gen = self.session_gen.saturating_add(1);
+        self.in_flight.retain(|_, rpc| {
+            matches!(
+                rpc.kind,
+                InFlightKind::StopMic | InFlightKind::StopPlayback | InFlightKind::Release
+            )
+        });
         match &mut self.lifecycle {
             ConnLifecycle::Connecting { .. } | ConnLifecycle::Reconnecting { .. } => {
-                self.lifecycle = if self.registry.selected().is_some() {
+                let next = if self.registry.selected().is_some() {
                     ConnLifecycle::Idle
                 } else {
                     ConnLifecycle::NoDesktop
                 };
+                self.set_lifecycle(next, fx);
             }
             _ => {}
         }
+        self.stop_active_streams(now, fx);
+        self.close_hardware(now, fx);
+    }
+
+    fn user_set_muted(&mut self, now: MonoMs, muted: bool, fx: &mut Vec<PhoneEffect>) {
+        let unmuted_active = match &mut self.intent {
+            AudioIntent::Stopped => return,
+            AudioIntent::Active { directions, .. } => match directions {
+                ActiveDirections::MicOnly { muted: current }
+                | ActiveDirections::Duplex { muted: current } => {
+                    *current = muted;
+                    !muted
+                }
+                ActiveDirections::PlaybackOnly => return,
+            },
+        };
+        if unmuted_active
+            && self.stage == IntentStage::Synced
+            && let Some(conn) = self.active_conn()
+        {
+            self.begin_apply(now, conn, fx);
+        }
+    }
+
+    fn user_connect(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
+        if self.registry.selected().is_none() {
+            return;
+        }
+        self.error = None;
+        match &self.lifecycle {
+            ConnLifecycle::Idle => {
+                self.reconnect_attempt = 0;
+                self.start_connecting(now, 0, fx);
+            }
+            ConnLifecycle::Reconnecting { attempt, .. } => {
+                let attempt = *attempt;
+                self.reconnect_attempt = attempt;
+                self.start_connecting(now, attempt, fx);
+            }
+            _ => {}
+        }
+    }
+
+    fn user_disconnect(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
+        self.intent = AudioIntent::Stopped;
+        self.session_gen = self.session_gen.saturating_add(1);
         if let Some(conn) = self.active_conn() {
-            if self.running.mic.is_some() || self.mic_sent_epoch.is_some() {
-                self.send(
-                    now,
-                    conn,
-                    InFlightKind::StopMic,
-                    ClientMessage::Stop {
-                        stream: Stream::Mic,
-                    },
-                    fx,
-                );
-            }
-            if self.running.playback.is_some() || self.playback_sent_epoch.is_some() {
-                self.send(
-                    now,
-                    conn,
-                    InFlightKind::StopPlayback,
-                    ClientMessage::Stop {
-                        stream: Stream::Playback,
-                    },
-                    fx,
-                );
-            }
-            self.mic_sent_epoch = None;
-            self.playback_sent_epoch = None;
-            if self.owned_by_self() {
-                self.send(
-                    now,
-                    conn,
-                    InFlightKind::Release,
-                    ClientMessage::Release {},
-                    fx,
-                );
-            }
+            self.stop_active_streams(now, fx);
+            fx.push(PhoneEffect::CloseConnection { conn });
         }
-        match &self.hardware {
-            HardwareAudioState::Open { .. } | HardwareAudioState::Opening { .. } => {
-                let op = self.next_op();
-                self.hardware = HardwareAudioState::Closing {
-                    op,
-                    deadline: MonoMs(now.0.saturating_add(AUDIO_OPEN_TIMEOUT_MS)),
-                };
-                fx.push(PhoneEffect::CloseAudio { op });
-            }
-            _ => {}
+        self.mic.clear_on_disconnect();
+        self.playback.clear_on_disconnect();
+        self.reset_desktop_scoped();
+        let next = if self.registry.selected().is_some() {
+            ConnLifecycle::Idle
+        } else {
+            ConnLifecycle::NoDesktop
+        };
+        self.set_lifecycle(next, fx);
+        self.close_hardware(now, fx);
+    }
+
+    fn user_cancel_pair(&mut self, fx: &mut Vec<PhoneEffect>) {
+        if matches!(self.pairing, PairingClientState::Idle) {
+            return;
         }
+        self.abort_pairing(fx, None);
     }
 
     fn user_select(&mut self, now: MonoMs, fingerprint: Fingerprint, fx: &mut Vec<PhoneEffect>) {
@@ -1100,88 +1502,77 @@ impl PhoneCore {
         }
         self.persist_registry(fx);
         self.session_gen = self.session_gen.saturating_add(1);
+        let previous = self.active_conn();
+        self.mic.clear_on_disconnect();
+        self.playback.clear_on_disconnect();
         self.reset_desktop_scoped();
-        let previous = match &self.lifecycle {
-            ConnLifecycle::Connected(active) if active.fingerprint != fingerprint => {
-                Some(active.conn)
-            }
-            _ => None,
-        };
-        if let Some(old_conn) = previous {
-            fx.push(PhoneEffect::CloseConnection { conn: old_conn });
+        self.error = None;
+        if let Some(conn) = previous {
+            fx.push(PhoneEffect::CloseConnection { conn });
         }
-        let same_conn = match &self.lifecycle {
-            ConnLifecycle::Connected(active) if active.fingerprint == fingerprint => {
-                Some(active.conn)
-            }
-            _ => None,
-        };
-        match &self.lifecycle {
-            ConnLifecycle::Revoked => self.lifecycle = ConnLifecycle::Idle,
-            ConnLifecycle::Connected(_) if same_conn.is_some() => {
-                // Staying on the same connection, but the scoped reset
-                // dropped the handshake stage: re-drive the apply flow
-                // so hardware/intent reconciliation still runs.
-                if self.intent.is_active()
-                    && let Some(conn) = same_conn
-                {
-                    self.begin_apply(now, conn, fx);
-                }
-            }
-            ConnLifecycle::Connected(_)
-            | ConnLifecycle::Connecting { .. }
-            | ConnLifecycle::Reconnecting { .. } => {
-                if self.intent.is_active() {
-                    let attempt = self.current_attempt();
-                    self.start_connecting(now, attempt, fx);
-                } else {
-                    self.lifecycle = ConnLifecycle::Idle;
-                }
-            }
-            ConnLifecycle::Idle | ConnLifecycle::NoDesktop => {}
+        if self.intent.is_active() {
+            self.start_connecting(now, 0, fx);
+        } else {
+            let next = if self.registry.selected().is_some() {
+                ConnLifecycle::Idle
+            } else {
+                ConnLifecycle::NoDesktop
+            };
+            self.set_lifecycle(next, fx);
         }
     }
 
-    fn user_forget(&mut self, fingerprint: Fingerprint, fx: &mut Vec<PhoneEffect>) {
+    fn user_forget(&mut self, now: MonoMs, fingerprint: Fingerprint, fx: &mut Vec<PhoneEffect>) {
         self.pairing_forgotten.insert(fingerprint);
         let was_selected = self.registry.selected() == Some(fingerprint);
         self.registry.forget(&fingerprint);
         self.discovery.remove(&fingerprint);
         self.persist_registry(fx);
-        self.session_gen = self.session_gen.saturating_add(1);
         if was_selected {
-            if let ConnLifecycle::Connected(active) = &self.lifecycle
-                && active.fingerprint == fingerprint
-            {
-                let conn = active.conn;
+            self.intent = AudioIntent::Stopped;
+            self.stage = IntentStage::Synced;
+            self.session_gen = self.session_gen.saturating_add(1);
+            let previous = self.active_conn();
+            self.stop_active_streams(now, fx);
+            if let Some(conn) = previous {
                 fx.push(PhoneEffect::CloseConnection { conn });
             }
-            self.lifecycle = ConnLifecycle::NoDesktop;
+            self.close_hardware(now, fx);
+            self.mic.clear_on_disconnect();
+            self.playback.clear_on_disconnect();
             self.reset_desktop_scoped();
+            self.error = None;
+            let next = if self.registry.selected().is_some() {
+                ConnLifecycle::Idle
+            } else {
+                ConnLifecycle::NoDesktop
+            };
+            self.set_lifecycle(next, fx);
         }
     }
 
     fn reset_desktop_scoped(&mut self) {
         self.ownership = None;
-        self.running = RunningStreams::default();
+        self.min_ownership_gen = Generation(0);
         self.desktop_routes = None;
         self.revision = Revision(0);
-        self.mic_sent_epoch = None;
-        self.playback_sent_epoch = None;
+        self.mic.reset_desktop_state();
+        self.playback.reset_desktop_state();
+        self.audio_failures = AudioFailures::default();
         self.stage = IntentStage::Synced;
-        self.in_flight.retain(|_, rpc| rpc.kind.is_pairing());
+        self.in_flight.clear();
     }
 
     fn begin_apply(&mut self, now: MonoMs, conn: ConnId, fx: &mut Vec<PhoneEffect>) {
         self.stage = IntentStage::Handshaking;
-        self.send(
+        self.send_session(
             now,
             conn,
             InFlightKind::GetState,
             ClientMessage::GetState {},
             fx,
         );
-        self.send(
+        self.send_session(
             now,
             conn,
             InFlightKind::GetOwnership,
@@ -1199,6 +1590,7 @@ impl PhoneCore {
         {
             return;
         }
+        self.reconnect_attempt = 0;
         if !self.intent.is_active() {
             self.stage = IntentStage::Synced;
             return;
@@ -1210,13 +1602,13 @@ impl PhoneCore {
         if self.owned_by_self() {
             self.stage = IntentStage::StartingStreams;
             self.ensure_streams_started(now, fx);
-        } else if !self.intent.mic_effective() && !self.intent.playback_effective() {
-            // Nothing effectively wanted: never steal the lease, not even
-            // with an explicit takeover generation.
+        } else if !self.intent.mic_wanted() && !self.intent.playback_effective() {
+            // Nothing wanted: never steal the lease, not even with an
+            // explicit takeover generation.
             self.stage = IntentStage::Synced;
         } else if let Some(conn) = self.active_conn() {
             self.stage = IntentStage::Acquiring;
-            self.send(
+            self.send_session(
                 now,
                 conn,
                 InFlightKind::Acquire,
@@ -1233,34 +1625,60 @@ impl PhoneCore {
     /// effectively wanted (or any direction while not connected+owned),
     /// then drives streams toward intent when connected and owned.
     fn reconcile(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
-        let fault_clears = match &self.error {
-            Some(Failure::AudioFault {
-                stream: Stream::Mic,
-            }) => !self.intent.mic_effective(),
-            Some(Failure::AudioFault {
-                stream: Stream::Playback,
-            }) => !self.intent.playback_effective(),
-            _ => false,
-        };
-        if fault_clears {
-            self.error = None;
+        if !self.intent.mic_wanted() {
+            self.audio_failures.mic = false;
+            if matches!(
+                self.error,
+                Some(Failure::AudioFault {
+                    stream: Stream::Mic
+                })
+            ) {
+                self.error = None;
+            }
+        }
+        if !self.intent.playback_effective() {
+            self.audio_failures.playback = false;
+            if matches!(
+                self.error,
+                Some(Failure::AudioFault {
+                    stream: Stream::Playback
+                })
+            ) {
+                self.error = None;
+            }
         }
         let connected_owned = self.active_conn().is_some() && self.owned_by_self();
-        let want_mic = self.intent.mic_effective();
+        let want_mic = self.intent.mic_wanted();
         let want_playback = self.intent.playback_effective();
+        let desired_path = match &self.intent {
+            AudioIntent::Active { config, .. } => Some(config.path),
+            AudioIntent::Stopped => None,
+        };
         let should_close = match &self.hardware {
             HardwareAudioState::Open {
                 has_mic,
                 has_playback,
-            } => !connected_owned || (!want_mic && *has_mic) || (!want_playback && *has_playback),
+                path,
+            } => {
+                let excess = (*has_mic && !want_mic) || (*has_playback && !want_playback);
+                let missing = (want_mic && !*has_mic && !self.audio_failures.contains(Stream::Mic))
+                    || (want_playback
+                        && !*has_playback
+                        && !self.audio_failures.contains(Stream::Playback));
+                let path_changed = desired_path.is_some_and(|next_path| next_path != *path);
+                !connected_owned || excess || missing || path_changed
+            }
             HardwareAudioState::Opening {
                 want_mic: opening_mic,
                 want_playback: opening_playback,
+                path,
                 ..
             } => {
+                let path_changed = desired_path.is_some_and(|next_path| next_path != *path);
                 !connected_owned
-                    || (!want_mic && *opening_mic)
-                    || (!want_playback && *opening_playback)
+                    || (*opening_mic && !want_mic)
+                    || (*opening_playback && !want_playback)
+                    || path_changed
             }
             _ => false,
         };
@@ -1268,25 +1686,28 @@ impl PhoneCore {
             self.close_hardware(now, fx);
             return;
         }
-        if connected_owned && self.intent.is_active() {
+        if connected_owned && self.intent.is_active() && self.stage == IntentStage::StartingStreams
+        {
             self.ensure_streams_started(now, fx);
         }
     }
+
     fn ensure_streams_started(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
-        if !self.intent.is_active() {
+        if !self.intent.is_active() || self.stage != IntentStage::StartingStreams {
             return;
         }
         let Some(conn) = self.active_conn() else {
             return;
         };
-        let want_mic = self.intent.mic_effective();
+        let want_mic = self.intent.mic_wanted();
         let want_playback = self.intent.playback_effective();
-        if !want_mic
-            && (self.running.mic.is_some() || self.mic_sent_epoch.is_some())
+        let stream_mic = self.intent.mic_effective();
+        if !stream_mic
+            && self.mic.is_active_or_starting()
             && !self.has_inflight(InFlightKind::StopMic)
         {
-            self.mic_sent_epoch = None;
-            self.send(
+            self.mic.state = StreamSignalState::Idle;
+            self.send_session(
                 now,
                 conn,
                 InFlightKind::StopMic,
@@ -1297,11 +1718,11 @@ impl PhoneCore {
             );
         }
         if !want_playback
-            && (self.running.playback.is_some() || self.playback_sent_epoch.is_some())
+            && self.playback.is_active_or_starting()
             && !self.has_inflight(InFlightKind::StopPlayback)
         {
-            self.playback_sent_epoch = None;
-            self.send(
+            self.playback.state = StreamSignalState::Idle;
+            self.send_session(
                 now,
                 conn,
                 InFlightKind::StopPlayback,
@@ -1318,6 +1739,7 @@ impl PhoneCore {
         match &self.hardware {
             HardwareAudioState::Closed => {
                 if (want_mic || want_playback)
+                    && !self.audio_failures.blocks(want_mic, want_playback)
                     && self.owned_by_self()
                     && let Some(config) = config
                 {
@@ -1326,6 +1748,7 @@ impl PhoneCore {
                         op,
                         want_mic,
                         want_playback,
+                        path: config.path,
                         deadline: MonoMs(now.0.saturating_add(AUDIO_OPEN_TIMEOUT_MS)),
                     };
                     fx.push(PhoneEffect::OpenAudio {
@@ -1339,9 +1762,15 @@ impl PhoneCore {
             HardwareAudioState::Open {
                 has_mic,
                 has_playback,
+                path,
             } => {
-                let unwanted = (!want_mic && *has_mic) || (!want_playback && *has_playback);
-                if unwanted {
+                let excess = (*has_mic && !want_mic) || (*has_playback && !want_playback);
+                let missing = (want_mic && !*has_mic && !self.audio_failures.contains(Stream::Mic))
+                    || (want_playback
+                        && !*has_playback
+                        && !self.audio_failures.contains(Stream::Playback));
+                let path_changed = config.is_some_and(|cfg| cfg.path != *path);
+                if excess || missing || path_changed {
                     let op = self.next_op();
                     self.hardware = HardwareAudioState::Closing {
                         op,
@@ -1356,22 +1785,23 @@ impl PhoneCore {
         }
     }
 
-    /// Epoch space exhausted: fail loudly, close, and reconnect into a
-    /// fresh per-connection epoch space instead of wrapping to 1 and
-    /// deadlocking against the desktop's monotonic validation.
-    fn epoch_exhausted(&mut self, now: MonoMs, conn: ConnId, fx: &mut Vec<PhoneEffect>, mic: bool) {
+    fn epoch_exhausted(
+        &mut self,
+        now: MonoMs,
+        conn: ConnId,
+        fx: &mut Vec<PhoneEffect>,
+        _mic: bool,
+    ) {
         self.error = Some(Failure::EpochExhausted);
-        if mic {
-            self.mic_epoch = 0;
-            self.mic_sent_epoch = None;
-        } else {
-            self.playback_epoch = 0;
-            self.playback_sent_epoch = None;
-        }
+        self.mic.clear_on_disconnect();
+        self.playback.clear_on_disconnect();
+        self.session_gen = self.session_gen.saturating_add(1);
         self.close_hardware(now, fx);
+        self.reset_desktop_scoped();
         fx.push(PhoneEffect::CloseConnection { conn });
-        let attempt = self.current_attempt().saturating_add(1);
-        self.lifecycle = if self.registry.selected().is_some() {
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        let attempt = self.reconnect_attempt;
+        let next = if self.registry.selected().is_some() {
             ConnLifecycle::Reconnecting {
                 attempt,
                 retry_at: MonoMs(
@@ -1382,7 +1812,7 @@ impl PhoneCore {
         } else {
             ConnLifecycle::NoDesktop
         };
-        self.stage = IntentStage::Synced;
+        self.set_lifecycle(next, fx);
     }
 
     fn send_starts(&mut self, now: MonoMs, conn: ConnId, fx: &mut Vec<PhoneEffect>) {
@@ -1392,17 +1822,17 @@ impl PhoneCore {
         let HardwareAudioState::Open {
             has_mic,
             has_playback,
+            ..
         } = self.hardware
         else {
             return;
         };
-        if self.intent.mic_effective() && has_mic && self.mic_sent_epoch.is_none() {
-            match self.mic_epoch.checked_add(1) {
+        if self.intent.mic_effective() && has_mic && self.mic.can_start() {
+            match self.mic.epoch.checked_add(1) {
                 Some(next) => {
-                    self.mic_epoch = next;
+                    self.mic.epoch = next;
                     let epoch = Epoch::new(next).unwrap_or(Epoch::MIN);
-                    self.mic_sent_epoch = Some(epoch);
-                    self.send(
+                    let req = self.send_session(
                         now,
                         conn,
                         InFlightKind::StartMic,
@@ -1412,6 +1842,7 @@ impl PhoneCore {
                         },
                         fx,
                     );
+                    self.mic.state = StreamSignalState::Starting { req, epoch };
                 }
                 None => {
                     self.epoch_exhausted(now, conn, fx, true);
@@ -1419,13 +1850,12 @@ impl PhoneCore {
                 }
             }
         }
-        if self.intent.playback_effective() && has_playback && self.playback_sent_epoch.is_none() {
-            match self.playback_epoch.checked_add(1) {
+        if self.intent.playback_effective() && has_playback && self.playback.can_start() {
+            match self.playback.epoch.checked_add(1) {
                 Some(next) => {
-                    self.playback_epoch = next;
+                    self.playback.epoch = next;
                     let epoch = Epoch::new(next).unwrap_or(Epoch::MIN);
-                    self.playback_sent_epoch = Some(epoch);
-                    self.send(
+                    let req = self.send_session(
                         now,
                         conn,
                         InFlightKind::StartPlayback,
@@ -1435,6 +1865,7 @@ impl PhoneCore {
                         },
                         fx,
                     );
+                    self.playback.state = StreamSignalState::Starting { req, epoch };
                 }
                 None => self.epoch_exhausted(now, conn, fx, false),
             }
@@ -1449,30 +1880,48 @@ impl PhoneCore {
         has_playback: bool,
         fx: &mut Vec<PhoneEffect>,
     ) {
-        let (want_mic, want_playback) = match &self.hardware {
+        let (want_mic, want_playback, path) = match &self.hardware {
             HardwareAudioState::Opening {
                 op: opening,
                 want_mic,
                 want_playback,
+                path,
                 ..
-            } if *opening == op => (*want_mic, *want_playback),
-            _ => return, // stale: a stop already superseded this opening
+            } if *opening == op => (*want_mic, *want_playback, *path),
+            _ => {
+                // Late open completion after timeout/stop: close leaked backend immediately (#2).
+                if matches!(self.hardware, HardwareAudioState::Closed) && (has_mic || has_playback)
+                {
+                    let close_op = self.next_op();
+                    self.hardware = HardwareAudioState::Closing {
+                        op: close_op,
+                        deadline: MonoMs(now.0.saturating_add(AUDIO_OPEN_TIMEOUT_MS)),
+                    };
+                    fx.push(PhoneEffect::CloseAudio { op: close_op });
+                }
+                return;
+            }
         };
-        // Partial open: surface the refused direction, keep the other.
         if want_mic && !has_mic {
+            self.audio_failures.mark_stream(Stream::Mic);
             self.error = Some(Failure::AudioFault {
                 stream: Stream::Mic,
             });
         } else if want_playback && !has_playback {
+            self.audio_failures.mark_stream(Stream::Playback);
             self.error = Some(Failure::AudioFault {
                 stream: Stream::Playback,
             });
-        } else if matches!(self.error, Some(Failure::AudioFault { .. })) {
+        } else if matches!(
+            self.error,
+            Some(Failure::AudioUnavailable | Failure::AudioFault { .. })
+        ) {
             self.error = None;
         }
         self.hardware = HardwareAudioState::Open {
             has_mic,
             has_playback,
+            path,
         };
         if self.intent.is_active() {
             self.ensure_streams_started(now, fx);
@@ -1486,11 +1935,26 @@ impl PhoneCore {
         }
     }
 
-    fn connect_failed(&mut self, now: MonoMs, op: OpId, failure: Failure) {
-        if matches!(&self.lifecycle, ConnLifecycle::Connecting { op: connecting, .. } if *connecting == op)
-        {
-            self.lifecycle = if self.intent.is_active() {
-                let attempt = self.current_attempt().saturating_add(1);
+    fn connect_failed(
+        &mut self,
+        now: MonoMs,
+        op: OpId,
+        failure: Failure,
+        fx: &mut Vec<PhoneEffect>,
+    ) {
+        let failed_endpoint = match &self.lifecycle {
+            ConnLifecycle::Connecting {
+                op: connecting,
+                endpoint,
+                ..
+            } if *connecting == op => Some(*endpoint),
+            _ => None,
+        };
+        if let Some(failed_endpoint) = failed_endpoint {
+            self.prune_failed_candidate(failed_endpoint);
+            let next = if self.intent.is_active() {
+                self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                let attempt = self.reconnect_attempt;
                 ConnLifecycle::Reconnecting {
                     attempt,
                     retry_at: MonoMs(
@@ -1499,13 +1963,14 @@ impl PhoneCore {
                     ),
                 }
             } else {
+                self.reconnect_attempt = 0;
                 ConnLifecycle::Idle
             };
+            self.set_lifecycle(next, fx);
             self.error = Some(failure);
         } else if matches!(&self.pairing, PairingClientState::Connecting { op: pairing_op, .. } if *pairing_op == op)
         {
-            self.pairing = PairingClientState::Idle;
-            self.error = Some(failure);
+            self.abort_pairing(fx, Some(failure));
         }
     }
 
@@ -1546,13 +2011,15 @@ impl PhoneCore {
         }
         let Some(selected) = self.registry.selected_desktop().cloned() else {
             fx.push(PhoneEffect::CloseConnection { conn });
-            self.lifecycle = ConnLifecycle::NoDesktop;
+            self.set_lifecycle(ConnLifecycle::NoDesktop, fx);
             return;
         };
         if selected.certificate() != &verified_cert {
             fx.push(PhoneEffect::CloseConnection { conn });
-            self.lifecycle = ConnLifecycle::Idle;
+            self.set_lifecycle(ConnLifecycle::Idle, fx);
             self.error = Some(Failure::IdentityChanged);
+            self.intent = AudioIntent::Stopped;
+            self.reconnect_attempt = 0;
             self.session_gen = self.session_gen.saturating_add(1);
             return;
         }
@@ -1563,11 +2030,15 @@ impl PhoneCore {
         {
             self.persist_registry(fx);
         }
-        self.lifecycle = ConnLifecycle::Connected(ActiveConn {
-            conn,
-            endpoint,
-            fingerprint,
-        });
+        self.error = None;
+        self.promote_connected(
+            ActiveConn {
+                conn,
+                endpoint,
+                fingerprint,
+            },
+            fx,
+        );
         self.session_gen = self.session_gen.saturating_add(1);
         // Every fresh connection starts with clean desktop-scoped state, so
         // a restarted desktop at a lower revision can never wedge this
@@ -1583,48 +2054,46 @@ impl PhoneCore {
         code: crate::types::CloseCode,
         fx: &mut Vec<PhoneEffect>,
     ) {
-        if matches!(self.pairing, PairingClientState::Connecting { .. })
-            || (self.pairing_conn() == Some(conn)
-                && !matches!(self.pairing, PairingClientState::Idle))
-        {
+        if self.pairing_conn() == Some(conn) && !matches!(self.pairing, PairingClientState::Idle) {
+            // The connection is already gone; clear the pairing state
+            // without emitting a redundant CloseConnection for it.
             self.pairing = PairingClientState::Idle;
+            self.pairing_forgotten.clear();
             self.error = Some(Failure::PairingFailed {
                 outcome: crate::wire::PairFinalOutcome::Cancelled,
             });
         }
         let was_active =
             matches!(&self.lifecycle, ConnLifecycle::Connected(active) if active.conn == conn);
-        let previous_ownership = self.ownership.clone();
-        // Any disconnect closes the hardware: a stale disconnect for a
-        // previous connection must not strand an open mic either.
-        self.close_hardware(now, fx);
         if was_active {
+            let previous_ownership = self.ownership.clone();
             self.session_gen = self.session_gen.saturating_add(1);
-            self.ownership = None;
-            self.running = RunningStreams::default();
-            self.mic_sent_epoch = None;
-            self.playback_sent_epoch = None;
-            self.stage = IntentStage::Synced;
-            self.in_flight.retain(|_, rpc| rpc.kind.is_pairing());
+            self.close_hardware(now, fx);
+            self.mic.clear_on_disconnect();
+            self.playback.clear_on_disconnect();
+            self.reset_desktop_scoped();
+            let idle = if self.registry.selected().is_some() {
+                ConnLifecycle::Idle
+            } else {
+                ConnLifecycle::NoDesktop
+            };
             match code {
                 crate::types::CloseCode::Forgotten => {
-                    self.lifecycle = ConnLifecycle::Revoked;
+                    self.intent = AudioIntent::Stopped;
+                    self.reconnect_attempt = 0;
+                    self.set_lifecycle(ConnLifecycle::Revoked, fx);
                     self.error = Some(Failure::Revoked);
                 }
                 crate::types::CloseCode::Storage => {
-                    self.lifecycle = if self.registry.selected().is_some() {
-                        ConnLifecycle::Idle
-                    } else {
-                        ConnLifecycle::NoDesktop
-                    };
+                    self.intent = AudioIntent::Stopped;
+                    self.reconnect_attempt = 0;
+                    self.set_lifecycle(idle, fx);
                     self.error = Some(Failure::DesktopStorageFailed);
                 }
                 crate::types::CloseCode::Moved => {
-                    self.lifecycle = if self.registry.selected().is_some() {
-                        ConnLifecycle::Idle
-                    } else {
-                        ConnLifecycle::NoDesktop
-                    };
+                    self.intent = AudioIntent::Stopped;
+                    self.reconnect_attempt = 0;
+                    self.set_lifecycle(idle, fx);
                     self.error = Some(Failure::InUse {
                         owner: None,
                         generation: Generation(
@@ -1637,34 +2106,105 @@ impl PhoneCore {
                 crate::types::CloseCode::Failed => {
                     // Non-retryable: same manual-recovery stop as
                     // Forgotten/Storage, never an auto-reconnect loop.
-                    self.lifecycle = if self.registry.selected().is_some() {
-                        ConnLifecycle::Idle
-                    } else {
-                        ConnLifecycle::NoDesktop
-                    };
+                    self.intent = AudioIntent::Stopped;
+                    self.reconnect_attempt = 0;
+                    self.set_lifecycle(idle, fx);
                     self.error = Some(Failure::DesktopUnavailable);
                 }
                 crate::types::CloseCode::Ended => {
                     if self.intent.is_active() && self.registry.selected().is_some() {
-                        let attempt = self.current_attempt().saturating_add(1);
-                        self.lifecycle = ConnLifecycle::Reconnecting {
-                            attempt,
-                            retry_at: MonoMs(
-                                now.0
-                                    .saturating_add(reconnect_delay(attempt, self.jitter_sample).0),
-                            ),
-                        };
+                        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                        let attempt = self.reconnect_attempt;
+                        self.set_lifecycle(
+                            ConnLifecycle::Reconnecting {
+                                attempt,
+                                retry_at: MonoMs(now.0.saturating_add(
+                                    reconnect_delay(attempt, self.jitter_sample).0,
+                                )),
+                            },
+                            fx,
+                        );
                     } else {
-                        self.lifecycle = if self.registry.selected().is_some() {
-                            ConnLifecycle::Idle
-                        } else {
-                            ConnLifecycle::NoDesktop
-                        };
+                        self.reconnect_attempt = 0;
+                        self.set_lifecycle(idle, fx);
                     }
                 }
             }
         }
     }
+    fn set_lifecycle(&mut self, next: ConnLifecycle, fx: &mut Vec<PhoneEffect>) {
+        self.transition_lifecycle(next, false, fx);
+    }
+
+    fn promote_connected(&mut self, active: ActiveConn, fx: &mut Vec<PhoneEffect>) {
+        self.transition_lifecycle(ConnLifecycle::Connected(active), true, fx);
+    }
+
+    fn transition_lifecycle(
+        &mut self,
+        next: ConnLifecycle,
+        connected_success: bool,
+        fx: &mut Vec<PhoneEffect>,
+    ) {
+        let old = std::mem::replace(&mut self.lifecycle, next);
+        if let ConnLifecycle::Connecting { op, .. } = old {
+            let retained = match &self.lifecycle {
+                ConnLifecycle::Connecting { op: next_op, .. } => *next_op == op,
+                ConnLifecycle::Connected(_) => connected_success,
+                _ => false,
+            };
+            if !retained {
+                fx.push(PhoneEffect::CancelDial { op });
+            }
+        }
+    }
+
+    fn pairing_session_id(&self) -> Option<DeviceId> {
+        match &self.pairing {
+            PairingClientState::Idle => None,
+            PairingClientState::Connecting { id, .. }
+            | PairingClientState::AwaitingNonce { id, .. }
+            | PairingClientState::AwaitingApproval { id, .. }
+            | PairingClientState::Confirming { id, .. }
+            | PairingClientState::AwaitingFinal { id, .. } => Some(*id),
+        }
+    }
+
+    fn abort_pairing(&mut self, fx: &mut Vec<PhoneEffect>, failure: Option<Failure>) {
+        let pairing = std::mem::replace(&mut self.pairing, PairingClientState::Idle);
+        self.pairing_forgotten.clear();
+        let (dial, conn) = match pairing {
+            PairingClientState::Idle => (None, None),
+            PairingClientState::Connecting { op, .. } => (Some(op), None),
+            PairingClientState::AwaitingNonce { conn, .. }
+            | PairingClientState::AwaitingApproval { conn, .. }
+            | PairingClientState::Confirming { conn, .. }
+            | PairingClientState::AwaitingFinal { conn, .. } => (None, Some(conn)),
+        };
+        if let Some(op) = dial {
+            fx.push(PhoneEffect::CancelDial { op });
+        }
+        if let Some(conn) = conn
+            && self.active_conn() != Some(conn)
+        {
+            fx.push(PhoneEffect::CloseConnection { conn });
+        }
+        if failure.is_some() {
+            self.error = failure;
+        }
+    }
+
+    fn fail_audio_open(&mut self, want_mic: bool, want_playback: bool, failure: Failure) {
+        if want_mic {
+            self.audio_failures.mark_stream(Stream::Mic);
+        }
+        if want_playback {
+            self.audio_failures.mark_stream(Stream::Playback);
+        }
+        self.error = Some(failure);
+        self.hardware = HardwareAudioState::Closed;
+    }
+
     fn pairing_conn(&self) -> Option<ConnId> {
         match &self.pairing {
             PairingClientState::Idle | PairingClientState::Connecting { .. } => None,
@@ -1685,34 +2225,31 @@ impl PhoneCore {
     ) {
         let PairingClientState::Connecting {
             id,
-            name,
-            expected,
+            phone_name,
+            desktop_name,
             trust,
             phone_nonce,
             ..
-        } = std::mem::replace(&mut self.pairing, PairingClientState::Idle)
+        } = self.pairing.clone()
         else {
             return;
         };
-        if verified_cert.fingerprint() != expected {
+        if let Some(expected) = trust.expected()
+            && verified_cert.fingerprint() != expected
+        {
             // MITM or wrong desktop: never send PairRequest, never leak the
             // commitment (or a QR token) to an unverified peer.
-            self.error = Some(Failure::IdentityChanged);
+            self.abort_pairing(fx, Some(Failure::IdentityChanged));
             fx.push(PhoneEffect::CloseConnection { conn });
             return;
         }
         let commitment = sas::commitment(&phone_nonce);
-        let token = match trust {
-            PairTrust::CameraQr { token } => PairToken::new(token.to_string()),
-            PairTrust::RequireUserConfirm | PairTrust::UserTrustedMode => None,
-        };
-        let req = self.send(
-            now,
+        let token = trust.token();
+        let req = self.send_pairing(
             conn,
-            InFlightKind::PairRequest,
             ClientMessage::PairRequest {
                 id,
-                name: name.clone(),
+                name: phone_name,
                 commitment,
                 token,
             },
@@ -1725,7 +2262,7 @@ impl PhoneCore {
             commitment,
             phone_nonce,
             trust,
-            name,
+            desktop_name,
             endpoint,
             desktop_cert: verified_cert,
             deadline: MonoMs(now.0.saturating_add(PAIR_NONCE_TIMEOUT_MS)),
@@ -1740,26 +2277,20 @@ impl PhoneCore {
             conn,
             id,
             desktop_cert,
-            name,
+            desktop_name,
             endpoint,
             ..
         } = std::mem::replace(&mut self.pairing, PairingClientState::Idle)
         else {
             return;
         };
-        let req = self.send(
-            now,
-            conn,
-            InFlightKind::PairConfirm,
-            ClientMessage::PairConfirm { id, accepted },
-            fx,
-        );
+        let req = self.send_pairing(conn, ClientMessage::PairConfirm { id, accepted }, fx);
         self.pairing = PairingClientState::AwaitingFinal {
             conn,
             req,
             id,
             desktop_cert,
-            name,
+            desktop_name,
             endpoint,
             deadline: MonoMs(now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS)),
         };
@@ -1775,10 +2306,9 @@ impl PhoneCore {
         if self.pairing_conn() == Some(conn) {
             match record {
                 ServerRecord::Reply { id, message } => {
-                    self.in_flight.remove(&id);
                     self.pairing_reply(now, conn, id, message, fx);
                 }
-                ServerRecord::Push { message } => self.on_push(message),
+                ServerRecord::Push { message } => self.on_pairing_push(now, conn, message, fx),
             }
             return;
         }
@@ -1786,60 +2316,140 @@ impl PhoneCore {
             return;
         }
         match record {
-            ServerRecord::Push { message } => self.on_push(message),
+            ServerRecord::Push { message } => self.on_session_push(message),
             ServerRecord::Reply { id, message } => {
-                let rpc = self.in_flight.remove(&id);
+                let rpc = if self.in_flight.get(&id).is_some_and(|rpc| rpc.conn == conn) {
+                    self.in_flight.remove(&id)
+                } else {
+                    None
+                };
                 match rpc {
-                    None => self.fold_reply(&message, true),
-                    Some(rpc) => self.reply_for_kind(now, rpc.kind, message, fx),
+                    Some(rpc) if rpc.session_gen == self.session_gen => {
+                        self.reply_for_kind(now, id, rpc.kind, message, fx);
+                    }
+                    _ => self.fold_untracked_reply(&message),
                 }
             }
         }
     }
 
-    fn fold_reply(&mut self, message: &ServerReply, strict_late: bool) {
+    fn on_pairing_push(
+        &mut self,
+        now: MonoMs,
+        conn: ConnId,
+        message: ServerPush,
+        fx: &mut Vec<PhoneEffect>,
+    ) {
+        if let ServerPush::PairFinal { id, outcome } = message {
+            if self.pairing_session_id() != Some(id) {
+                return;
+            }
+            if outcome == PairFinalOutcome::Committed
+                && let PairingClientState::AwaitingFinal {
+                    desktop_cert,
+                    desktop_name,
+                    endpoint,
+                    ..
+                } = self.pairing.clone()
+            {
+                self.pairing_committed(now, conn, desktop_cert, desktop_name, endpoint, fx);
+            } else {
+                self.abort_pairing(fx, Some(Failure::PairingFailed { outcome }));
+            }
+        }
+    }
+
+    fn on_session_push(&mut self, message: ServerPush) {
+        match message {
+            ServerPush::DesktopRoutes(routes) => self.apply_desktop_routes(routes),
+            ServerPush::Ownership(ownership) => self.adopt_ownership(ownership, false),
+            ServerPush::Status { revision, running } => self.adopt_status(revision, running, false),
+            ServerPush::Error { code } => {
+                self.error = Some(Failure::ComputerRefused { code });
+            }
+            ServerPush::PairFinal { .. } => {}
+        }
+    }
+
+    /// Only status/routes are safe to fold from late/untracked replies;
+    /// late `Ownership` replies must never re-grant an aborted lease.
+    fn fold_untracked_reply(&mut self, message: &ServerReply) {
         match message {
             ServerReply::Status { revision, running } => {
-                self.adopt_status(*revision, *running, strict_late)
-            }
-            ServerReply::Ownership(ownership) => {
-                self.adopt_ownership(ownership.clone(), strict_late)
+                self.adopt_status(*revision, *running, true);
             }
             ServerReply::Capabilities {
                 desktop: Some(routes),
             } => {
-                self.desktop_routes = Some(routes.clone());
-                if routes.mic_available == Some(false) {
-                    // No microphone: the desktop cannot be running the mic,
-                    // so any folded running epoch is stale.
-                    self.running.mic = None;
-                }
-                if routes.mic_available == Some(true)
-                    && matches!(
-                        self.error,
-                        Some(Failure::ComputerRefused {
-                            code: Code::RouteConflict
-                        })
-                    )
-                {
-                    self.mic_sent_epoch = None;
-                }
-                if routes.revision.0 > self.revision.0 {
-                    self.revision = routes.revision;
-                }
+                self.apply_desktop_routes(routes.clone());
             }
             _ => {}
         }
     }
 
+    fn apply_desktop_routes(&mut self, routes: DesktopRoutes) {
+        if routes.mic_available == Some(false) {
+            self.mic.state = StreamSignalState::BlockedRoute;
+        } else if routes.mic_available == Some(true) {
+            if self.mic.state == StreamSignalState::BlockedRoute {
+                self.mic.state = StreamSignalState::Idle;
+            }
+            if matches!(
+                self.error,
+                Some(Failure::ComputerRefused {
+                    code: Code::RouteConflict
+                })
+            ) {
+                self.error = None;
+            }
+        }
+        if routes.revision.0 > self.revision.0 {
+            self.revision = routes.revision;
+        }
+        self.desktop_routes = Some(routes);
+    }
+
     fn adopt_status(&mut self, revision: Revision, running: RunningStreams, strict: bool) {
         if revision.0 > self.revision.0 || (!strict && revision.0 == self.revision.0) {
+            let rev_advanced = revision.0 > self.revision.0;
             self.revision = revision;
-            self.running = running;
+            match running.mic {
+                Some(epoch) => self.mic.state = StreamSignalState::Running { epoch },
+                None if !self.mic.is_starting()
+                    && self.mic.state != StreamSignalState::BlockedRoute =>
+                {
+                    if rev_advanced
+                        || !matches!(
+                            self.mic.state,
+                            StreamSignalState::Backoff { .. } | StreamSignalState::LatchedError
+                        )
+                    {
+                        self.mic.state = StreamSignalState::Idle;
+                    }
+                }
+                None => {}
+            }
+            match running.playback {
+                Some(epoch) => self.playback.state = StreamSignalState::Running { epoch },
+                None if !self.playback.is_starting() => {
+                    if rev_advanced
+                        || !matches!(
+                            self.playback.state,
+                            StreamSignalState::Backoff { .. } | StreamSignalState::LatchedError
+                        )
+                    {
+                        self.playback.state = StreamSignalState::Idle;
+                    }
+                }
+                None => {}
+            }
         }
     }
 
     fn adopt_ownership(&mut self, ownership: Ownership, strict: bool) {
+        if ownership.generation.0 < self.min_ownership_gen.0 {
+            return;
+        }
         let newer = match &self.ownership {
             None => true,
             Some(current) => {
@@ -1851,49 +2461,8 @@ impl PhoneCore {
             let owned = ownership.owned_by_self();
             self.ownership = Some(ownership);
             if !owned {
-                // Running streams belong to the current owner's session,
-                // not ours; a folded epoch from a previous owner must not
-                // survive losing (or never having) ownership.
-                self.running = RunningStreams::default();
-                self.mic_sent_epoch = None;
-                self.playback_sent_epoch = None;
-            }
-        }
-    }
-
-    fn on_push(&mut self, message: ServerPush) {
-        match message {
-            ServerPush::DesktopRoutes(routes) => {
-                if routes.mic_available == Some(false) {
-                    self.running.mic = None;
-                }
-                if routes.mic_available == Some(true)
-                    && matches!(
-                        self.error,
-                        Some(Failure::ComputerRefused {
-                            code: Code::RouteConflict
-                        })
-                    )
-                {
-                    self.mic_sent_epoch = None;
-                }
-                if routes.revision.0 > self.revision.0 {
-                    self.revision = routes.revision;
-                }
-                self.desktop_routes = Some(routes);
-            }
-            ServerPush::Ownership(ownership) => self.adopt_ownership(ownership, false),
-            ServerPush::Status { revision, running } => self.adopt_status(revision, running, false),
-            ServerPush::Error { code } => {
-                self.error = Some(Failure::ComputerRefused { code });
-            }
-            ServerPush::PairFinal { outcome, .. } => {
-                if !matches!(self.pairing, PairingClientState::Idle) {
-                    self.pairing = PairingClientState::Idle;
-                }
-                if outcome != PairFinalOutcome::Committed {
-                    self.error = Some(Failure::PairingFailed { outcome });
-                }
+                self.mic.reset_desktop_state();
+                self.playback.reset_desktop_state();
             }
         }
     }
@@ -1901,18 +2470,29 @@ impl PhoneCore {
     fn reply_for_kind(
         &mut self,
         now: MonoMs,
+        req: ReqId,
         kind: InFlightKind,
         message: ServerReply,
         fx: &mut Vec<PhoneEffect>,
     ) {
-        self.fold_reply(&message, false);
+        match &message {
+            ServerReply::Ownership(ownership) => self.adopt_ownership(ownership.clone(), false),
+            ServerReply::Status { revision, running } => {
+                self.adopt_status(*revision, *running, false);
+            }
+            ServerReply::Capabilities {
+                desktop: Some(routes),
+            } => self.apply_desktop_routes(routes.clone()),
+            _ => {}
+        }
         match kind {
             InFlightKind::GetState => match &message {
                 ServerReply::Status { .. } => self.advance_apply(now, fx),
                 ServerReply::Error {
                     code: Code::Unauthorized,
                 } => {
-                    self.lifecycle = ConnLifecycle::Revoked;
+                    self.intent = AudioIntent::Stopped;
+                    self.set_lifecycle(ConnLifecycle::Revoked, fx);
                     self.error = Some(Failure::Revoked);
                     self.ownership = None;
                     self.stage = IntentStage::Synced;
@@ -1930,7 +2510,6 @@ impl PhoneCore {
                     self.ensure_streams_started(now, fx);
                 }
                 ServerReply::Ownership(ownership) => {
-                    // Strict CAS: surface InUse and stop. Never auto-retry.
                     self.error = Some(Failure::InUse {
                         owner: ownership.owner_name().cloned(),
                         generation: ownership.generation,
@@ -1944,15 +2523,29 @@ impl PhoneCore {
                 _ => {}
             },
             InFlightKind::StartMic => match message {
-                ServerReply::Error { code } if code == Code::RouteConflict => {
-                    // No microphone on the desktop: keep the sent marker so
-                    // reconcile does not resend Start in a tight loop. A
-                    // routes push reporting the mic back clears it.
-                    self.error = Some(Failure::ComputerRefused { code });
-                }
                 ServerReply::Error { code } => {
                     self.error = Some(Failure::ComputerRefused { code });
-                    self.mic_sent_epoch = None;
+                    if matches!(self.mic.state, StreamSignalState::Starting { req: r, .. } if r == req)
+                    {
+                        self.mic.state = match code {
+                            Code::RouteConflict => StreamSignalState::BlockedRoute,
+                            Code::Busy => {
+                                let attempt = match self.mic.state {
+                                    StreamSignalState::Backoff { attempt, .. } => {
+                                        attempt.saturating_add(1)
+                                    }
+                                    _ => 0,
+                                };
+                                StreamSignalState::Backoff {
+                                    attempt,
+                                    retry_at: MonoMs(
+                                        now.0.saturating_add(start_retry_delay(attempt).0),
+                                    ),
+                                }
+                            }
+                            _ => StreamSignalState::LatchedError,
+                        };
+                    }
                 }
                 _ => {
                     if matches!(
@@ -1968,15 +2561,31 @@ impl PhoneCore {
             InFlightKind::StartPlayback => {
                 if let ServerReply::Error { code } = message {
                     self.error = Some(Failure::ComputerRefused { code });
-                    self.playback_sent_epoch = None;
+                    if matches!(self.playback.state, StreamSignalState::Starting { req: r, .. } if r == req)
+                    {
+                        self.playback.state = match code {
+                            Code::Busy => {
+                                let attempt = match self.playback.state {
+                                    StreamSignalState::Backoff { attempt, .. } => {
+                                        attempt.saturating_add(1)
+                                    }
+                                    _ => 0,
+                                };
+                                StreamSignalState::Backoff {
+                                    attempt,
+                                    retry_at: MonoMs(
+                                        now.0.saturating_add(start_retry_delay(attempt).0),
+                                    ),
+                                }
+                            }
+                            _ => StreamSignalState::LatchedError,
+                        };
+                    }
                 }
             }
-            InFlightKind::ApplyRoute | InFlightKind::ApplyVoice => {
-                if let ServerReply::Error { code } = message {
-                    self.error = Some(Failure::ComputerRefused { code });
-                }
-            }
-            InFlightKind::StopMic
+            InFlightKind::ApplyRoute
+            | InFlightKind::ApplyVoice
+            | InFlightKind::StopMic
             | InFlightKind::StopPlayback
             | InFlightKind::Release
             | InFlightKind::Capabilities => {
@@ -1993,42 +2602,62 @@ impl PhoneCore {
         now: MonoMs,
         conn: ConnId,
         desktop_cert: CertDer,
-        name: DisplayName,
+        desktop_name: DisplayName,
         endpoint: SocketAddr,
         fx: &mut Vec<PhoneEffect>,
     ) {
         let fingerprint = desktop_cert.fingerprint();
         if self.pairing_forgotten.contains(&fingerprint) {
-            self.error = Some(Failure::PairingFailed {
-                outcome: crate::wire::PairFinalOutcome::Cancelled,
-            });
+            self.abort_pairing(
+                fx,
+                Some(Failure::PairingFailed {
+                    outcome: crate::wire::PairFinalOutcome::Cancelled,
+                }),
+            );
             return;
         }
-        let Some(desktop) = SavedDesktop::new(name, desktop_cert.clone(), endpoint) else {
-            self.error = Some(Failure::DesktopUnavailable);
+        let Some(desktop) = SavedDesktop::new(desktop_name, desktop_cert.clone(), endpoint) else {
+            self.abort_pairing(fx, Some(Failure::DesktopUnavailable));
             return;
         };
         if self.registry.remember(desktop).is_err() {
-            self.error = Some(Failure::DesktopUnavailable);
+            self.abort_pairing(fx, Some(Failure::DesktopUnavailable));
             return;
         }
+        self.pairing = PairingClientState::Idle;
+        self.pairing_forgotten.clear();
         if let ConnLifecycle::Connected(active) = &self.lifecycle
             && active.conn != conn
         {
             let old = active.conn;
             fx.push(PhoneEffect::CloseConnection { conn: old });
         }
+        self.intent = AudioIntent::Stopped;
         self.close_hardware(now, fx);
         self.session_gen = self.session_gen.saturating_add(1);
+        self.reconnect_attempt = 0;
+        self.mic.clear_on_disconnect();
+        self.playback.clear_on_disconnect();
         self.reset_desktop_scoped();
         self.persist_registry(fx);
-        self.lifecycle = ConnLifecycle::Connected(ActiveConn {
-            conn,
-            endpoint,
-            fingerprint,
-        });
+        self.set_lifecycle(
+            ConnLifecycle::Connected(ActiveConn {
+                conn,
+                endpoint,
+                fingerprint,
+            }),
+            fx,
+        );
         self.stage = IntentStage::Synced;
         self.error = None;
+        self.begin_apply(now, conn, fx);
+        self.send_session(
+            now,
+            conn,
+            InFlightKind::Capabilities,
+            ClientMessage::Capabilities {},
+            fx,
+        );
     }
     fn pairing_reply(
         &mut self,
@@ -2088,7 +2717,7 @@ impl PhoneCore {
                     id,
                     phone_nonce,
                     trust,
-                    name,
+                    desktop_name,
                     endpoint,
                     desktop_cert,
                     ..
@@ -2104,24 +2733,16 @@ impl PhoneCore {
                     &phone_nonce,
                     &nonce,
                 );
-                let reveal_req = self.send(
-                    now,
-                    conn,
-                    InFlightKind::PairReveal,
-                    ClientMessage::PairReveal { nonce: phone_nonce },
-                    fx,
-                );
+                let reveal_req =
+                    self.send_pairing(conn, ClientMessage::PairReveal { nonce: phone_nonce }, fx);
                 self.pairing = PairingClientState::AwaitingApproval {
                     conn,
                     req: reveal_req,
                     id,
                     code,
-                    trusted_qr: matches!(
-                        trust,
-                        PairTrust::CameraQr { .. } | PairTrust::UserTrustedMode
-                    ),
+                    trusted_qr: trust.auto_confirms(),
                     desktop_cert,
-                    name,
+                    desktop_name,
                     endpoint,
                     deadline: MonoMs(now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS)),
                 };
@@ -2133,15 +2754,13 @@ impl PhoneCore {
                         code,
                         trusted_qr,
                         desktop_cert,
-                        name,
+                        desktop_name,
                         endpoint,
                         ..
                     } if id == confirmed_id => {
                         if trusted_qr {
-                            let confirm_req = self.send(
-                                now,
+                            let confirm_req = self.send_pairing(
                                 conn,
-                                InFlightKind::PairConfirm,
                                 ClientMessage::PairConfirm { id, accepted: true },
                                 fx,
                             );
@@ -2150,7 +2769,7 @@ impl PhoneCore {
                                 req: confirm_req,
                                 id,
                                 desktop_cert,
-                                name,
+                                desktop_name,
                                 endpoint,
                                 deadline: MonoMs(
                                     now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS),
@@ -2163,7 +2782,7 @@ impl PhoneCore {
                                 code,
                                 trusted_qr,
                                 desktop_cert,
-                                name,
+                                desktop_name,
                                 endpoint,
                                 deadline: MonoMs(
                                     now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS),
@@ -2180,36 +2799,30 @@ impl PhoneCore {
                 id: final_id,
                 outcome,
             } => {
-                let state_id = match &self.pairing {
-                    PairingClientState::AwaitingNonce { id, .. }
-                    | PairingClientState::AwaitingApproval { id, .. }
-                    | PairingClientState::AwaitingFinal { id, .. } => Some(*id),
-                    _ => None,
+                let (PairingClientState::AwaitingNonce { id, .. }
+                | PairingClientState::AwaitingApproval { id, .. }
+                | PairingClientState::AwaitingFinal { id, .. }) = &self.pairing
+                else {
+                    return;
                 };
-                if state_id != Some(final_id) {
+                if *id != final_id {
                     return;
                 }
-                let committed_fields = match &self.pairing {
-                    PairingClientState::AwaitingFinal {
+                if outcome == PairFinalOutcome::Committed
+                    && let PairingClientState::AwaitingFinal {
                         desktop_cert,
-                        name,
+                        desktop_name,
                         endpoint,
                         ..
-                    } => Some((desktop_cert.clone(), name.clone(), *endpoint)),
-                    _ => None,
-                };
-                self.pairing = PairingClientState::Idle;
-                if outcome == PairFinalOutcome::Committed
-                    && let Some((desktop_cert, name, endpoint)) = committed_fields
+                    } = self.pairing.clone()
                 {
-                    self.pairing_committed(now, conn, desktop_cert, name, endpoint, fx);
+                    self.pairing_committed(now, conn, desktop_cert, desktop_name, endpoint, fx);
                 } else {
-                    self.error = Some(Failure::PairingFailed { outcome });
+                    self.abort_pairing(fx, Some(Failure::PairingFailed { outcome }));
                 }
             }
             ServerReply::Error { code } => {
-                self.pairing = PairingClientState::Idle;
-                self.error = Some(Failure::ComputerRefused { code });
+                self.abort_pairing(fx, Some(Failure::ComputerRefused { code }));
             }
             _ => {}
         }
@@ -2254,6 +2867,7 @@ mod tests {
                 config: AudioRouteConfig {
                     voice: VoiceSettings::default(),
                     gain: GainDb::default(),
+                    path: AudioPathPrefs::default(),
                 },
             },
         );
@@ -2268,6 +2882,88 @@ mod tests {
             },
         );
         conn
+    }
+
+    fn complete_handshake_owned(core: &mut PhoneCore, conn: ConnId, now: MonoMs) -> OpId {
+        let handshake: Vec<ReqId> = core
+            .in_flight
+            .iter()
+            .filter(|(_, rpc)| {
+                matches!(
+                    rpc.kind,
+                    InFlightKind::GetState | InFlightKind::GetOwnership
+                )
+            })
+            .map(|(req, _)| *req)
+            .collect();
+        let mut open_op = None;
+        for req in handshake {
+            let kind = core.in_flight[&req].kind;
+            let message = match kind {
+                InFlightKind::GetOwnership => ServerReply::Ownership(Ownership {
+                    generation: Generation(1),
+                    state: OwnershipState::OwnedBySelf,
+                }),
+                _ => ServerReply::Status {
+                    revision: Revision(1),
+                    running: RunningStreams::default(),
+                },
+            };
+            let fx = core.handle(
+                now,
+                PhoneEvent::RpcReply {
+                    conn,
+                    record: ServerRecord::Reply { id: req, message },
+                },
+            );
+            for effect in fx {
+                if let PhoneEffect::OpenAudio { op, .. } = effect {
+                    open_op = Some(op);
+                }
+            }
+        }
+        open_op.expect("hardware opens after ownership")
+    }
+
+    fn start_mic_running(core: &mut PhoneCore, conn: ConnId, open_op: OpId, now: MonoMs) -> ReqId {
+        let fx = core.handle(
+            now,
+            PhoneEvent::AudioOpened {
+                op: open_op,
+                has_mic: true,
+                has_playback: false,
+            },
+        );
+        let start_req = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::SendWire { record, .. } => match record.message {
+                    ClientMessage::Start {
+                        stream: Stream::Mic,
+                        ..
+                    } => Some(record.id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("mic start sent");
+        core.handle(
+            now,
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: start_req,
+                    message: ServerReply::Status {
+                        revision: Revision(1),
+                        running: RunningStreams {
+                            mic: Some(Epoch::MIN),
+                            playback: None,
+                        },
+                    },
+                },
+            },
+        );
+        start_req
     }
 
     #[test]
@@ -2315,7 +3011,7 @@ mod tests {
             },
         );
         assert_eq!(core.revision, Revision(9));
-        assert_eq!(core.running.mic, Some(Epoch::MIN));
+        assert_eq!(core.mic.running_epoch(), Some(Epoch::MIN));
         // An older revision does not rewind state.
         core.handle(
             MonoMs(3),
@@ -2402,7 +3098,7 @@ mod tests {
     fn epoch_max_exhaustion_does_not_deadlock() {
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
-        core.mic_epoch = u32::MAX;
+        core.mic.epoch = u32::MAX;
         // Complete the handshake as owner, then open the hardware: the
         // first StartMic would need epoch MAX+1.
         let handshake: Vec<ReqId> = core.in_flight.keys().copied().collect();
@@ -2443,7 +3139,7 @@ mod tests {
         );
         assert_eq!(core.snapshot().error, Some(Failure::EpochExhausted));
         assert_eq!(
-            core.mic_epoch, 0,
+            core.mic.epoch, 0,
             "epoch space resets for the fresh session"
         );
         assert!(
@@ -2470,5 +3166,401 @@ mod tests {
         );
         // The core is not wedged: a fresh deadline tick is handled cleanly.
         let _ = core.handle(MonoMs(3), PhoneEvent::DeadlineReached);
+    }
+
+    #[test]
+    fn reconnect_delay_jitter_bounds_cap_and_high_attempt_saturation() {
+        assert_eq!(reconnect_delay(0, 0), MonoMs(500));
+        assert_eq!(reconnect_delay(0, 249), MonoMs(749));
+        assert_eq!(reconnect_delay(0, 250), MonoMs(500));
+        for attempt in 0..=10 {
+            let base = (500u64 << attempt.min(5)).min(RECONNECT_CAP_MS);
+            for sample in [0, 1, 249, 250, 251, u64::MAX] {
+                let delay = reconnect_delay(attempt, sample).0;
+                assert!(
+                    delay >= base && delay < base + 250,
+                    "attempt={attempt} sample={sample} delay={delay} base={base}"
+                );
+            }
+        }
+        assert_eq!(reconnect_delay(5, 0), MonoMs(RECONNECT_CAP_MS));
+        assert_eq!(reconnect_delay(32, 0), MonoMs(RECONNECT_CAP_MS));
+        assert_eq!(reconnect_delay(u32::MAX, 0), MonoMs(RECONNECT_CAP_MS));
+        assert_eq!(
+            reconnect_delay(u32::MAX, u64::MAX),
+            MonoMs(RECONNECT_CAP_MS + (u64::MAX % 250))
+        );
+    }
+
+    #[test]
+    fn audio_open_timeout_close_and_late_opened_closes_again() {
+        let mut core = core_with_saved();
+        let conn = connect(&mut core, MonoMs(0));
+        let open_op = complete_handshake_owned(&mut core, conn, MonoMs(1));
+        let fx = core.handle(
+            MonoMs(1 + AUDIO_OPEN_TIMEOUT_MS),
+            PhoneEvent::DeadlineReached,
+        );
+        let close_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::CloseAudio { op } => Some(*op),
+                _ => None,
+            })
+            .expect("opening timeout must emit CloseAudio");
+        assert!(matches!(
+            core.hardware,
+            HardwareAudioState::Closing { op, .. } if op == close_op
+        ));
+        core.handle(
+            MonoMs(1 + AUDIO_OPEN_TIMEOUT_MS),
+            PhoneEvent::AudioClosed { op: close_op },
+        );
+        assert_eq!(core.hardware, HardwareAudioState::Closed);
+        let fx = core.handle(
+            MonoMs(1 + AUDIO_OPEN_TIMEOUT_MS),
+            PhoneEvent::AudioOpened {
+                op: open_op,
+                has_mic: true,
+                has_playback: false,
+            },
+        );
+        let closes = fx
+            .iter()
+            .filter(|effect| matches!(effect, PhoneEffect::CloseAudio { .. }))
+            .count();
+        assert_eq!(
+            closes, 1,
+            "late AudioOpened must emit a second CloseAudio: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn pairing_connection_cannot_mutate_session_state_or_in_flight() {
+        let mut core = core_with_saved();
+        let conn = connect(&mut core, MonoMs(0));
+        let open_op = complete_handshake_owned(&mut core, conn, MonoMs(1));
+        start_mic_running(&mut core, conn, open_op, MonoMs(2));
+        assert!(core.owned_by_self());
+        assert_eq!(core.mic.running_epoch(), Some(Epoch::MIN));
+
+        let fx = core.handle(
+            MonoMs(3),
+            PhoneEvent::UserPair {
+                endpoint: addr("192.0.2.2:47165"),
+                id: DeviceId([3; 16]),
+                phone_name: DisplayName::new("Phone").unwrap(),
+                desktop_name: DisplayName::new("Studio").unwrap(),
+                trust: PairTrust::RequireUserConfirm { expected: None },
+                phone_nonce: [7; 32],
+            },
+        );
+        let dial_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("pairing dials");
+        let pairing_conn = ConnId(2);
+        let fx = core.handle(
+            MonoMs(4),
+            PhoneEvent::Connected {
+                conn: pairing_conn,
+                op: dial_op,
+                verified_cert: cert(9),
+                endpoint: addr("192.0.2.2:47165"),
+            },
+        );
+        let pair_req = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::SendWire { record, .. } => match record.message {
+                    ClientMessage::PairRequest { .. } => Some(record.id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("pair request sent");
+        assert!(
+            !core.in_flight.contains_key(&pair_req),
+            "pairing RPCs never enter in_flight"
+        );
+
+        let fx = core.handle(MonoMs(5), PhoneEvent::UserRefreshRoutes);
+        let cap_req = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::SendWire { record, .. } => match record.message {
+                    ClientMessage::Capabilities {} => Some(record.id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("session capability request sent");
+        assert!(core.in_flight.contains_key(&cap_req));
+        let ownership_before = core.ownership.clone();
+        let running_before = core.running_streams();
+        let session_gen_before = core.session_gen;
+
+        let injected_running = RunningStreams {
+            mic: Some(Epoch::new(7).unwrap()),
+            playback: Some(Epoch::new(8).unwrap()),
+        };
+        let _ = core.handle(
+            MonoMs(6),
+            PhoneEvent::RpcReply {
+                conn: pairing_conn,
+                record: ServerRecord::Push {
+                    message: ServerPush::Status {
+                        revision: Revision(99),
+                        running: injected_running,
+                    },
+                },
+            },
+        );
+        let _ = core.handle(
+            MonoMs(7),
+            PhoneEvent::RpcReply {
+                conn: pairing_conn,
+                record: ServerRecord::Reply {
+                    id: cap_req,
+                    message: ServerReply::Status {
+                        revision: Revision(100),
+                        running: injected_running,
+                    },
+                },
+            },
+        );
+        assert_eq!(core.ownership, ownership_before);
+        assert_eq!(core.running_streams(), running_before);
+        assert_eq!(core.session_gen, session_gen_before);
+        assert!(
+            core.in_flight.contains_key(&cap_req),
+            "pairing reply cannot remove session in_flight entries"
+        );
+    }
+
+    #[test]
+    fn status_none_restarts_and_busy_enters_backoff_without_spin() {
+        let mut core = core_with_saved();
+        let conn = connect(&mut core, MonoMs(0));
+        let open_op = complete_handshake_owned(&mut core, conn, MonoMs(1));
+        start_mic_running(&mut core, conn, open_op, MonoMs(2));
+        assert_eq!(core.mic.running_epoch(), Some(Epoch::MIN));
+
+        let fx = core.handle(
+            MonoMs(10),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Push {
+                    message: ServerPush::Status {
+                        revision: Revision(2),
+                        running: RunningStreams::default(),
+                    },
+                },
+            },
+        );
+        let restarted_req = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::SendWire { record, .. } => match record.message {
+                    ClientMessage::Start {
+                        stream: Stream::Mic,
+                        epoch,
+                    } => Some((record.id, epoch)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|(req, epoch)| {
+                assert_eq!(epoch, Epoch::new(2).unwrap());
+                req
+            })
+            .expect("authoritative running None allows a restart");
+        assert!(core.mic.is_starting());
+
+        let fx = core.handle(
+            MonoMs(11),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: restarted_req,
+                    message: ServerReply::Error { code: Code::Busy },
+                },
+            },
+        );
+        assert!(
+            !fx.iter().any(|effect| matches!(
+                effect,
+                PhoneEffect::SendWire {
+                    record: ClientRecord {
+                        message: ClientMessage::Start { .. },
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "Busy must not spin a synchronous Start loop: {fx:?}"
+        );
+        match core.mic.state {
+            StreamSignalState::Backoff { attempt, retry_at } => {
+                assert_eq!(attempt, 0);
+                assert_eq!(retry_at, MonoMs(11 + 250));
+            }
+            other => panic!("expected Backoff, got {other:?}"),
+        }
+        assert_eq!(core.next_deadline(), Some(MonoMs(11 + 250)));
+
+        let fx = core.handle(MonoMs(11 + 250), PhoneEvent::DeadlineReached);
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            PhoneEffect::SendWire {
+                record: ClientRecord {
+                    message: ClientMessage::Start {
+                        stream: Stream::Mic,
+                        epoch,
+                    },
+                    ..
+                },
+                ..
+            } if *epoch == Epoch::new(3).unwrap()
+        )));
+    }
+
+    #[test]
+    fn user_stop_invalidates_stale_ownership_replies() {
+        // Handshaking: ownership already OwnedBySelf, then stop bumps the
+        // ownership watermark and clears the lease.
+        let mut core = core_with_saved();
+        let conn = connect(&mut core, MonoMs(0));
+        let ownership_req = core
+            .in_flight
+            .iter()
+            .find_map(|(req, rpc)| (rpc.kind == InFlightKind::GetOwnership).then_some(*req))
+            .expect("GetOwnership sent");
+        core.handle(
+            MonoMs(1),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: ownership_req,
+                    message: ServerReply::Ownership(Ownership {
+                        generation: Generation(5),
+                        state: OwnershipState::OwnedBySelf,
+                    }),
+                },
+            },
+        );
+        assert!(core.owned_by_self());
+        assert_eq!(core.stage, IntentStage::Handshaking);
+        let gen_before = core.session_gen;
+        let fx = core.handle(MonoMs(2), PhoneEvent::UserStop);
+        assert_eq!(core.session_gen, gen_before + 1);
+        assert_eq!(core.min_ownership_gen, Generation(6));
+        assert!(core.ownership.is_none());
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            PhoneEffect::SendWire {
+                record: ClientRecord {
+                    message: ClientMessage::Release {},
+                    ..
+                },
+                ..
+            }
+        )));
+        core.handle(
+            MonoMs(3),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Push {
+                    message: ServerPush::Ownership(Ownership {
+                        generation: Generation(5),
+                        state: OwnershipState::OwnedBySelf,
+                    }),
+                },
+            },
+        );
+        assert!(
+            core.ownership.is_none(),
+            "ownership below min_ownership_gen must be ignored"
+        );
+
+        // Acquiring: a stale Acquire reply from the old session_gen must
+        // not adopt ownership either.
+        let mut core = core_with_saved();
+        let conn = connect(&mut core, MonoMs(0));
+        let replies: Vec<(ReqId, InFlightKind)> = core
+            .in_flight
+            .iter()
+            .map(|(req, rpc)| (*req, rpc.kind))
+            .collect();
+        let mut acquire_req = None;
+        for (req, kind) in replies {
+            let message = match kind {
+                InFlightKind::GetOwnership => ServerReply::Ownership(Ownership {
+                    generation: Generation(1),
+                    state: OwnershipState::OwnedByOther {
+                        owner: DisplayName::new("Other").unwrap(),
+                    },
+                }),
+                _ => ServerReply::Status {
+                    revision: Revision(1),
+                    running: RunningStreams::default(),
+                },
+            };
+            let fx = core.handle(
+                MonoMs(1),
+                PhoneEvent::RpcReply {
+                    conn,
+                    record: ServerRecord::Reply { id: req, message },
+                },
+            );
+            for effect in fx {
+                if let PhoneEffect::SendWire { record, .. } = effect
+                    && matches!(record.message, ClientMessage::Acquire { .. })
+                {
+                    acquire_req = Some(record.id);
+                }
+            }
+        }
+        let acquire_req = acquire_req.expect("Acquire sent");
+        assert_eq!(core.stage, IntentStage::Acquiring);
+        let gen_before = core.session_gen;
+        core.handle(MonoMs(2), PhoneEvent::UserStop);
+        assert_eq!(core.session_gen, gen_before + 1);
+        assert!(!core.in_flight.contains_key(&acquire_req));
+        assert!(!core.owned_by_self());
+        core.handle(
+            MonoMs(3),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: acquire_req,
+                    message: ServerReply::Ownership(Ownership {
+                        generation: Generation(2),
+                        state: OwnershipState::OwnedBySelf,
+                    }),
+                },
+            },
+        );
+        assert!(
+            !core.owned_by_self(),
+            "stale Acquire reply must not adopt OwnedBySelf"
+        );
+    }
+
+    #[test]
+    fn max_incarnation_version_still_advances() {
+        let registry = PhoneRegistry::new(cert(200), vec![9]).unwrap();
+        let mut core = PhoneCore::new(u32::MAX, registry, 0);
+        let before = core.snapshot().version;
+        assert_eq!(before, u64::from(u32::MAX) << 32);
+        core.handle(MonoMs(1), PhoneEvent::DeadlineReached);
+        let after = core.snapshot().version;
+        assert!(
+            after > before,
+            "incarnation u32::MAX must still strictly advance versions: {before} -> {after}"
+        );
     }
 }

@@ -181,6 +181,9 @@ pub enum LeaseState {
         pending_grant: Option<PendingGrant>,
         deadline: MonoMs,
     },
+    Resetting {
+        departing_op: OpId,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +205,15 @@ struct PendingTouch {
     fingerprint: Fingerprint,
     unix_secs: UnixSecs,
     trust_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PendingTrustCommit {
+    op: OpId,
+    next_trust: TrustStore,
+    trust_gen: u64,
+    deadline: MonoMs,
+    reply_target: Option<(ConnId, ReqId, DeviceId, CertDer, DisplayName)>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,13 +241,6 @@ pub enum PairingSlot {
         pending: PairingPending,
         code: String,
         reveal_req: ReqId,
-    },
-    PersistingTrust {
-        pending: PairingPending,
-        confirm_req: ReqId,
-        next_trust: TrustStore,
-        trust_gen: u64,
-        deadline: MonoMs,
     },
 }
 
@@ -422,6 +427,7 @@ pub struct DesktopSnapshot {
 struct ConnInfo {
     cert: CertDer,
     source: PeerSourceId,
+    used_for_session: bool,
 }
 
 pub struct DesktopCore {
@@ -448,6 +454,7 @@ pub struct DesktopCore {
     rate_global: VecDeque<MonoMs>,
     rate_by_source: BTreeMap<PeerSourceId, VecDeque<MonoMs>>,
     pending_touch: Option<PendingTouch>,
+    pending_trust_commit: Option<PendingTrustCommit>,
     pending_revoke_ops: VecDeque<OpId>,
     next_op: u64,
 }
@@ -501,6 +508,7 @@ impl DesktopCore {
             rate_global: VecDeque::new(),
             rate_by_source: BTreeMap::new(),
             pending_touch: None,
+            pending_trust_commit: None,
             pending_revoke_ops: VecDeque::new(),
             next_op: 0,
         }
@@ -525,7 +533,14 @@ impl DesktopCore {
                         code: CloseCode::Ended,
                     });
                 } else if !self.failed {
-                    self.connections.insert(conn, ConnInfo { cert, source });
+                    self.connections.insert(
+                        conn,
+                        ConnInfo {
+                            cert,
+                            source,
+                            used_for_session: false,
+                        },
+                    );
                 }
             }
             DesktopEvent::ConnectionAuthenticated { conn } => {
@@ -659,7 +674,8 @@ impl DesktopCore {
             route: self.settings.route.clone(),
             persisted: self.persisted(),
             failed: self.failed,
-            pairing_active: !matches!(self.slot, PairingSlot::Idle),
+            pairing_active: !matches!(self.slot, PairingSlot::Idle)
+                || self.pending_trust_commit.is_some(),
             muted: self.muted,
             qr_token: self.qr.as_ref().map(|session| session.token.clone()),
             trusted_fingerprints: self
@@ -674,7 +690,6 @@ impl DesktopCore {
     pub fn next_deadline(&self) -> Option<MonoMs> {
         let slot_deadline = match &self.slot {
             PairingSlot::Idle => None,
-            PairingSlot::PersistingTrust { deadline, .. } => Some(*deadline),
             PairingSlot::AwaitingNonceGeneration { pending, .. }
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
@@ -686,10 +701,16 @@ impl DesktopCore {
             _ => None,
         };
         let qr_deadline = self.qr.as_ref().map(|qr| qr.expires_at);
-        [slot_deadline, handover_deadline, qr_deadline]
-            .into_iter()
-            .flatten()
-            .min_by_key(|deadline| deadline.0)
+        let trust_deadline = self.pending_trust_commit.as_ref().map(|c| c.deadline);
+        [
+            slot_deadline,
+            handover_deadline,
+            qr_deadline,
+            trust_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|deadline| deadline.0)
     }
 
     fn persisted(&self) -> PersistedSettings {
@@ -721,16 +742,16 @@ impl DesktopCore {
         {
             self.qr = None;
         }
-        // PersistingTrust watchdog fails closed: the disk rename may
-        // still land after the deadline, so rolling back to Idle (or
-        // telling the phone Cancelled) could resurrect/misreport trust.
-        if matches!(&self.slot, PairingSlot::PersistingTrust { deadline, .. } if now.0 >= deadline.0)
+        if self
+            .pending_trust_commit
+            .as_ref()
+            .is_some_and(|commit| now.0 >= commit.deadline.0)
         {
             self.storage_failed(fx);
             return;
         }
         let expired = match &self.slot {
-            PairingSlot::Idle | PairingSlot::PersistingTrust { .. } => false,
+            PairingSlot::Idle => false,
             PairingSlot::AwaitingNonceGeneration { pending, .. }
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
@@ -741,7 +762,7 @@ impl DesktopCore {
             self.abort_pairing(fx, Some(PairFinalOutcome::Expired));
         }
         // Handover watchdog: a lost hardware-release ack force-resets the
-        // hardware and frees the lease instead of wedging forever.
+        // hardware and moves to Resetting until the release ack arrives.
         let handover_expired =
             matches!(&self.lease, LeaseState::HandingOver { deadline, .. } if now.0 >= deadline.0);
         if handover_expired {
@@ -752,6 +773,7 @@ impl DesktopCore {
                 ..
             } = taken
             {
+                self.lease = LeaseState::Resetting { departing_op };
                 fx.push(DesktopEffect::ForceResetAudioHardware {
                     session_op: departing_op,
                 });
@@ -769,8 +791,7 @@ impl DesktopCore {
             | PairingSlot::AwaitingReveal { pending, .. }
             | PairingSlot::AwaitingApproval { pending, .. }
             | PairingSlot::AwaitingConfirm { pending, .. }
-            | PairingSlot::AwaitingConfirmHuman { pending, .. }
-            | PairingSlot::PersistingTrust { pending, .. } => Some(pending),
+            | PairingSlot::AwaitingConfirmHuman { pending, .. } => Some(pending),
         }
     }
 
@@ -793,11 +814,6 @@ impl DesktopCore {
             } => (pending, Some(reveal_req), true),
             PairingSlot::AwaitingConfirm { pending, .. }
             | PairingSlot::AwaitingConfirmHuman { pending, .. } => (pending, None, false),
-            PairingSlot::PersistingTrust {
-                pending,
-                confirm_req,
-                ..
-            } => (pending, Some(confirm_req), false),
         };
         if was_approval {
             fx.push(DesktopEffect::CancelHumanApproval { op: pending.op });
@@ -809,15 +825,21 @@ impl DesktopCore {
         }
         if let Some(outcome) = outcome {
             match reply_req {
-                Some(req) => self.reply(
-                    fx,
-                    pending.conn,
-                    req,
-                    ServerReply::PairFinal {
-                        id: pending.id,
-                        outcome,
-                    },
-                ),
+                Some(req) => {
+                    self.reply(
+                        fx,
+                        pending.conn,
+                        req,
+                        ServerReply::PairFinal {
+                            id: pending.id,
+                            outcome,
+                        },
+                    );
+                    fx.push(DesktopEffect::CloseConnection {
+                        conn: pending.conn,
+                        code: CloseCode::Ended,
+                    });
+                }
                 None => {
                     fx.push(DesktopEffect::Send {
                         conn: pending.conn,
@@ -834,6 +856,10 @@ impl DesktopCore {
                     });
                 }
             }
+        }
+        if outcome.is_some() {
+            self.connections.remove(&pending.conn);
+            self.peers.remove(&pending.conn);
         }
     }
 
@@ -898,12 +924,14 @@ impl DesktopCore {
             LeaseState::Owned(session) => OwnershipState::OwnedByOther {
                 owner: session.name.clone(),
             },
+            LeaseState::HandingOver { departing, .. } if *departing == conn => OwnershipState::Free,
             LeaseState::HandingOver { departing_name, .. } => match departing_name {
                 Some(owner) => OwnershipState::OwnedByOther {
                     owner: owner.clone(),
                 },
                 None => OwnershipState::Free,
             },
+            LeaseState::Resetting { .. } => OwnershipState::Free,
         };
         Ownership {
             generation: self.generation,
@@ -1030,6 +1058,9 @@ impl DesktopCore {
         message: ClientMessage,
         fx: &mut Vec<DesktopEffect>,
     ) {
+        if let Some(info) = self.connections.get_mut(&conn) {
+            info.used_for_session = true;
+        }
         match message {
             ClientMessage::GetState {} => {
                 let status = self.status_message();
@@ -1160,7 +1191,7 @@ impl DesktopCore {
                     workers
                 },
             },
-            LeaseState::HandingOver { .. } => View::HandingOver,
+            LeaseState::HandingOver { .. } | LeaseState::Resetting { .. } => View::HandingOver,
         };
         match view {
             View::HandingOver => self.err(fx, conn, req, Code::Busy),
@@ -1279,6 +1310,11 @@ impl DesktopCore {
     }
 
     fn audio_released(&mut self, session_op: OpId, fx: &mut Vec<DesktopEffect>) {
+        if matches!(&self.lease, LeaseState::Resetting { departing_op } if *departing_op == session_op)
+        {
+            self.lease = LeaseState::Free;
+            return;
+        }
         let LeaseState::HandingOver { departing_op, .. } = &self.lease else {
             return;
         };
@@ -1317,6 +1353,14 @@ impl DesktopCore {
     fn disconnect(&mut self, now: MonoMs, conn: ConnId, fx: &mut Vec<DesktopEffect>) {
         self.connections.remove(&conn);
         self.peers.remove(&conn);
+        if let Some(commit) = &mut self.pending_trust_commit
+            && commit
+                .reply_target
+                .as_ref()
+                .is_some_and(|(target, ..)| *target == conn)
+        {
+            commit.reply_target = None;
+        }
         if self
             .slot_pending()
             .is_some_and(|pending| pending.conn == conn)
@@ -1478,6 +1522,7 @@ impl DesktopCore {
         self.failed = true;
         self.trust_gen = self.trust_gen.saturating_add(1);
         self.pending_touch = None;
+        self.pending_trust_commit = None;
         self.trust = TrustStore::new();
         self.abort_pairing(fx, None);
         self.qr = None;
@@ -1553,7 +1598,7 @@ impl DesktopCore {
             self.err(fx, conn, req, Code::Busy);
             return;
         }
-        if !matches!(self.slot, PairingSlot::Idle) {
+        if !matches!(self.slot, PairingSlot::Idle) || self.pending_trust_commit.is_some() {
             self.err(fx, conn, req, Code::Busy);
             return;
         }
@@ -1561,6 +1606,28 @@ impl DesktopCore {
             self.err(fx, conn, req, Code::Unauthorized);
             return;
         };
+        if info.used_for_session {
+            self.err(fx, conn, req, Code::Invalid);
+            return;
+        }
+        let holds_or_acquiring = match &self.lease {
+            LeaseState::Owned(session) => session.conn == conn,
+            LeaseState::HandingOver {
+                departing,
+                pending_grant,
+                ..
+            } => {
+                *departing == conn
+                    || pending_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.conn == conn)
+            }
+            LeaseState::Free | LeaseState::Resetting { .. } => false,
+        };
+        if holds_or_acquiring {
+            self.err(fx, conn, req, Code::Invalid);
+            return;
+        }
         let cert = info.cert.clone();
         let source = info.source;
         Self::prune(&mut self.rate_global, now, PAIRING_GLOBAL_WINDOW_MS);
@@ -1783,53 +1850,24 @@ impl DesktopCore {
         }
         let auto = self.trusted_mode || self.qr_valid_now(conn);
         if !human && !auto {
-            // The QR binding lapsed (expired) before commit: fall back to a
-            // human prompt instead of committing on a stale binding.
-            let (mut pending, code, reveal_req) =
-                match std::mem::replace(&mut self.slot, PairingSlot::Idle) {
-                    PairingSlot::AwaitingConfirm {
-                        pending,
-                        code,
-                        reveal_req,
-                        ..
-                    }
-                    | PairingSlot::AwaitingConfirmHuman {
-                        pending,
-                        code,
-                        reveal_req,
-                        ..
-                    } => (pending, code, reveal_req),
-                    _ => return,
-                };
-            let replaces = if self.trust.len() >= crate::trust::MAX_TRUSTED_PHONES {
-                self.trust.least_recent().map(|peer| peer.fingerprint())
-            } else {
-                None
-            };
-            let op = pending.op;
-            let name = pending.name.clone();
-            let approval_conn = pending.conn;
-            pending.deadline = MonoMs(now.0.saturating_add(crate::wire::APPROVAL_WINDOW_MS));
-            self.slot = PairingSlot::AwaitingApproval {
-                pending,
-                code: code.clone(),
-                reveal_req,
-            };
-            fx.push(DesktopEffect::RequestHumanApproval {
-                op,
-                conn: approval_conn,
-                code: code.clone(),
-                name,
-                replaces,
-            });
-            let pending_conn = self.slot_pending().map(|p| p.conn).unwrap_or(conn);
-            let pending_id = self.slot_pending().map(|p| p.id).unwrap_or(id);
+            // The QR binding lapsed before commit: expire cleanly instead of
+            // committing on a stale binding.
             self.reply(
                 fx,
-                pending_conn,
+                conn,
                 req,
-                ServerReply::PairAwaitingConfirm { id: pending_id },
+                ServerReply::PairFinal {
+                    id,
+                    outcome: PairFinalOutcome::Expired,
+                },
             );
+            self.abort_pairing(fx, None);
+            fx.push(DesktopEffect::CloseConnection {
+                conn,
+                code: CloseCode::Ended,
+            });
+            self.connections.remove(&conn);
+            self.peers.remove(&conn);
             return;
         }
         let (PairingSlot::AwaitingConfirm { pending, .. }
@@ -1864,13 +1902,19 @@ impl DesktopCore {
                     op,
                     trust: next_trust.clone(),
                 });
-                self.slot = PairingSlot::PersistingTrust {
-                    pending,
-                    confirm_req: req,
+                self.pending_trust_commit = Some(PendingTrustCommit {
+                    op,
                     next_trust,
                     trust_gen: self.trust_gen,
                     deadline: MonoMs(now.0.saturating_add(PERSIST_TIMEOUT_MS)),
-                };
+                    reply_target: Some((
+                        pending.conn,
+                        req,
+                        pending.id,
+                        pending.cert.clone(),
+                        pending.name.clone(),
+                    )),
+                });
             }
             Err(_) => {
                 if let Some(qr) = &mut self.qr
@@ -1901,70 +1945,47 @@ impl DesktopCore {
             }
             return;
         }
-        if let PairingSlot::PersistingTrust {
-            pending, trust_gen, ..
-        } = &self.slot
-            && pending.op == op
-        {
-            let stale = *trust_gen != self.trust_gen;
-            let PairingSlot::PersistingTrust {
-                pending,
-                confirm_req,
-                next_trust,
-                ..
-            } = std::mem::replace(&mut self.slot, PairingSlot::Idle)
-            else {
-                return;
-            };
-            if stale {
-                // Trust changed underneath this commit (e.g. a forget ran
-                // while the disk write was in flight): reject cleanly
-                // instead of resurrecting the stale snapshot.
-                self.reply(
-                    fx,
-                    pending.conn,
-                    confirm_req,
-                    ServerReply::PairFinal {
-                        id: pending.id,
-                        outcome: PairFinalOutcome::Busy,
-                    },
-                );
-                return;
-            }
-            match result {
-                Ok(()) => {
-                    self.trust = next_trust;
-                    self.trust_gen = self.trust_gen.saturating_add(1);
+        if matches!(&self.pending_trust_commit, Some(commit) if commit.op == op) {
+            let commit = self
+                .pending_trust_commit
+                .take()
+                .expect("pending trust commit matched above");
+            if result.is_ok() && commit.trust_gen == self.trust_gen {
+                self.trust = commit.next_trust;
+                self.trust_gen = self.trust_gen.saturating_add(1);
+                if let Some((conn, req, id, cert, name)) = commit.reply_target
+                    && self.connections.contains_key(&conn)
+                {
                     self.peers.insert(
-                        pending.conn,
+                        conn,
                         ConnectedPhone {
-                            fingerprint: pending.cert.fingerprint(),
-                            name: pending.name.clone(),
+                            fingerprint: cert.fingerprint(),
+                            name,
                             rtt_ms: 0,
                         },
                     );
                     self.reply(
                         fx,
-                        pending.conn,
-                        confirm_req,
+                        conn,
+                        req,
                         ServerReply::PairFinal {
-                            id: pending.id,
+                            id,
                             outcome: PairFinalOutcome::Committed,
                         },
                     );
                 }
-                Err(_) => {
-                    // The QR token was already spent at commit decision.
-                    self.reply(
-                        fx,
-                        pending.conn,
-                        confirm_req,
-                        ServerReply::PairFinal {
-                            id: pending.id,
-                            outcome: PairFinalOutcome::Busy,
-                        },
-                    );
-                }
+            } else if let Some((conn, req, id, _, _)) = commit.reply_target
+                && self.connections.contains_key(&conn)
+            {
+                self.reply(
+                    fx,
+                    conn,
+                    req,
+                    ServerReply::PairFinal {
+                        id,
+                        outcome: PairFinalOutcome::Busy,
+                    },
+                );
             }
             return;
         }
@@ -2876,5 +2897,154 @@ mod tests {
             vec![conn_a, conn_b],
             "every connected phone is pushed"
         );
+    }
+
+    #[test]
+    fn handover_expiry_resets_until_hardware_released() {
+        let desktop_cert = cert(&[9]);
+        let phone_cert = cert(&[1]);
+        let mut trust = TrustStore::new();
+        trust = trust
+            .approve(
+                &phone_cert,
+                &DisplayName::new("Phone A").expect("name"),
+                UnixSecs(0),
+                None,
+            )
+            .expect("approve");
+        let config = DesktopConfig {
+            desktop_cert,
+            trusted_mode: false,
+            mic_available: true,
+            voice_runtime: VoiceRuntime::Off,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: EndpointText::new("Test PC").expect("name"),
+            endpoints: EndpointList::new(Vec::new()).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression list"),
+            persisted: PersistedSettings::default(),
+        };
+        let mut core = DesktopCore::new(config, trust);
+        let wall = UnixSecs(0);
+        let conn = ConnId(1);
+        core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::ConnectionOpened {
+                conn,
+                cert: phone_cert,
+                source: PeerSourceId(1),
+            },
+        );
+        core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::ConnectionAuthenticated { conn },
+        );
+        let req = |n: u32| ReqId::new(n).expect("req id");
+        let acquire_effects = core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::WireIn {
+                conn,
+                record: ClientRecord::new(
+                    req(1),
+                    ClientMessage::Acquire {
+                        expected_generation: None,
+                    },
+                ),
+            },
+        );
+        let session_op = acquire_effects
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::AcquireAudioHardware { session_op } => Some(*session_op),
+                _ => None,
+            })
+            .expect("acquire hardware");
+        let release_effects = core.handle(
+            MonoMs(0),
+            wall,
+            DesktopEvent::WireIn {
+                conn,
+                record: ClientRecord::new(req(2), ClientMessage::Release {}),
+            },
+        );
+        assert!(
+            release_effects
+                .iter()
+                .any(|effect| matches!(effect, DesktopEffect::ReleaseAudioHardware { session_op: op } if *op == session_op))
+        );
+        assert!(matches!(core.lease, LeaseState::HandingOver { .. }));
+
+        let reset_effects = core.handle(
+            MonoMs(HANDOVER_TIMEOUT_MS + 1),
+            wall,
+            DesktopEvent::DeadlineReached,
+        );
+        assert!(
+            reset_effects.iter().any(|effect| matches!(
+                effect,
+                DesktopEffect::ForceResetAudioHardware { session_op: op } if *op == session_op
+            )),
+            "handover timeout force-resets hardware: {reset_effects:?}"
+        );
+        assert!(
+            matches!(core.lease, LeaseState::Resetting { departing_op } if departing_op == session_op)
+        );
+
+        let fx = core.handle(
+            MonoMs(HANDOVER_TIMEOUT_MS + 2),
+            wall,
+            DesktopEvent::WireIn {
+                conn,
+                record: ClientRecord::new(
+                    req(3),
+                    ClientMessage::Acquire {
+                        expected_generation: None,
+                    },
+                ),
+            },
+        );
+        assert!(
+            fx.iter().any(|effect| matches!(
+                effect,
+                DesktopEffect::Send {
+                    record: ServerRecord::Reply {
+                        id,
+                        message: ServerReply::Error { code: Code::Busy }
+                    },
+                    ..
+                } if *id == req(3)
+            )),
+            "Acquire must be Busy while Resetting: {fx:?}"
+        );
+        assert!(matches!(core.lease, LeaseState::Resetting { .. }));
+
+        let fx = core.handle(
+            MonoMs(HANDOVER_TIMEOUT_MS + 3),
+            wall,
+            DesktopEvent::AudioHardwareReleased { session_op },
+        );
+        assert!(fx.is_empty());
+        assert!(matches!(core.lease, LeaseState::Free));
+        let fx = core.handle(
+            MonoMs(HANDOVER_TIMEOUT_MS + 4),
+            wall,
+            DesktopEvent::WireIn {
+                conn,
+                record: ClientRecord::new(
+                    req(4),
+                    ClientMessage::Acquire {
+                        expected_generation: None,
+                    },
+                ),
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, DesktopEffect::AcquireAudioHardware { .. }))
+        );
+        assert_eq!(core.snapshot().lease_owner, Some(conn));
     }
 }

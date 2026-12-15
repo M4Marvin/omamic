@@ -500,6 +500,9 @@ pub enum Failure {
         stream: Stream,
     },
     DesktopStorageFailed,
+    /// Local phone registry persistence failed; cleared when a subsequent
+    /// persist at the latest sequence number succeeds.
+    LocalStorageFailed,
     /// The per-connection epoch space is exhausted; the core closes and
     /// reconnects cleanly instead of wrapping into a rejected epoch.
     EpochExhausted,

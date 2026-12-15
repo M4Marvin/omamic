@@ -7,8 +7,8 @@ use omamic_state::desktop::{
 };
 use omamic_state::pairing_uri::PairingToken;
 use omamic_state::phone::{
-    ActiveDirections, AudioIntent, AudioRouteConfig, DirectionView, HardwareAudioState, PairTrust,
-    PairingView, PhoneCore, PhoneEffect, PhoneEvent,
+    ActiveDirections, AudioIntent, AudioPathPrefs, AudioRouteConfig, CONNECT_DEADLINE_MS,
+    DirectionView, HardwareAudioState, PairTrust, PairingView, PhoneCore, PhoneEffect, PhoneEvent,
 };
 use omamic_state::registry::{PhoneRegistry, SavedDesktop};
 use omamic_state::trust::TrustStore;
@@ -56,6 +56,13 @@ enum Action {
     UserStop {
         phone: usize,
     },
+    UserSetMuted {
+        phone: usize,
+        muted: bool,
+    },
+    UserConnect {
+        phone: usize,
+    },
     UserSelect {
         phone: usize,
         fingerprint: Fingerprint,
@@ -89,6 +96,9 @@ enum Action {
         cert: CertDer,
     },
     PairStart {
+        phone: usize,
+    },
+    PairStartTofu {
         phone: usize,
     },
     AudioFault {
@@ -159,6 +169,7 @@ struct Sim {
     queue: VecDeque<Delivery>,
     next_conn: u64,
     conn_phone: BTreeMap<ConnId, usize>,
+    closing_conns: BTreeSet<ConnId>,
     workers: BTreeMap<OpId, Option<VoiceSettings>>,
     worker_trace: Vec<String>,
     event_trace: Vec<String>,
@@ -187,7 +198,9 @@ struct Sim {
     persist_seqs: Vec<Vec<u64>>,
     wire_log: Vec<(usize, ClientMessage)>,
     server_log: Vec<(usize, ServerRecord)>,
+    desktop_closes: Vec<(ConnId, CloseCode)>,
     verified: Vec<BTreeMap<Fingerprint, BTreeSet<SocketAddr>>>,
+    established: BTreeSet<ConnId>,
     fault_next_settings: bool,
     fault_next_trust: bool,
     decline_next_human: bool,
@@ -290,6 +303,7 @@ impl Sim {
             queue: VecDeque::new(),
             next_conn: 0,
             conn_phone: BTreeMap::new(),
+            closing_conns: BTreeSet::new(),
             workers: BTreeMap::new(),
             worker_trace: Vec::new(),
             event_trace: Vec::new(),
@@ -318,6 +332,7 @@ impl Sim {
             persist_seqs: vec![Vec::new(); phone_count],
             wire_log: Vec::new(),
             server_log: Vec::new(),
+            desktop_closes: Vec::new(),
             verified: (0..phone_count)
                 .map(|index| {
                     let mut verified = BTreeMap::new();
@@ -330,6 +345,7 @@ impl Sim {
                     verified
                 })
                 .collect(),
+            established: BTreeSet::new(),
             fault_next_settings: false,
             fault_next_trust: false,
             decline_next_human: false,
@@ -372,13 +388,28 @@ impl Sim {
 
     fn close_conn_both_sides(&mut self, conn: ConnId, code: CloseCode) {
         self.close_codes_seen.insert(code.wire_value());
-        if let Some(phone) = self.conn_phone.remove(&conn) {
+        if !self.closing_conns.insert(conn) {
+            return;
+        }
+        if let Some(&phone) = self.conn_phone.get(&conn) {
             self.queue
                 .push_back(Delivery::ToDesktop(DesktopEvent::Disconnected { conn }));
-            self.queue.push_back(Delivery::ToPhone(
-                phone,
-                PhoneEvent::Disconnected { conn, code },
-            ));
+            if self.established.remove(&conn) {
+                self.queue.push_back(Delivery::ToPhone(
+                    phone,
+                    PhoneEvent::Disconnected { conn, code },
+                ));
+            } else {
+                self.queue.push_back(Delivery::ToPhone(
+                    phone,
+                    PhoneEvent::ConnectionFailed {
+                        op: self.last_connect_op[phone],
+                        failure: omamic_state::types::Failure::Cancelled,
+                    },
+                ));
+            }
+        } else {
+            self.closing_conns.remove(&conn);
         }
     }
 
@@ -399,7 +430,9 @@ impl Sim {
                             "OwnedBySelf sent while deposed owner's hardware is unreleased"
                         );
                     }
-                    if let Some(&phone) = self.conn_phone.get(&conn) {
+                    if let Some(&phone) = self.conn_phone.get(&conn)
+                        && !self.closing_conns.contains(&conn)
+                    {
                         self.server_log.push((phone, record.clone()));
                         self.queue.push_back(Delivery::ToPhone(
                             phone,
@@ -408,6 +441,7 @@ impl Sim {
                     }
                 }
                 DesktopEffect::CloseConnection { conn, code } => {
+                    self.desktop_closes.push((conn, code));
                     self.close_conn_both_sides(conn, code)
                 }
                 DesktopEffect::RequestHumanApproval { op, .. } => {
@@ -583,12 +617,16 @@ impl Sim {
             match effect {
                 PhoneEffect::SendWire { conn, record } => {
                     self.wire_log.push((phone, record.message.clone()));
-                    if self.conn_phone.contains_key(&conn) {
+                    if self.conn_phone.contains_key(&conn) && !self.closing_conns.contains(&conn) {
                         self.queue
                             .push_back(Delivery::ToDesktop(DesktopEvent::WireIn { conn, record }));
                     }
                 }
-                PhoneEffect::OpenConnection { op, endpoint } => {
+                PhoneEffect::OpenConnection {
+                    op,
+                    endpoint,
+                    tls: _,
+                } => {
                     self.open_connection_log.push((phone, endpoint));
                     self.last_connect_op[phone] = op;
                     let conn = self.alloc_conn();
@@ -614,6 +652,10 @@ impl Sim {
                 }
                 PhoneEffect::CloseConnection { conn } => {
                     self.close_conn_both_sides(conn, CloseCode::Ended)
+                }
+                PhoneEffect::CancelDial { op } => {
+                    self.event_trace
+                        .push(format!("cancel-dial p{phone} {op:?}"));
                 }
                 PhoneEffect::OpenAudio {
                     op,
@@ -696,9 +738,17 @@ impl Sim {
                     }
                     _ => {}
                 }
+                let disconnected = match &event {
+                    DesktopEvent::Disconnected { conn } => Some(*conn),
+                    _ => None,
+                };
                 let now = self.now();
                 let wall = self.wall();
                 let effects = self.desktop.handle(now, wall, event);
+                if let Some(conn) = disconnected {
+                    self.conn_phone.remove(&conn);
+                    self.closing_conns.remove(&conn);
+                }
                 let committed = self.desktop.snapshot().persisted;
                 if let Some((op, settings)) = self
                     .acked_persists
@@ -717,8 +767,12 @@ impl Sim {
                 if matches!(
                     event,
                     PhoneEvent::Connected { .. } | PhoneEvent::HandoffConnected { .. }
-                ) && !matches!(&event, PhoneEvent::Connected { conn, .. } | PhoneEvent::HandoffConnected { conn, .. } if self.conn_phone.contains_key(conn))
-                {
+                ) && !matches!(
+                    &event,
+                    PhoneEvent::Connected { conn, .. } | PhoneEvent::HandoffConnected { conn, .. }
+                        if self.conn_phone.contains_key(conn)
+                            && !self.closing_conns.contains(conn)
+                ) {
                     return;
                 }
                 match &event {
@@ -746,10 +800,12 @@ impl Sim {
                         self.intercept_server_record(phone, record)
                     }
                     PhoneEvent::Connected {
+                        conn,
                         verified_cert,
                         endpoint,
                         ..
                     } => {
+                        self.established.insert(*conn);
                         self.last_pairing_failure[phone] = None;
                         let fingerprint = verified_cert.fingerprint();
                         self.verified[phone]
@@ -761,7 +817,11 @@ impl Sim {
                 }
                 self.handled[phone] = true;
                 let now = self.now();
+                let is_audio_fault = matches!(event, PhoneEvent::AudioFault { .. });
                 let effects = self.phones[phone].handle(now, event);
+                if is_audio_fault {
+                    self.saw_audio_fault = true;
+                }
                 self.process_phone_effects(phone, effects);
             }
         }
@@ -876,6 +936,7 @@ impl Sim {
                         config: AudioRouteConfig {
                             voice: VoiceSettings::default(),
                             gain: GainDb::default(),
+                            path: AudioPathPrefs::default(),
                         },
                     },
                 );
@@ -885,6 +946,18 @@ impl Sim {
                 self.handled[phone] = true;
                 let now = self.now();
                 let fx = self.phones[phone].handle(now, PhoneEvent::UserStop);
+                self.process_phone_effects(phone, fx);
+            }
+            Action::UserSetMuted { phone, muted } => {
+                self.handled[phone] = true;
+                let now = self.now();
+                let fx = self.phones[phone].handle(now, PhoneEvent::UserSetMuted { muted });
+                self.process_phone_effects(phone, fx);
+            }
+            Action::UserConnect { phone } => {
+                self.handled[phone] = true;
+                let now = self.now();
+                let fx = self.phones[phone].handle(now, PhoneEvent::UserConnect);
                 self.process_phone_effects(phone, fx);
             }
             Action::UserSelect { phone, fingerprint } => {
@@ -1007,12 +1080,16 @@ impl Sim {
                 let mut nonce = [0u8; 32];
                 nonce[0] = phone as u8 + 1;
                 nonce[1..9].copy_from_slice(&self.pair_counter.to_be_bytes());
+                let expected = self.desktop_cert.fingerprint();
                 let trust = match &self.pair_tokens[phone] {
                     Some(token) => PairTrust::CameraQr {
+                        expected,
                         token: PairingToken::parse_hex(token.as_str())
                             .expect("simulator QR token is canonical hex"),
                     },
-                    None => PairTrust::RequireUserConfirm,
+                    None => PairTrust::RequireUserConfirm {
+                        expected: Some(expected),
+                    },
                 };
                 let now = self.now();
                 let fx = self.phones[phone].handle(
@@ -1020,9 +1097,42 @@ impl Sim {
                     PhoneEvent::UserPair {
                         endpoint: self.desktop_endpoint,
                         id: DeviceId([phone as u8 + 1; 16]),
-                        name: display(&format!("Phone {phone}")),
-                        expected: self.desktop_cert.fingerprint(),
+                        phone_name: display(&format!("Phone {phone}")),
+                        desktop_name: display("Studio PC"),
                         trust,
+                        phone_nonce: nonce,
+                    },
+                );
+                self.process_phone_effects(phone, fx);
+            }
+            Action::PairStartTofu { phone } => {
+                if matches!(self.phones[phone].snapshot().pairing, PairingView::Idle) {
+                    self.last_pairing_failure[phone] = None;
+                    self.pairing_failure_applies[phone] = !self
+                        .desktop
+                        .snapshot()
+                        .trusted_fingerprints
+                        .contains(&self.phone_certs[phone].fingerprint())
+                        && !self.phones[phone]
+                            .snapshot()
+                            .saved
+                            .iter()
+                            .any(|saved| saved.fingerprint == self.desktop_fp());
+                }
+                self.handled[phone] = true;
+                self.pair_counter += 1;
+                let mut nonce = [0u8; 32];
+                nonce[0] = phone as u8 + 1;
+                nonce[1..9].copy_from_slice(&self.pair_counter.to_be_bytes());
+                let now = self.now();
+                let fx = self.phones[phone].handle(
+                    now,
+                    PhoneEvent::UserPair {
+                        endpoint: self.desktop_endpoint,
+                        id: DeviceId([phone as u8 + 1; 16]),
+                        phone_name: display(&format!("Phone {phone}")),
+                        desktop_name: display("Studio PC"),
+                        trust: PairTrust::RequireUserConfirm { expected: None },
                         phone_nonce: nonce,
                     },
                 );
@@ -1035,7 +1145,6 @@ impl Sim {
                 self.process_phone_effects(phone, fx);
             }
             Action::AudioFault { phone, mic } => {
-                self.saw_audio_fault = true;
                 self.handled[phone] = true;
                 let now = self.now();
                 let fx = self.phones[phone].handle(
@@ -1044,6 +1153,7 @@ impl Sim {
                         direction: if mic { Stream::Mic } else { Stream::Playback },
                     },
                 );
+                self.saw_audio_fault = true;
                 self.process_phone_effects(phone, fx);
             }
             Action::AudioDeviceChanged { phone } => {
@@ -1262,9 +1372,22 @@ impl Sim {
         self.last_revision = snapshot.revision;
         assert!(snapshot.persisted.check_updates, "check_updates clobbered");
         assert!(snapshot.persisted.saved_trusted, "saved_trusted clobbered");
-        if let Some(owner_conn) = snapshot.lease_owner
-            && let Some(&owner_phone) = self.conn_phone.get(&owner_conn)
-        {
+        if let Some(owner_conn) = snapshot.lease_owner {
+            let owner_phone = self
+                .conn_phone
+                .get(&owner_conn)
+                .copied()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "lease owner {owner_conn:?} has no phone mapping; trace={:?}",
+                        self.event_trace
+                            .iter()
+                            .rev()
+                            .take(22)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    )
+                });
             assert_eq!(
                 self.hw_owner_phone,
                 Some(owner_phone),
@@ -1306,15 +1429,15 @@ impl Sim {
                         | ActiveDirections::Duplex { muted: true },
                     ..
                 } => {
-                    if self.queue.is_empty() {
+                    let owns_lease = snapshot
+                        .lease_owner
+                        .and_then(|owner| self.conn_phone.get(&owner))
+                        .copied()
+                        == Some(index);
+                    if self.queue.is_empty() && owns_lease {
                         assert!(
-                            !matches!(
-                                snap.hardware,
-                                HardwareAudioState::Open { has_mic: true, .. }
-                                    | HardwareAudioState::Opening { want_mic: true, .. }
-                            ),
-                            "phone {index} muted but hardware mic open: {:?} trace={:?}",
-                            snap.hardware,
+                            snapshot.running.mic.is_none(),
+                            "phone {index} muted while owning lease but desktop mic still runs: trace={:?}",
                             self.event_trace
                                 .iter()
                                 .rev()
@@ -1503,13 +1626,7 @@ fn s1_non_owner_queries_while_streaming() {
     let mut sim = sim2();
     sim.start_phone(0);
     assert!(sim.desktop.snapshot().running.mic.is_some());
-    sim.act(Action::UserStart {
-        phone: 1,
-        takeover: None,
-        mic: false,
-        muted: false,
-        playback: false,
-    });
+    sim.act(Action::UserConnect { phone: 1 });
     sim.deliver_all();
     sim.act(Action::Refresh { phone: 1 });
     sim.deliver_all();
@@ -1528,13 +1645,7 @@ fn s1_non_owner_queries_while_streaming() {
 fn s2_disconnect_a_keeps_b() {
     let mut sim = sim2();
     sim.start_phone(0);
-    sim.act(Action::UserStart {
-        phone: 1,
-        takeover: None,
-        mic: false,
-        muted: false,
-        playback: false,
-    });
+    sim.act(Action::UserConnect { phone: 1 });
     sim.deliver_all();
     let b_conn = sim
         .conn_phone
@@ -1871,10 +1982,11 @@ fn ph_f2_stop_during_connecting_late_connected_starts_nothing() {
 }
 
 #[test]
-fn ph_f7_mute_closes_hardware_mic_and_stops_desktop_mic() {
+fn ph_f7_mute_stops_desktop_mic_without_closing_hardware() {
     let mut sim = sim2();
     sim.start_phone(0);
     assert!(sim.desktop.snapshot().running.mic.is_some());
+    let open_audio_before = sim.open_audio_counts[0];
     let log_at_mute = sim.wire_log.len();
     sim.act(Action::UserStart {
         phone: 0,
@@ -1886,9 +1998,10 @@ fn ph_f7_mute_closes_hardware_mic_and_stops_desktop_mic() {
     sim.deliver_all();
     sim.quiescence_oracle();
     assert!(
-        !sim.phone_hw[0].open_mic,
-        "muted hardware mic must be closed"
+        sim.phone_hw[0].open_mic,
+        "mute toggles in place and keeps hardware open"
     );
+    assert_eq!(sim.open_audio_counts[0], open_audio_before);
     assert!(
         sim.desktop.snapshot().running.mic.is_none(),
         "desktop mic must stop on mute"
@@ -2072,6 +2185,8 @@ use proptest::prelude::*;
 enum FuzzAction {
     Start { phone: usize },
     Stop { phone: usize },
+    SetMuted { phone: usize, muted: bool },
+    Connect { phone: usize },
     Select { phone: usize },
     ForgetDesktop { phone: usize },
     Discover { phone: usize, which: u8 },
@@ -2115,6 +2230,9 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
     prop_oneof![
         phone_index().prop_map(|phone| FuzzAction::Start { phone }),
         phone_index().prop_map(|phone| FuzzAction::Stop { phone }),
+        (phone_index(), any::<bool>())
+            .prop_map(|(phone, muted)| FuzzAction::SetMuted { phone, muted }),
+        phone_index().prop_map(|phone| FuzzAction::Connect { phone }),
         phone_index().prop_map(|phone| FuzzAction::Select { phone }),
         phone_index().prop_map(|phone| FuzzAction::ForgetDesktop { phone }),
         (phone_index(), 0u8..2).prop_map(|(phone, which)| FuzzAction::Discover { phone, which }),
@@ -2173,6 +2291,8 @@ fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
             });
         }
         FuzzAction::Stop { phone } => sim.act(Action::UserStop { phone }),
+        FuzzAction::SetMuted { phone, muted } => sim.act(Action::UserSetMuted { phone, muted }),
+        FuzzAction::Connect { phone } => sim.act(Action::UserConnect { phone }),
         FuzzAction::Select { phone } => {
             let fingerprint = sim.desktop_fp();
             sim.act(Action::UserSelect { phone, fingerprint });
@@ -2598,16 +2718,10 @@ fn second_user_start_during_handshake_never_starts_before_ownership() {
 }
 
 #[test]
-fn muted_takeover_never_steals_lease() {
+fn muted_start_opens_mic_hardware_with_explicit_takeover_soft_muted() {
     let mut sim = sim2();
     sim.start_phone(0);
     let generation = sim.desktop.snapshot().generation;
-    let owner_conn = sim
-        .conn_phone
-        .iter()
-        .find(|(_, owner)| **owner == 0)
-        .map(|(conn, _)| *conn)
-        .expect("phone0 conn");
     let acquires_before = sim
         .wire_log
         .iter()
@@ -2621,21 +2735,37 @@ fn muted_takeover_never_steals_lease() {
         playback: false,
     });
     sim.deliver_all();
+    sim.quiescence_oracle();
     let acquires = sim
         .wire_log
         .iter()
         .filter(|(owner, message)| *owner == 1 && matches!(message, ClientMessage::Acquire { .. }))
         .count();
     assert_eq!(
-        acquires, acquires_before,
-        "muted start must never send Acquire"
+        acquires,
+        acquires_before + 1,
+        "muted start with explicit takeover acquires the lease for the open mic"
     );
+    let owner_conn = sim
+        .conn_phone
+        .iter()
+        .find(|(_, owner)| **owner == 1)
+        .map(|(conn, _)| *conn)
+        .expect("phone1 conn");
     assert_eq!(sim.desktop.snapshot().lease_owner, Some(owner_conn));
-    assert!(matches!(
+    assert_eq!(
         sim.phones[1].snapshot().hardware,
-        HardwareAudioState::Closed
-    ));
-    assert!(sim.desktop.snapshot().running.mic.is_some());
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: false,
+            path: AudioPathPrefs::default()
+        }
+    );
+    assert!(sim.phone_hw[1].open_mic);
+    assert!(
+        sim.desktop.snapshot().running.mic.is_none(),
+        "muted start keeps the desktop mic stream stopped"
+    );
 }
 
 #[test]
@@ -3063,11 +3193,7 @@ fn coverage_counters_fire_across_seeded_runs() {
     assert!(pairing_abort, "coverage: pairing abort never fired");
 }
 
-fn manual_pair_request(
-    trust: PairTrust,
-    expected: Fingerprint,
-    verified_cert: CertDer,
-) -> Vec<PhoneEffect> {
+fn manual_pair_request(trust: PairTrust, verified_cert: CertDer) -> Vec<PhoneEffect> {
     let registry = PhoneRegistry::new(cert(&[100]), vec![9]).unwrap();
     let mut phone = PhoneCore::new(0, registry, 0);
     let fx = phone.handle(
@@ -3075,8 +3201,8 @@ fn manual_pair_request(
         PhoneEvent::UserPair {
             endpoint: addr(DESKTOP_ADDR),
             id: DeviceId([9; 16]),
-            name: display("Phone 2"),
-            expected,
+            phone_name: display("Phone 2"),
+            desktop_name: display("Studio PC"),
             trust,
             phone_nonce: [7u8; 32],
         },
@@ -3099,13 +3225,761 @@ fn manual_pair_request(
     )
 }
 
+fn start_streaming(
+    core: &mut PhoneCore,
+    now: MonoMs,
+    conn: ConnId,
+    cert_byte: u8,
+    endpoint: SocketAddr,
+) {
+    let fx = core.handle(
+        now,
+        PhoneEvent::UserStart {
+            takeover: None,
+            mic: true,
+            muted: false,
+            playback: false,
+            config: AudioRouteConfig {
+                voice: VoiceSettings::default(),
+                gain: GainDb::default(),
+                path: AudioPathPrefs::default(),
+            },
+        },
+    );
+    let op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenConnection { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("user start opens connection");
+    let fx = core.handle(
+        MonoMs(now.0 + 1),
+        PhoneEvent::Connected {
+            conn,
+            op,
+            verified_cert: cert(&[cert_byte]),
+            endpoint,
+        },
+    );
+    let (mut get_state, mut get_ownership) = (None, None);
+    for effect in fx {
+        if let PhoneEffect::SendWire { record, .. } = effect {
+            match record.message {
+                ClientMessage::GetState {} => get_state = Some(record.id),
+                ClientMessage::GetOwnership {} => get_ownership = Some(record.id),
+                _ => {}
+            }
+        }
+    }
+    let (get_state, get_ownership) = (
+        get_state.expect("GetState sent"),
+        get_ownership.expect("GetOwnership sent"),
+    );
+    core.handle(
+        MonoMs(now.0 + 2),
+        PhoneEvent::RpcReply {
+            conn,
+            record: ServerRecord::Reply {
+                id: get_state,
+                message: ServerReply::Status {
+                    revision: Revision(1),
+                    running: omamic_state::wire::RunningStreams::default(),
+                },
+            },
+        },
+    );
+    let fx = core.handle(
+        MonoMs(now.0 + 3),
+        PhoneEvent::RpcReply {
+            conn,
+            record: ServerRecord::Reply {
+                id: get_ownership,
+                message: ServerReply::Ownership(omamic_state::wire::Ownership {
+                    generation: Generation(1),
+                    state: omamic_state::wire::OwnershipState::OwnedBySelf,
+                }),
+            },
+        },
+    );
+    let open_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenAudio { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("hardware opens after ownership");
+    let fx = core.handle(
+        MonoMs(now.0 + 4),
+        PhoneEvent::AudioOpened {
+            op: open_op,
+            has_mic: true,
+            has_playback: false,
+        },
+    );
+    let (start_req, epoch) = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::SendWire { record, .. } => match record.message {
+                ClientMessage::Start {
+                    stream: Stream::Mic,
+                    epoch,
+                } => Some((record.id, epoch)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("mic start sent");
+    core.handle(
+        MonoMs(now.0 + 5),
+        PhoneEvent::RpcReply {
+            conn,
+            record: ServerRecord::Reply {
+                id: start_req,
+                message: ServerReply::Status {
+                    revision: Revision(1),
+                    running: omamic_state::wire::RunningStreams {
+                        mic: Some(epoch),
+                        playback: None,
+                    },
+                },
+            },
+        },
+    );
+}
+
+#[test]
+fn forget_clears_intent_allows_selecting_other_desktop_and_repairing_same_desktop() {
+    use omamic_state::phone::ConnectionView;
+
+    let cert_a = cert(&[7]);
+    let cert_b = cert(&[8]);
+    let mut registry = PhoneRegistry::new(cert(&[200]), vec![9]).unwrap();
+    registry
+        .remember(
+            SavedDesktop::new(display("Studio A"), cert_a.clone(), addr(DESKTOP_ADDR)).unwrap(),
+        )
+        .unwrap();
+    registry
+        .remember(
+            SavedDesktop::new(display("Studio B"), cert_b.clone(), addr("192.0.2.2:47165"))
+                .unwrap(),
+        )
+        .unwrap();
+    registry.select(&cert_a.fingerprint()).unwrap();
+    let mut core = PhoneCore::new(0, registry, 0);
+    let conn_a = ConnId(1);
+    start_streaming(&mut core, MonoMs(0), conn_a, 7, addr(DESKTOP_ADDR));
+    assert_eq!(core.snapshot().mic, DirectionView::Running);
+
+    // Populate desktop routes so forgetting can prove it clears them.
+    let fx = core.handle(MonoMs(10), PhoneEvent::UserRefreshRoutes);
+    let refresh_req = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::SendWire { record, .. }
+                if matches!(record.message, ClientMessage::Capabilities {}) =>
+            {
+                Some(record.id)
+            }
+            _ => None,
+        })
+        .expect("capabilities requested");
+    let routes = omamic_state::types::DesktopRoutes {
+        voice_runtime: None,
+        mic_available: Some(true),
+        platform: PlatformText::new("Linux").unwrap(),
+        name: endpoint_text("Studio A"),
+        endpoints: EndpointList::new(Vec::new()).unwrap(),
+        effective: None,
+        resolved: None,
+        revision: Revision(2),
+        voice: VoiceSettings::default(),
+        suppression_algorithms: SuppressionList::new(Vec::new()).unwrap(),
+    };
+    core.handle(
+        MonoMs(11),
+        PhoneEvent::RpcReply {
+            conn: conn_a,
+            record: ServerRecord::Reply {
+                id: refresh_req,
+                message: ServerReply::Capabilities {
+                    desktop: Some(routes),
+                },
+            },
+        },
+    );
+    assert!(core.snapshot().desktop_routes.is_some());
+
+    let fx = core.handle(
+        MonoMs(20),
+        PhoneEvent::UserForgetDesktop {
+            fingerprint: cert_a.fingerprint(),
+        },
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.intent, AudioIntent::Stopped);
+    assert_eq!(snap.selected, None);
+    assert_eq!(snap.connection, ConnectionView::NoDesktop);
+    assert!(snap.desktop_routes.is_none());
+    assert!(snap.ownership.is_none());
+    assert_eq!(snap.error, None);
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        PhoneEffect::CloseConnection { conn } if *conn == conn_a
+    )));
+    let close_audio_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::CloseAudio { op } => Some(*op),
+            _ => None,
+        })
+        .expect("forget closes audio hardware");
+    core.handle(MonoMs(21), PhoneEvent::AudioClosed { op: close_audio_op });
+    assert_eq!(core.snapshot().hardware, HardwareAudioState::Closed);
+
+    // Selecting the other saved desktop transitions out of NoDesktop to Idle.
+    core.handle(
+        MonoMs(30),
+        PhoneEvent::UserSelectDesktop {
+            fingerprint: cert_b.fingerprint(),
+        },
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.selected, Some(cert_b.fingerprint()));
+    assert_eq!(snap.connection, ConnectionView::Idle);
+    assert_eq!(snap.error, None);
+    let fx = core.handle(MonoMs(31), PhoneEvent::UserConnect);
+    let op_b = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenConnection { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("connect opens B");
+    let conn_b = ConnId(2);
+    core.handle(
+        MonoMs(32),
+        PhoneEvent::Connected {
+            conn: conn_b,
+            op: op_b,
+            verified_cert: cert_b.clone(),
+            endpoint: addr("192.0.2.2:47165"),
+        },
+    );
+    assert_eq!(
+        core.snapshot().connection,
+        ConnectionView::Connected {
+            endpoint: addr("192.0.2.2:47165"),
+            fingerprint: cert_b.fingerprint(),
+        }
+    );
+
+    // The same process can re-pair a desktop it previously forgot.
+    let fx = core.handle(
+        MonoMs(40),
+        PhoneEvent::UserPair {
+            endpoint: addr(DESKTOP_ADDR),
+            id: DeviceId([3; 16]),
+            phone_name: display("Phone 2"),
+            desktop_name: display("Studio A"),
+            trust: PairTrust::RequireUserConfirm {
+                expected: Some(cert_a.fingerprint()),
+            },
+            phone_nonce: [5; 32],
+        },
+    );
+    let op_pair = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenConnection { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("repair opens provisional connection");
+    let conn_pair = ConnId(3);
+    let fx = core.handle(
+        MonoMs(41),
+        PhoneEvent::Connected {
+            conn: conn_pair,
+            op: op_pair,
+            verified_cert: cert_a.clone(),
+            endpoint: addr(DESKTOP_ADDR),
+        },
+    );
+    let pair_req = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::SendWire { record, .. } => match record.message {
+                ClientMessage::PairRequest { .. } => Some(record.id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("repair sends PairRequest");
+    let fx = core.handle(
+        MonoMs(42),
+        PhoneEvent::RpcReply {
+            conn: conn_pair,
+            record: ServerRecord::Reply {
+                id: pair_req,
+                message: ServerReply::PairNonce { nonce: [4; 32] },
+            },
+        },
+    );
+    let reveal_req = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::SendWire { record, .. } => match record.message {
+                ClientMessage::PairReveal { .. } => Some(record.id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("repair sends PairReveal");
+    core.handle(
+        MonoMs(43),
+        PhoneEvent::RpcReply {
+            conn: conn_pair,
+            record: ServerRecord::Reply {
+                id: reveal_req,
+                message: ServerReply::PairAwaitingConfirm {
+                    id: DeviceId([3; 16]),
+                },
+            },
+        },
+    );
+    assert!(matches!(
+        core.snapshot().pairing,
+        PairingView::Confirming { .. }
+    ));
+    let fx = core.handle(MonoMs(44), PhoneEvent::UserPairConfirm { accepted: true });
+    let confirm_req = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::SendWire { record, .. } => match record.message {
+                ClientMessage::PairConfirm { .. } => Some(record.id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("repair sends PairConfirm");
+    core.handle(
+        MonoMs(45),
+        PhoneEvent::RpcReply {
+            conn: conn_pair,
+            record: ServerRecord::Reply {
+                id: confirm_req,
+                message: ServerReply::PairFinal {
+                    id: DeviceId([3; 16]),
+                    outcome: PairFinalOutcome::Committed,
+                },
+            },
+        },
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.pairing, PairingView::Idle);
+    assert_eq!(snap.selected, Some(cert_a.fingerprint()));
+    assert!(
+        snap.saved
+            .iter()
+            .any(|saved| saved.fingerprint == cert_a.fingerprint())
+    );
+}
+
+#[test]
+fn user_start_both_false_stops_instead_of_zombie_muted_mic() {
+    let mut sim = sim2();
+    sim.start_phone(0);
+    assert!(sim.desktop.snapshot().running.mic.is_some());
+    let log_before = sim.wire_log.len();
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: false,
+        muted: true,
+        playback: false,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    let snap = sim.phones[0].snapshot();
+    assert_eq!(snap.intent, AudioIntent::Stopped);
+    assert_eq!(snap.mic, DirectionView::Stopped);
+    assert!(!sim.phone_hw[0].open_mic);
+    assert!(!sim.phone_hw[0].open_playback);
+    assert!(sim.desktop.snapshot().running.mic.is_none());
+    assert!(
+        !sim.wire_log[log_before..].iter().any(|(owner, message)| {
+            *owner == 0 && matches!(message, ClientMessage::Start { .. })
+        })
+    );
+}
+
+#[test]
+fn pairing_disconnect_does_not_close_live_audio_hardware() {
+    use omamic_state::phone::ConnectionView;
+
+    let mut registry = PhoneRegistry::new(cert(&[200]), vec![9]).unwrap();
+    registry
+        .remember(SavedDesktop::new(display("Studio A"), cert(&[7]), addr(DESKTOP_ADDR)).unwrap())
+        .unwrap();
+    let mut core = PhoneCore::new(0, registry, 0);
+    let live_conn = ConnId(1);
+    start_streaming(&mut core, MonoMs(0), live_conn, 7, addr(DESKTOP_ADDR));
+    assert_eq!(
+        core.snapshot().hardware,
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: false,
+            path: AudioPathPrefs::default()
+        }
+    );
+    let fx = core.handle(
+        MonoMs(10),
+        PhoneEvent::UserPair {
+            endpoint: addr("192.0.2.2:47165"),
+            id: DeviceId([3; 16]),
+            phone_name: display("Phone 2"),
+            desktop_name: display("Desktop B"),
+            trust: PairTrust::RequireUserConfirm {
+                expected: Some(cert(&[8]).fingerprint()),
+            },
+            phone_nonce: [5; 32],
+        },
+    );
+    let pair_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenConnection { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("pairing dials");
+    let pair_conn = ConnId(2);
+    let fx = core.handle(
+        MonoMs(11),
+        PhoneEvent::Connected {
+            conn: pair_conn,
+            op: pair_op,
+            verified_cert: cert(&[8]),
+            endpoint: addr("192.0.2.2:47165"),
+        },
+    );
+    assert!(fx.iter().any(|effect| matches!(
+        effect,
+        PhoneEffect::SendWire { record, .. }
+            if matches!(record.message, ClientMessage::PairRequest { .. })
+    )));
+    let fx = core.handle(
+        MonoMs(12),
+        PhoneEvent::Disconnected {
+            conn: pair_conn,
+            code: CloseCode::Ended,
+        },
+    );
+    let snap = core.snapshot();
+    assert_eq!(snap.pairing, PairingView::Idle);
+    assert_eq!(
+        snap.connection,
+        ConnectionView::Connected {
+            endpoint: addr(DESKTOP_ADDR),
+            fingerprint: cert(&[7]).fingerprint(),
+        }
+    );
+    assert!(snap.intent.is_active());
+    assert_eq!(snap.mic, DirectionView::Running);
+    assert_eq!(
+        snap.hardware,
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: false,
+            path: AudioPathPrefs::default()
+        }
+    );
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, PhoneEffect::CloseAudio { .. })),
+        "pairing disconnect must not close live audio hardware: {fx:?}"
+    );
+    assert!(!fx.iter().any(|effect| matches!(
+        effect,
+        PhoneEffect::CloseConnection { conn } if *conn == live_conn
+    )));
+    // A stale pairing RPC must not turn into ControlTimeout at the next sweep.
+    core.handle(MonoMs(100_000), PhoneEvent::DeadlineReached);
+    assert_eq!(
+        core.snapshot().error,
+        Some(Failure::PairingFailed {
+            outcome: PairFinalOutcome::Cancelled,
+        })
+    );
+}
+
+#[test]
+fn user_set_muted_toggles_without_closing_hardware_and_noop_when_stopped() {
+    let mut sim = sim2();
+    sim.start_phone(0);
+    assert_eq!(sim.open_audio_counts[0], 1);
+    assert!(sim.phone_hw[0].open_mic);
+    sim.act(Action::UserSetMuted {
+        phone: 0,
+        muted: true,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert!(matches!(
+        sim.phones[0].snapshot().intent,
+        AudioIntent::Active {
+            directions: ActiveDirections::MicOnly { muted: true },
+            ..
+        }
+    ));
+    assert!(sim.phone_hw[0].open_mic, "mute must keep hardware open");
+    assert_eq!(sim.open_audio_counts[0], 1, "mute must not reopen audio");
+    assert!(sim.desktop.snapshot().running.mic.is_none());
+    sim.act(Action::UserSetMuted {
+        phone: 0,
+        muted: false,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(sim.phones[0].snapshot().mic, DirectionView::Running);
+    assert!(sim.phone_hw[0].open_mic);
+    assert_eq!(sim.open_audio_counts[0], 1, "unmute must not reopen audio");
+    assert!(sim.desktop.snapshot().running.mic.is_some());
+    sim.act(Action::UserStop { phone: 0 });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    let open_after_stop = sim.open_audio_counts[0];
+    sim.act(Action::UserSetMuted {
+        phone: 0,
+        muted: false,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    let snap = sim.phones[0].snapshot();
+    assert_eq!(snap.intent, AudioIntent::Stopped);
+    assert_eq!(snap.mic, DirectionView::Stopped);
+    assert!(!sim.phone_hw[0].open_mic);
+    assert_eq!(sim.open_audio_counts[0], open_after_stop);
+}
+
+#[test]
+fn manual_ip_tofu_requires_user_confirm_and_saves_desktop_name_not_phone_name() {
+    let mut sim = Sim::new(3, &[true, true, false], 0);
+    sim.act(Action::PairStartTofu { phone: 2 });
+    sim.deliver_all();
+    assert!(
+        matches!(
+            sim.phones[2].snapshot().pairing,
+            PairingView::Confirming { .. }
+        ),
+        "TOFU pairing must wait for human confirmation: {:?}",
+        sim.phones[2].snapshot().pairing
+    );
+    let pair_request = sim
+        .wire_log
+        .iter()
+        .find_map(|(owner, message)| match message {
+            ClientMessage::PairRequest { name, token, .. } if *owner == 2 => {
+                Some((name.clone(), token.clone()))
+            }
+            _ => None,
+        })
+        .expect("PairRequest sent for TOFU");
+    assert_eq!(pair_request.0, display("Phone 2"));
+    assert_eq!(pair_request.1, None, "TOFU must not forward a token");
+    assert!(
+        sim.phones[2].snapshot().saved.is_empty(),
+        "TOFU must not commit before confirmation"
+    );
+    sim.act(Action::PairConfirm {
+        phone: 2,
+        accepted: true,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    let snap = sim.phones[2].snapshot();
+    assert_eq!(snap.pairing, PairingView::Idle);
+    let saved = snap.saved.first().expect("desktop saved after confirm");
+    assert_eq!(saved.name, display("Studio PC"));
+    assert_ne!(saved.name, display("Phone 2"));
+}
+
+#[test]
+fn audio_open_failed_does_not_hot_loop_reopen() {
+    let mut registry = PhoneRegistry::new(cert(&[200]), vec![9]).unwrap();
+    registry
+        .remember(SavedDesktop::new(display("Studio A"), cert(&[7]), addr(DESKTOP_ADDR)).unwrap())
+        .unwrap();
+    let mut core = PhoneCore::new(0, registry, 0);
+    let fx = core.handle(
+        MonoMs(0),
+        PhoneEvent::UserStart {
+            takeover: None,
+            mic: true,
+            muted: false,
+            playback: false,
+            config: AudioRouteConfig {
+                voice: VoiceSettings::default(),
+                gain: GainDb::default(),
+                path: AudioPathPrefs::default(),
+            },
+        },
+    );
+    let op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenConnection { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("connect dials");
+    let conn = ConnId(1);
+    let fx = core.handle(
+        MonoMs(1),
+        PhoneEvent::Connected {
+            conn,
+            op,
+            verified_cert: cert(&[7]),
+            endpoint: addr(DESKTOP_ADDR),
+        },
+    );
+    let (mut get_state, mut get_ownership) = (None, None);
+    for effect in fx {
+        if let PhoneEffect::SendWire { record, .. } = effect {
+            match record.message {
+                ClientMessage::GetState {} => get_state = Some(record.id),
+                ClientMessage::GetOwnership {} => get_ownership = Some(record.id),
+                _ => {}
+            }
+        }
+    }
+    let (get_state, get_ownership) = (get_state.unwrap(), get_ownership.unwrap());
+    core.handle(
+        MonoMs(2),
+        PhoneEvent::RpcReply {
+            conn,
+            record: ServerRecord::Reply {
+                id: get_state,
+                message: ServerReply::Status {
+                    revision: Revision(1),
+                    running: omamic_state::wire::RunningStreams::default(),
+                },
+            },
+        },
+    );
+    let fx = core.handle(
+        MonoMs(3),
+        PhoneEvent::RpcReply {
+            conn,
+            record: ServerRecord::Reply {
+                id: get_ownership,
+                message: ServerReply::Ownership(omamic_state::wire::Ownership {
+                    generation: Generation(1),
+                    state: omamic_state::wire::OwnershipState::OwnedBySelf,
+                }),
+            },
+        },
+    );
+    let open_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenAudio { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("audio opens");
+    let fx = core.handle(
+        MonoMs(4),
+        PhoneEvent::AudioOpenFailed {
+            op: open_op,
+            failure: Failure::AudioUnavailable,
+        },
+    );
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, PhoneEffect::OpenAudio { .. }))
+    );
+    assert_eq!(core.snapshot().hardware, HardwareAudioState::Closed);
+    assert_eq!(core.snapshot().error, Some(Failure::AudioUnavailable));
+    for step in 1..=20u64 {
+        let fx = core.handle(MonoMs(5 + step * 100), PhoneEvent::DeadlineReached);
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenAudio { .. })),
+            "AudioOpenFailed must not hot-loop reopen at step {step}: {fx:?}"
+        );
+    }
+    // A fresh UserStart re-arms the open attempt.
+    let fx = core.handle(
+        MonoMs(3_000),
+        PhoneEvent::UserStart {
+            takeover: None,
+            mic: true,
+            muted: false,
+            playback: false,
+            config: AudioRouteConfig {
+                voice: VoiceSettings::default(),
+                gain: GainDb::default(),
+                path: AudioPathPrefs::default(),
+            },
+        },
+    );
+    let reopened = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::OpenAudio { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("fresh UserStart retries audio open");
+    core.handle(
+        MonoMs(3_001),
+        PhoneEvent::AudioOpened {
+            op: reopened,
+            has_mic: true,
+            has_playback: false,
+        },
+    );
+    // A fault then close must also stay quiet until a fresh start/device event.
+    let fx = core.handle(
+        MonoMs(3_002),
+        PhoneEvent::AudioFault {
+            direction: Stream::Mic,
+        },
+    );
+    let close_op = fx
+        .iter()
+        .find_map(|effect| match effect {
+            PhoneEffect::CloseAudio { op } => Some(*op),
+            _ => None,
+        })
+        .expect("fault closes hardware");
+    let fx = core.handle(MonoMs(3_003), PhoneEvent::AudioClosed { op: close_op });
+    assert!(
+        !fx.iter()
+            .any(|effect| matches!(effect, PhoneEffect::OpenAudio { .. }))
+    );
+    for step in 1..=10u64 {
+        let fx = core.handle(MonoMs(3_100 + step * 100), PhoneEvent::DeadlineReached);
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenAudio { .. }))
+        );
+    }
+    // AudioDeviceChanged clears the block and reopens.
+    let fx = core.handle(MonoMs(5_000), PhoneEvent::AudioDeviceChanged);
+    assert!(
+        fx.iter()
+            .any(|effect| matches!(effect, PhoneEffect::OpenAudio { .. }))
+    );
+}
+
 #[test]
 fn mitm_fingerprint_mismatch_rejected_before_pair_request() {
     let expected = cert(&[77]).fingerprint();
     let token_value = PairingToken::parse_hex("0123456789abcdef0123456789abcdef").unwrap();
     let fx = manual_pair_request(
-        PairTrust::CameraQr { token: token_value },
-        expected,
+        PairTrust::CameraQr {
+            expected,
+            token: token_value,
+        },
         cert(&[99]),
     );
     assert!(
@@ -3132,7 +4006,7 @@ fn mitm_fingerprint_mismatch_rejected_before_pair_request() {
 fn deep_link_without_camera_qr_never_forwards_token() {
     let expected = cert(&[77]).fingerprint();
     let token = |trust: PairTrust| {
-        let fx = manual_pair_request(trust, expected, cert(&[77]));
+        let fx = manual_pair_request(trust, cert(&[77]));
         fx.iter().find_map(|effect| match effect {
             PhoneEffect::SendWire { record, .. } => match &record.message {
                 ClientMessage::PairRequest { token: sent, .. } => Some(sent.clone()),
@@ -3142,17 +4016,21 @@ fn deep_link_without_camera_qr_never_forwards_token() {
         })
     };
     assert_eq!(
-        token(PairTrust::RequireUserConfirm).flatten(),
+        token(PairTrust::RequireUserConfirm {
+            expected: Some(expected)
+        })
+        .flatten(),
         None,
         "deep-link pairing must not forward any token"
     );
     assert_eq!(
-        token(PairTrust::UserTrustedMode).flatten(),
+        token(PairTrust::UserTrustedMode { expected }).flatten(),
         None,
         "trusted-mode pairing must not forward any token"
     );
     assert_eq!(
         token(PairTrust::CameraQr {
+            expected,
             token: PairingToken::parse_hex("0123456789abcdef0123456789abcdef").unwrap(),
         })
         .flatten()
@@ -3321,6 +4199,7 @@ fn same_cert_reconnect_replaces_stale_self_cleanly() {
         .expect("phone 0 connection");
     let generation_before = sim.desktop.snapshot().generation;
     let new_conn = sim.alloc_conn();
+    sim.conn_phone.insert(new_conn, 0);
     sim.queue
         .push_back(Delivery::ToDesktop(DesktopEvent::ConnectionOpened {
             conn: new_conn,
@@ -3766,10 +4645,12 @@ fn capture_faulted_stops_playback_without_touching_mic_or_availability() {
 fn mic_worker_failed_during_restart_emits_stop_mic_stream() {
     let mut sim = sim2();
     sim.start_phone(0);
-    assert!(
-        sim.desktop.snapshot().running.mic.is_some(),
-        "mic running before restart"
-    );
+    let previous_epoch = sim
+        .desktop
+        .snapshot()
+        .running
+        .mic
+        .expect("mic running before restart");
     let conn = sim
         .conn_phone
         .iter()
@@ -3790,9 +4671,15 @@ fn mic_worker_failed_during_restart_emits_stop_mic_stream() {
         }));
     sim.deliver_all();
     let snap = sim.desktop.snapshot();
-    assert!(
-        snap.running.mic.is_none(),
+    assert_ne!(
+        snap.running.mic,
+        Some(previous_epoch),
         "failed restart must stop the previously running mic stream"
+    );
+    assert_eq!(
+        snap.running.mic,
+        Some(Epoch::new(2).expect("epoch 2")),
+        "authoritative Status running None lets the phone restart cleanly"
     );
     assert!(
         sim.server_log.iter().any(|(phone, record)| {
@@ -3809,4 +4696,522 @@ fn mic_worker_failed_during_restart_emits_stop_mic_stream() {
         sim.server_log
     );
     sim.quiescence_oracle();
+}
+
+#[test]
+fn user_cancel_pair_aborts_any_pairing_phase_without_touching_live_session() {
+    use omamic_state::phone::ConnectionView;
+    use omamic_state::wire::{Ownership, OwnershipState, RunningStreams};
+
+    fn live_core() -> PhoneCore {
+        let mut registry = PhoneRegistry::new(cert(&[200]), vec![9]).unwrap();
+        registry
+            .remember(
+                SavedDesktop::new(display("Studio A"), cert(&[7]), addr("192.0.2.1:47165"))
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut core = PhoneCore::new(0, registry, 0);
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::UserStart {
+                takeover: None,
+                mic: true,
+                muted: false,
+                playback: false,
+                config: AudioRouteConfig {
+                    voice: VoiceSettings::default(),
+                    gain: GainDb::default(),
+                    path: AudioPathPrefs::default(),
+                },
+            },
+        );
+        let fx = core.handle(
+            MonoMs(1),
+            PhoneEvent::Connected {
+                conn: ConnId(1),
+                op: OpId(1),
+                verified_cert: cert(&[7]),
+                endpoint: addr("192.0.2.1:47165"),
+            },
+        );
+        let (mut get_state, mut get_ownership) = (None, None);
+        for effect in &fx {
+            if let PhoneEffect::SendWire { record, .. } = effect {
+                match record.message {
+                    ClientMessage::GetState {} => get_state = Some(record.id),
+                    ClientMessage::GetOwnership {} => get_ownership = Some(record.id),
+                    _ => {}
+                }
+            }
+        }
+        let (get_state, get_ownership) = (get_state.unwrap(), get_ownership.unwrap());
+        core.handle(
+            MonoMs(2),
+            PhoneEvent::RpcReply {
+                conn: ConnId(1),
+                record: ServerRecord::Reply {
+                    id: get_state,
+                    message: ServerReply::Status {
+                        revision: Revision(1),
+                        running: RunningStreams::default(),
+                    },
+                },
+            },
+        );
+        let fx = core.handle(
+            MonoMs(3),
+            PhoneEvent::RpcReply {
+                conn: ConnId(1),
+                record: ServerRecord::Reply {
+                    id: get_ownership,
+                    message: ServerReply::Ownership(Ownership {
+                        generation: Generation(1),
+                        state: OwnershipState::OwnedBySelf,
+                    }),
+                },
+            },
+        );
+        let open_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenAudio { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("hardware opens after ownership");
+        let fx = core.handle(
+            MonoMs(4),
+            PhoneEvent::AudioOpened {
+                op: open_op,
+                has_mic: true,
+                has_playback: false,
+            },
+        );
+        let (start_req, epoch) = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::SendWire { record, .. } => match record.message {
+                    ClientMessage::Start {
+                        stream: Stream::Mic,
+                        epoch,
+                    } => Some((record.id, epoch)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("mic start is sent");
+        core.handle(
+            MonoMs(5),
+            PhoneEvent::RpcReply {
+                conn: ConnId(1),
+                record: ServerRecord::Reply {
+                    id: start_req,
+                    message: ServerReply::Status {
+                        revision: Revision(1),
+                        running: RunningStreams {
+                            mic: Some(epoch),
+                            playback: None,
+                        },
+                    },
+                },
+            },
+        );
+        assert_eq!(core.snapshot().mic, DirectionView::Running);
+        core
+    }
+
+    let mut core = live_core();
+    let mut now = 10u64;
+    for phase in 0..5 {
+        let pair_conn = ConnId(10 + phase);
+        let fx = core.handle(
+            MonoMs(now),
+            PhoneEvent::UserPair {
+                endpoint: addr("192.0.2.2:47165"),
+                id: DeviceId([3; 16]),
+                phone_name: display("Phone 2"),
+                desktop_name: display("Desktop B"),
+                trust: PairTrust::RequireUserConfirm {
+                    expected: Some(cert(&[8]).fingerprint()),
+                },
+                phone_nonce: [5; 32],
+            },
+        );
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, tls, .. } => {
+                    assert!(matches!(tls, omamic_state::phone::ConnectTls::Provisional));
+                    Some(*op)
+                }
+                _ => None,
+            })
+            .expect("pairing opens a provisional connection");
+        if phase >= 1 {
+            let fx = core.handle(
+                MonoMs(now + 1),
+                PhoneEvent::Connected {
+                    conn: pair_conn,
+                    op,
+                    verified_cert: cert(&[8]),
+                    endpoint: addr("192.0.2.2:47165"),
+                },
+            );
+            if phase >= 2 {
+                let pair_req = fx
+                    .iter()
+                    .find_map(|effect| match effect {
+                        PhoneEffect::SendWire { record, .. } => match record.message {
+                            ClientMessage::PairRequest { .. } => Some(record.id),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .expect("pair request sent after fingerprint match");
+                let fx = core.handle(
+                    MonoMs(now + 2),
+                    PhoneEvent::RpcReply {
+                        conn: pair_conn,
+                        record: ServerRecord::Reply {
+                            id: pair_req,
+                            message: ServerReply::PairNonce { nonce: [4; 32] },
+                        },
+                    },
+                );
+                if phase >= 3 {
+                    let reveal_req = fx
+                        .iter()
+                        .find_map(|effect| match effect {
+                            PhoneEffect::SendWire { record, .. } => match record.message {
+                                ClientMessage::PairReveal { .. } => Some(record.id),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .expect("pair reveal sent after nonce");
+                    core.handle(
+                        MonoMs(now + 3),
+                        PhoneEvent::RpcReply {
+                            conn: pair_conn,
+                            record: ServerRecord::Reply {
+                                id: reveal_req,
+                                message: ServerReply::PairAwaitingConfirm {
+                                    id: DeviceId([3; 16]),
+                                },
+                            },
+                        },
+                    );
+                    if phase >= 4 {
+                        core.handle(
+                            MonoMs(now + 4),
+                            PhoneEvent::UserPairConfirm { accepted: true },
+                        );
+                    }
+                }
+            }
+        }
+        assert_ne!(
+            core.snapshot().pairing,
+            PairingView::Idle,
+            "phase {phase} must be active before cancel"
+        );
+        let fx = core.handle(MonoMs(now + 9), PhoneEvent::UserCancelPair);
+        let snap = core.snapshot();
+        assert_eq!(snap.pairing, PairingView::Idle, "phase {phase}");
+        assert!(
+            matches!(&snap.connection, ConnectionView::Connected { fingerprint, .. } if *fingerprint == cert(&[7]).fingerprint()),
+            "live session must survive cancel at phase {phase}: {:?}",
+            snap.connection
+        );
+        assert!(snap.intent.is_active(), "phase {phase}");
+        assert_eq!(snap.mic, DirectionView::Running, "phase {phase}");
+        assert!(
+            !snap
+                .saved
+                .iter()
+                .any(|d| d.fingerprint == cert(&[8]).fingerprint()),
+            "cancelled pairing must not pin Desktop B at phase {phase}"
+        );
+        if phase >= 1 {
+            assert!(
+                fx.iter().any(|effect| matches!(
+                    effect,
+                    PhoneEffect::CloseConnection { conn } if *conn == pair_conn
+                )),
+                "cancel at phase {phase} closes the pairing connection: {fx:?}"
+            );
+        }
+        now += 20;
+    }
+}
+
+#[test]
+fn terminal_pairing_decline_closes_both_phone_and_desktop_connections() {
+    let mut sim = Sim::new(2, &[true, false], 0);
+    for attempt in 0..17 {
+        sim.decline_next_human = true;
+        let closes_before = sim.desktop_closes.len();
+        sim.act(Action::PairStart { phone: 1 });
+        sim.deliver_all();
+        assert_eq!(sim.phones[1].snapshot().pairing, PairingView::Idle);
+        assert!(
+            sim.desktop_closes[closes_before..]
+                .iter()
+                .any(|(_, code)| *code == CloseCode::Ended),
+            "desktop must close the declined pairing connection (attempt {attempt})"
+        );
+        assert!(
+            sim.phones[1].snapshot().saved.is_empty(),
+            "declined pairing must persist nothing"
+        );
+        assert!(
+            sim.conn_phone.values().all(|phone| *phone != 1),
+            "phone connection leaked after decline attempt {attempt}"
+        );
+        assert!(
+            sim.desktop.snapshot().peers.is_empty(),
+            "desktop peer leaked after decline attempt {attempt}"
+        );
+        assert!(
+            sim.desktop
+                .snapshot()
+                .trusted_fingerprints
+                .iter()
+                .all(|fp| *fp != sim.phone_certs[1].fingerprint()),
+            "declined phone must not be trusted"
+        );
+        sim.act(Action::Advance { ms: 30_001 });
+        sim.deliver_all();
+    }
+    sim.quiescence_oracle();
+}
+
+#[test]
+fn playback_only_to_duplex_reopens_missing_mic_direction() {
+    let mut sim = sim2();
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: false,
+        muted: false,
+        playback: true,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(
+        sim.phones[0].snapshot().hardware,
+        HardwareAudioState::Open {
+            has_mic: false,
+            has_playback: true,
+            path: AudioPathPrefs::default()
+        }
+    );
+    let opens_before = sim.open_audio_counts[0];
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: true,
+        muted: false,
+        playback: true,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(
+        sim.phones[0].snapshot().hardware,
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: true,
+            path: AudioPathPrefs::default()
+        }
+    );
+    assert!(
+        sim.phone_hw[0].open_mic,
+        "missing mic direction must reopen with mic enabled"
+    );
+    assert_eq!(
+        sim.open_audio_counts[0],
+        opens_before + 1,
+        "missing mic direction requires exactly one close+reopen cycle"
+    );
+}
+
+#[test]
+fn muted_start_and_unmute_keep_hardware_open_without_reopen() {
+    let mut sim = sim2();
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: true,
+        muted: true,
+        playback: false,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(
+        sim.phones[0].snapshot().hardware,
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: false,
+            path: AudioPathPrefs::default()
+        },
+        "Option A opens the mic hardware even when starting muted"
+    );
+    assert!(sim.phone_hw[0].open_mic);
+    assert_eq!(sim.open_audio_counts[0], 1);
+    assert!(sim.desktop.snapshot().running.mic.is_none());
+    sim.act(Action::UserSetMuted {
+        phone: 0,
+        muted: false,
+    });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(
+        sim.phones[0].snapshot().hardware,
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: false,
+            path: AudioPathPrefs::default()
+        }
+    );
+    assert!(sim.phone_hw[0].open_mic);
+    assert_eq!(
+        sim.open_audio_counts[0], 1,
+        "unmuting must not reopen Oboe hardware"
+    );
+    assert_eq!(sim.phones[0].snapshot().mic, DirectionView::Running);
+    assert!(sim.desktop.snapshot().running.mic.is_some());
+}
+
+#[test]
+fn opening_timeout_latches_audio_failure_and_recovers_on_device_change() {
+    let mut sim = sim2();
+    sim.drop_next_audio_opened = true;
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: true,
+        muted: false,
+        playback: false,
+    });
+    sim.deliver_all();
+    assert_eq!(sim.open_audio_counts[0], 1);
+    assert!(matches!(
+        sim.phones[0].snapshot().hardware,
+        HardwareAudioState::Opening { .. }
+    ));
+    sim.act(Action::Advance { ms: 2_001 });
+    sim.deliver_all();
+    let snap = sim.phones[0].snapshot();
+    assert_eq!(
+        snap.hardware,
+        HardwareAudioState::Closed,
+        "Opening timeout must close the hardware state"
+    );
+    assert_eq!(snap.error, Some(Failure::AudioUnavailable));
+    assert_eq!(
+        sim.open_audio_counts[0], 1,
+        "Opening timeout must latch the failure instead of hot-looping"
+    );
+    for _ in 0..3 {
+        sim.act(Action::Advance { ms: 2_000 });
+        sim.deliver_all();
+        assert_eq!(sim.open_audio_counts[0], 1);
+    }
+    sim.act(Action::AudioDeviceChanged { phone: 0 });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    let snap = sim.phones[0].snapshot();
+    assert_eq!(snap.error, None);
+    assert_eq!(
+        snap.hardware,
+        HardwareAudioState::Open {
+            has_mic: true,
+            has_playback: false,
+            path: AudioPathPrefs::default()
+        }
+    );
+    assert_eq!(sim.open_audio_counts[0], 2);
+}
+
+#[test]
+fn abandoning_connecting_dial_emits_cancel_dial() {
+    fn pairing_core() -> PhoneCore {
+        let mut registry = PhoneRegistry::new(cert(&[200]), vec![9]).unwrap();
+        for (byte, name) in [(7u8, "Studio A"), (8u8, "Studio B")] {
+            registry
+                .remember(
+                    SavedDesktop::new(
+                        display(name),
+                        cert(&[byte]),
+                        addr(&format!("192.0.2.{}:47165", byte)),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        registry.select(&cert(&[7]).fingerprint()).unwrap();
+        PhoneCore::new(0, registry, 0)
+    }
+    fn start_dial(core: &mut PhoneCore) -> OpId {
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("UserConnect opens a dial");
+        assert!(matches!(
+            core.snapshot().connection,
+            omamic_state::phone::ConnectionView::Connecting
+        ));
+        op
+    }
+    type DialAction = Box<dyn Fn(&mut PhoneCore) -> Vec<PhoneEffect>>;
+    let cases: Vec<(&str, DialAction)> = vec![
+        (
+            "UserStop",
+            Box::new(|core| core.handle(MonoMs(1), PhoneEvent::UserStop)),
+        ),
+        (
+            "UserDisconnect",
+            Box::new(|core| core.handle(MonoMs(1), PhoneEvent::UserDisconnect)),
+        ),
+        (
+            "UserSelectDesktop",
+            Box::new(|core| {
+                core.handle(
+                    MonoMs(1),
+                    PhoneEvent::UserSelectDesktop {
+                        fingerprint: cert(&[8]).fingerprint(),
+                    },
+                )
+            }),
+        ),
+        (
+            "UserForgetDesktop",
+            Box::new(|core| {
+                core.handle(
+                    MonoMs(1),
+                    PhoneEvent::UserForgetDesktop {
+                        fingerprint: cert(&[7]).fingerprint(),
+                    },
+                )
+            }),
+        ),
+        (
+            "ConnectDeadline",
+            Box::new(|core| core.handle(MonoMs(CONNECT_DEADLINE_MS), PhoneEvent::DeadlineReached)),
+        ),
+    ];
+    for (name, action) in cases {
+        let mut core = pairing_core();
+        let op = start_dial(&mut core);
+        let fx = action(&mut core);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::CancelDial { op: cancelled } if *cancelled == op)),
+            "{name} must cancel the abandoned dial {op:?}: {fx:?}"
+        );
+    }
 }

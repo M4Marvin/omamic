@@ -1,7 +1,3 @@
-//! Pure per-connection stream bookkeeping. All fields are private, so the
-//! invariant `running.epoch(s) == Some(e) implies epochs[s] == Some(e)`
-//! holds by construction, and the revision moves only through the CAS
-//! method `commit_revision` (or explicit adoption of a pushed revision).
 use crate::types::{Code, Epoch, Revision, Stream};
 use crate::wire::RunningStreams;
 
@@ -23,17 +19,14 @@ impl StreamSession {
     pub fn running(&self) -> RunningStreams {
         self.running
     }
-    pub fn epoch_of(&self, stream: Stream) -> Option<Epoch> {
+    #[cfg(test)]
+    fn epoch_of(&self, stream: Stream) -> Option<Epoch> {
         self.epochs[stream.index()]
     }
     pub fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// A start is valid only while its epoch is strictly greater than every
-    /// epoch ever started on that stream. Ordering is plain `u32`, with no
-    /// signed-wrap ambiguity: once an epoch reaches `u32::MAX` the stream's
-    /// epoch space is exhausted and every later start is rejected.
     pub fn validate_start(&self, stream: Stream, epoch: Epoch) -> Result<(), Code> {
         if let Some(previous) = self.epochs[stream.index()]
             && epoch.get() <= previous.get()
@@ -50,14 +43,10 @@ impl StreamSession {
         Ok(())
     }
 
-    /// Stops the stream but keeps its epoch high-water mark, so a stale
-    /// replayed Start after a stop is still rejected.
     pub fn stop(&mut self, stream: Stream) {
         self.running = self.running.with_stream(stream, None);
     }
 
-    /// Revision compare-and-swap: increments only when `expected` is the
-    /// current revision, saturating at `u64::MAX`.
     pub fn commit_revision(&mut self, expected: Revision) -> Result<Revision, Code> {
         if expected != self.revision {
             return Err(Code::RevisionConflict);
@@ -66,7 +55,6 @@ impl StreamSession {
         Ok(self.revision)
     }
 
-    /// Adopts a revision pushed by the authoritative side.
     pub fn adopt_revision(&mut self, revision: Revision) {
         self.revision = revision;
     }
@@ -155,7 +143,7 @@ mod tests {
                     Op::Start(stream, value) => {
                         let before = session.clone();
                         match Epoch::new(value) {
-                            None => {} // epoch 0 is unrepresentable; nothing was attempted
+                            None => {}
                             Some(epoch) => {
                                 let result = session.start(stream, epoch);
                                 match highest[stream.index()] {

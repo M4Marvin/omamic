@@ -1,15 +1,9 @@
-//! Pure store of trusted phones, ported from legacy `Trust` with the
-//! eviction tie-break made deterministic: peers compare by
-//! `(last_seen, fingerprint)`, never by insertion order.
 use crate::types::{CertDer, Code, DisplayName, Fingerprint, UnixSecs};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-/// Maximum phones the desktop trusts (legacy bound).
 pub const MAX_TRUSTED_PHONES: usize = 16;
-/// Recording every connection would rewrite the registry constantly.
 pub const TOUCH_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
-/// One trusted phone: its certificate, shown name, and last-seen time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedPeer {
@@ -40,10 +34,6 @@ impl SavedPeer {
     }
 }
 
-/// The encapsulated set of trusted phones. Construction from persisted data
-/// revalidates every invariant: at most 16 phones, no duplicate
-/// certificates or fingerprints, and every field already validated by its
-/// type's `Deserialize`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustStore {
     phones: Vec<SavedPeer>,
@@ -68,49 +58,6 @@ impl TrustStore {
         }
         Ok(Self { phones })
     }
-    /// Migrates a legacy v2 trust file (`{"phones":[...]}` with raw cert
-    /// bytes and free-form names): entries with invalid/empty certificates
-    /// are skipped, names are sanitized to `DisplayName` rules, duplicates
-    /// collapse by fingerprint keeping the most recent `last_seen`, and an
-    /// over-cap store keeps the 16 most recent by `(last_seen, fingerprint)`.
-    pub fn from_v2_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        #[derive(Deserialize)]
-        struct V2Trust {
-            phones: Vec<V2Peer>,
-        }
-        #[derive(Deserialize)]
-        struct V2Peer {
-            certificate: Vec<u8>,
-            name: String,
-            #[serde(default)]
-            last_seen: u64,
-        }
-        let v2: V2Trust = serde_json::from_slice(bytes)?;
-        let mut by_fingerprint: std::collections::BTreeMap<Fingerprint, SavedPeer> =
-            std::collections::BTreeMap::new();
-        for peer in v2.phones {
-            let Some(certificate) = CertDer::new(peer.certificate) else {
-                continue;
-            };
-            let name = crate::types::sanitize_display_name(&peer.name)
-                .unwrap_or_else(DisplayName::phone_fallback);
-            let candidate = SavedPeer::new(certificate, name, UnixSecs(peer.last_seen));
-            let fingerprint = candidate.fingerprint();
-            match by_fingerprint.get(&fingerprint) {
-                Some(existing) if existing.last_seen() >= candidate.last_seen() => {}
-                _ => {
-                    by_fingerprint.insert(fingerprint, candidate);
-                }
-            }
-        }
-        let mut phones: Vec<SavedPeer> = by_fingerprint.into_values().collect();
-        if phones.len() > MAX_TRUSTED_PHONES {
-            phones.sort_by_key(|peer| (peer.last_seen(), peer.fingerprint()));
-            let excess = phones.len() - MAX_TRUSTED_PHONES;
-            phones.drain(..excess);
-        }
-        Self::from_persisted(phones).map_err(<serde_json::Error as serde::de::Error>::custom)
-    }
     pub fn phones(&self) -> &[SavedPeer] {
         &self.phones
     }
@@ -123,17 +70,6 @@ impl TrustStore {
     pub fn contains(&self, cert: &CertDer) -> bool {
         self.phones.iter().any(|known| known.certificate == *cert)
     }
-    /// The phone's name and short fingerprint id, for logs and prompts.
-    pub fn describe(&self, cert: &CertDer) -> String {
-        let fingerprint = cert.fingerprint().to_string();
-        let short = &fingerprint[..8];
-        match self.phones.iter().find(|peer| peer.certificate == *cert) {
-            Some(phone) => format!("\"{}\" ({short})", phone.name),
-            None => format!("an unpaired phone ({short})"),
-        }
-    }
-    /// The phone a new pairing would replace. `None` until the store is
-    /// full, matching legacy semantics.
     pub fn least_recent(&self) -> Option<&SavedPeer> {
         if self.phones.len() < MAX_TRUSTED_PHONES {
             return None;
@@ -142,9 +78,6 @@ impl TrustStore {
             .iter()
             .min_by_key(|phone| (phone.last_seen, phone.fingerprint()))
     }
-    /// Adds `cert` as trusted at `now`. `replace` must name the phone the
-    /// person agreed to forget when full. Approving a known phone is a
-    /// no-op returning an unchanged store, as in legacy.
     pub fn approve(
         &self,
         cert: &CertDer,
@@ -173,12 +106,9 @@ impl TrustStore {
         next.phones.retain(|phone| phone.certificate != *cert);
         next
     }
-    /// Forgets every phone; pure, returning the empty store.
     pub fn forget_all(&self) -> Self {
         Self::new()
     }
-    /// Merge-only last_seen update by fingerprint (touch acknowledgements):
-    /// never resurrects a peer that is no longer trusted.
     pub fn set_last_seen(&self, fingerprint: &Fingerprint, seen: UnixSecs) -> Option<Self> {
         let index = self
             .phones
@@ -188,9 +118,6 @@ impl TrustStore {
         next.phones[index].last_seen = seen;
         Some(next)
     }
-    /// Updates `last_seen` to `now`, returning `None` when the phone is
-    /// unknown or was touched within the last day. A backwards clock jump
-    /// saturates the subtraction and counts as too recent.
     pub fn touch(&self, cert: &CertDer, now: UnixSecs) -> Option<Self> {
         let index = self
             .phones
@@ -205,8 +132,6 @@ impl TrustStore {
     }
 }
 
-/// Phones list with streaming length validation: rejects the 17th peer
-/// during iteration instead of allocating an unbounded vector first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct BoundedPeers(Vec<SavedPeer>);
 impl<'de> Deserialize<'de> for BoundedPeers {
@@ -298,7 +223,6 @@ mod tests {
         assert!(store.touch(&cert(1), UnixSecs(1_000_001)).is_none());
         assert!(!store.forget(&cert(1)).contains(&cert(1)));
         assert!(store.forget_all().is_empty());
-        // Re-approving a known cert never changes the store.
         assert_eq!(
             store
                 .approve(&cert(1), &name("Other"), UnixSecs(0), None)
@@ -444,61 +368,5 @@ mod tests {
             let wire = serde_json::to_vec(&store).unwrap();
             prop_assert_eq!(serde_json::from_slice::<TrustStore>(&wire).unwrap(), store);
         }
-    }
-
-    #[test]
-    fn v2_trust_migration_dedupes_sanitizes_and_keeps_most_recent() {
-        let mut phones: Vec<_> = (1..=18u8)
-            .map(|byte| {
-                serde_json::json!({
-                    "certificate": [byte],
-                    "name": if byte == 5 {
-                        "bad\nname".to_string()
-                    } else {
-                        format!("Phone {byte}")
-                    },
-                    "last_seen": byte,
-                })
-            })
-            .collect();
-        // An older duplicate of cert 18 (loses the dedupe) and an invalid
-        // empty-certificate entry (skipped).
-        phones.push(serde_json::json!({"certificate": [18], "name": "Dup", "last_seen": 1}));
-        phones.push(serde_json::json!({"certificate": [], "name": "Ghost", "last_seen": 99}));
-        let payload = serde_json::json!({ "phones": phones }).to_string();
-        let store = TrustStore::from_v2_json(payload.as_bytes()).unwrap();
-        assert_eq!(store.len(), MAX_TRUSTED_PHONES);
-        assert!(store.contains(&cert(18)), "most recent kept");
-        assert!(store.contains(&cert(3)), "third most recent kept");
-        assert!(!store.contains(&cert(1)), "least recent evicted");
-        assert!(!store.contains(&cert(2)), "second least recent evicted");
-        let five = store
-            .phones()
-            .iter()
-            .find(|peer| peer.certificate() == &cert(5))
-            .unwrap();
-        assert_eq!(five.name().as_str(), "badname", "control char sanitized");
-        let eighteen = store
-            .phones()
-            .iter()
-            .find(|peer| peer.certificate() == &cert(18))
-            .unwrap();
-        assert_eq!(eighteen.name().as_str(), "Phone 18", "newer duplicate wins");
-        assert_eq!(eighteen.last_seen(), UnixSecs(18));
-    }
-
-    #[test]
-    fn v2_trust_rejects_full_identity_json_without_top_level_phones() {
-        // A full legacy Identity object nests phones under "trust"; it has
-        // no top-level "phones" key and must not decode as an empty store.
-        let identity = serde_json::json!({
-            "registry_version": 1,
-            "certificate": [1],
-            "private_key": [2],
-            "trust": {"phones": []},
-            "bind": "127.0.0.1:47165",
-        })
-        .to_string();
-        assert!(TrustStore::from_v2_json(identity.as_bytes()).is_err());
     }
 }

@@ -1,7 +1,3 @@
-//! Wire protocol v3: statically separated client requests, server replies
-//! (always carrying a nonzero `ReqId`) and server pushes (no id at all), so
-//! `request_id == 0` is unrepresentable for requests. Frames are a u32
-//! length prefix plus JSON envelope `{"version":3,"record":…}`.
 use crate::types::{
     Code, DesktopRoutes, DeviceId, DisplayName, Epoch, Generation, PairToken, ReqId, Revision,
     Route, Stream, VoiceSettings,
@@ -17,8 +13,6 @@ pub const MAX_DATAGRAM: usize = 1100;
 pub const FRAME: usize = 480;
 pub const APPROVAL_WINDOW_MS: u64 = 60_000;
 
-/// The two stream epochs a desktop reports as running. Separate slots make
-/// a Playback epoch in the Mic slot unrepresentable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunningStreams {
@@ -41,8 +35,6 @@ impl RunningStreams {
     }
 }
 
-/// Who holds the audio. `owned = true` with `owner = None` (and every other
-/// inconsistent pairing from v2) is unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnershipState {
@@ -51,7 +43,6 @@ pub enum OwnershipState {
     OwnedByOther { owner: DisplayName },
 }
 
-/// Audio ownership plus the generation a takeover must expect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
@@ -93,8 +84,6 @@ impl Ownership {
     }
 }
 
-/// Terminal outcome of pairing, emitted only after a durable commit or a
-/// terminal rejection. It is never a provisional acknowledgement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairFinalOutcome {
@@ -106,7 +95,6 @@ pub enum PairFinalOutcome {
     Cancelled,
 }
 
-/// Messages a phone sends to a desktop.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum ClientMessage {
@@ -148,14 +136,12 @@ pub enum ClientMessage {
     },
 }
 
-/// Server answers to a client request; always paired with its `ReqId`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum ServerReply {
     PairNonce {
         nonce: [u8; 32],
     },
-    /// Provisional: the desktop is asking the person, nothing is committed.
     PairAwaitingConfirm {
         id: DeviceId,
     },
@@ -176,7 +162,6 @@ pub enum ServerReply {
     },
 }
 
-/// Unsolicited server messages; never paired with a request id.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum ServerPush {
@@ -195,7 +180,6 @@ pub enum ServerPush {
     },
 }
 
-/// A client request on the wire.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientRecord {
@@ -208,7 +192,6 @@ impl ClientRecord {
     }
 }
 
-/// A server message on the wire: a reply to a request, or a push.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum ServerRecord {
     Reply { id: ReqId, message: ServerReply },
@@ -482,9 +465,6 @@ fn unframe(bytes: &[u8]) -> Result<&[u8], &'static str> {
     Ok(&bytes[4..])
 }
 
-/// Encodes a client record. Succeeds iff the JSON fits `MAX_CONTROL`;
-/// every constituent type is already validated, so a successful encode
-/// always decodes back to the same record.
 pub fn encode_client(record: &ClientRecord) -> Result<Vec<u8>, &'static str> {
     frame(&ClientEnvelope {
         version: VERSION,
@@ -547,32 +527,27 @@ mod tests {
 
     #[test]
     fn raw_rejections_cover_id_zero_version_and_unknowns() {
-        // id 0 is unrepresentable: ReqId deserialization rejects it.
         let zero_id = framed(&serde_json::json!({
             "version": 3,
             "record": {"id": 0, "message": {"type": "GetState", "payload": {}}}
         }));
         assert!(decode_client(&zero_id).is_err());
-        // Wrong envelope version.
-        let v2 = framed(&serde_json::json!({
+        let wrong_version = framed(&serde_json::json!({
             "version": 2,
             "record": {"id": 1, "message": {"type": "GetState", "payload": {}}}
         }));
-        assert!(decode_client(&v2).is_err());
-        // Unknown message variant.
+        assert!(decode_client(&wrong_version).is_err());
         assert!(
             decode_client(&client_wire(
                 serde_json::json!({"type": "Nope", "payload": {}})
             ))
             .is_err()
         );
-        // Unknown envelope field.
         let extra = framed(&serde_json::json!({
             "version": 3, "extra": 0,
             "record": {"id": 1, "message": {"type": "GetState", "payload": {}}}
         }));
         assert!(decode_client(&extra).is_err());
-        // Unknown field inside a message payload.
         let stop_extra = client_wire(serde_json::json!({
             "type": "Stop", "payload": {"stream": "mic", "extra": 0}
         }));
@@ -580,7 +555,6 @@ mod tests {
             decode_client(&stop_extra).is_err(),
             "unknown payload fields are rejected"
         );
-        // Unknown record field.
         let record_extra = framed(&serde_json::json!({
             "version": 3,
             "record": {"id": 1, "bogus": 0, "message": {"type": "GetState", "payload": {}}}
@@ -617,7 +591,6 @@ mod tests {
             });
             assert!(decode_client(&apply_voice(voice)).is_ok());
         }
-        // 33 endpoints in a push: the streaming visitor rejects during decode.
         let endpoints: Vec<_> = (0..33)
             .map(|i| serde_json::json!({"name": format!("e{i}"), "label": "Out"}))
             .collect();
@@ -631,7 +604,6 @@ mod tests {
             }}}}
         }));
         assert!(decode_server(&push).is_err());
-        // Control characters in endpoint text are rejected.
         let bad_label = framed(&serde_json::json!({
             "version": 3,
             "record": {"Push": {"message": {"type": "DesktopRoutes", "payload": {
@@ -643,7 +615,6 @@ mod tests {
             }}}}
         }));
         assert!(decode_server(&bad_label).is_err());
-        // Trailing garbage: after the frame, and inside it after the JSON.
         let record = ClientRecord::new(ReqId::MIN, ClientMessage::GetState {});
         let wire = encode_client(&record).unwrap();
         let mut trailed = wire.clone();
@@ -654,14 +625,12 @@ mod tests {
         let mut reframed = (json.len() as u32).to_be_bytes().to_vec();
         reframed.extend_from_slice(&json);
         assert!(decode_client(&reframed).is_err());
-        // Oversized declared length.
         assert!(decode_client(&vec![b' '; MAX_CONTROL + 1]).is_err());
         assert!(decode_server(&vec![0xffu8; MAX_CONTROL + 1]).is_err());
     }
 
     #[test]
     fn wire_strictness_rejects_unknown_and_missing_fields() {
-        // Unknown field inside OwnershipState's owned_by_other payload.
         let ownership_extra = framed(&serde_json::json!({
             "version": 3,
             "record": {"Reply": {"id": 1, "message": {"type": "Ownership", "payload": {
@@ -673,7 +642,6 @@ mod tests {
             decode_server(&ownership_extra).is_err(),
             "unknown OwnershipState field"
         );
-        // Unknown field inside VoiceChainConfig.
         let chain_extra = client_wire(serde_json::json!({
             "type": "ApplyVoice",
             "payload": {"expected_revision": 0, "voice": {
@@ -686,7 +654,6 @@ mod tests {
             decode_client(&chain_extra).is_err(),
             "unknown VoiceChainConfig field"
         );
-        // Missing required fields are rejected, never default-filled.
         for voice in [
             serde_json::json!({}),
             serde_json::json!({"suppression": "none", "eq_db": [0, 0, 0]}),
@@ -701,7 +668,6 @@ mod tests {
                 "truncated voice must reject: {voice}"
             );
         }
-        // Unknown field on the outer server envelope record.
         let record_extra = framed(&serde_json::json!({
             "version": 3,
             "record": {"Reply": {"id": 1, "bogus": 0, "message": {"type": "Error", "payload": {"code": "Busy"}}}}

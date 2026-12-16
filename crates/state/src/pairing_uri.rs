@@ -1,7 +1,7 @@
 //! Strict canonical pairing URI (v3). Exactly one spelling is accepted:
 //! `https://omamic.m4marvin.com/pair#v=3&ip=…&port=…&fp=…&name=…[&t=…]` with
 //! parameters in that order, lowercase hex, canonical percent-encoding, and
-//! no leading `+`, no empty pairs, no unknown or duplicate keys. The legacy
+//! no leading `+`, no empty pairs, no unknown or duplicate keys. The
 //! `omamic://pair#` alias and `?` form are rejected, so both round-trip
 //! identities hold exactly: `parse(format(x)) == Ok(x)` and, for every
 //! accepted `s`, `format(parse(s)) == s`.
@@ -9,12 +9,9 @@ use crate::types::{DisplayName, Fingerprint};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 pub const PAIRING_URL_PREFIX: &str = "https://omamic.m4marvin.com/pair#";
-/// Hard cap checked before any allocation.
 pub const MAX_URI_LEN: usize = 1024;
-/// Legacy rule: ports below 1024 are not accepted.
 pub const MIN_PORT: u16 = 1024;
 
-/// A pairing token: 16 bytes rendered as 32 lowercase hex characters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PairingToken([u8; 16]);
 impl PairingToken {
@@ -24,7 +21,6 @@ impl PairingToken {
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
-    /// Strict: exactly 32 lowercase hex characters.
     pub fn parse_hex(text: &str) -> Option<Self> {
         let bytes = text.as_bytes();
         if bytes.len() != 32 {
@@ -55,8 +51,6 @@ fn lowercase_hex(byte: u8) -> Option<u8> {
     }
 }
 
-/// A validated pairing URI. Every field is checked by `new`, and `parse`
-/// accepts only the canonical spelling `format` produces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingUri {
     ip: Ipv4Addr,
@@ -107,8 +101,6 @@ impl PairingUri {
     pub fn endpoint(&self) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(self.ip, self.port))
     }
-    /// The one canonical spelling. Infallible: construction already
-    /// validated every field.
     pub fn format(&self) -> String {
         let mut out = format!(
             "{PAIRING_URL_PREFIX}v={}&ip={}&port={}&fp={}&name={}",
@@ -130,7 +122,6 @@ impl std::fmt::Display for PairingUri {
     }
 }
 
-/// Parses only the strict canonical form; see the module docs.
 pub fn parse(raw: &str) -> Result<PairingUri, &'static str> {
     if raw.len() > MAX_URI_LEN {
         return Err("pairing URI too long");
@@ -166,7 +157,6 @@ pub fn parse(raw: &str) -> Result<PairingUri, &'static str> {
             Ok(value)
         })
         .collect::<Result<_, _>>()?;
-    // Version is canonical text, so "+3", "03" and "2" all fail here.
     if values[0] != crate::wire::VERSION.to_string() {
         return Err("unsupported pairing URI version");
     }
@@ -314,7 +304,6 @@ mod tests {
         for bad in &cases {
             assert!(parse(bad).is_err(), "expected rejection: {bad}");
         }
-        // The same token in lowercase canonical form is accepted.
         assert!(parse(&format!("{valid}&t={}", "0123456789abcdef".repeat(2))).is_ok());
     }
 

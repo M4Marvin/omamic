@@ -1,5 +1,4 @@
-//! Pure short-authentication-string derivation, ported exactly from legacy
-//! `omamic_core::session`: a SHA-256 commitment to the phone nonce, then a
+//! Pure short-authentication-string derivation: a SHA-256 commitment to the phone nonce, then a
 //! 6-digit code over both certificates and both nonces, stretched with
 //! 65,536 extra SHA-256 rounds so a MITM cannot offline-grind the window.
 use crate::types::Fingerprint;
@@ -8,7 +7,7 @@ use sha2::{Digest, Sha256};
 /// Extra SHA-256 rounds after the initial commitment hash.
 pub const SAS_ROUNDS: usize = 65_536;
 
-/// SHA-256 of a certificate's exact DER bytes (legacy `fingerprint`).
+/// SHA-256 of a certificate's exact DER bytes.
 pub fn fingerprint(cert: &[u8]) -> Fingerprint {
     Fingerprint(Sha256::digest(cert).into())
 }
@@ -22,7 +21,6 @@ pub fn commitment(nonce: &[u8; 32]) -> [u8; 32] {
         .into()
 }
 
-/// Constant-time slice equality for secrets (commitments, QR tokens).
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -33,13 +31,10 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-/// Checks a revealed nonce against its earlier commitment in constant time.
 pub fn commitment_matches(expected: &[u8; 32], nonce: &[u8; 32]) -> bool {
     constant_time_eq(expected, &commitment(nonce))
 }
 
-/// The six-digit code both sides show ("123 456"), over the exact DER bytes
-/// of both certificates and both nonces, length-prefixed per part.
 pub fn verification_code(
     phone: &[u8],
     desktop: &[u8],
@@ -110,7 +105,6 @@ mod tests {
             other in any::<[u8; 32]>()
         ) {
             prop_assert!(commitment_matches(&commitment(&committed), &committed));
-            // A different nonce matches only on a SHA-256 collision.
             if other != committed {
                 prop_assert!(!commitment_matches(&commitment(&committed), &other));
             }

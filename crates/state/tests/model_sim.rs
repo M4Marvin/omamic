@@ -1,7 +1,3 @@
-//! Deterministic multi-peer adversarial simulator: one `DesktopCore` and
-//! 2-3 `PhoneCore`s wired through an explicit effect/delivery queue over a
-//! virtual clock. Every async completion can be reordered, delayed, or
-//! failed deterministically. The invariant oracle runs after EVERY step.
 use omamic_state::desktop::{
     DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PERSIST_TIMEOUT_MS, PeerSourceId,
 };
@@ -406,7 +402,6 @@ impl Sim {
         UnixSecs(self.wall_secs)
     }
     fn rng_next(&mut self) -> u64 {
-        // splitmix64
         self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.rng;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -557,9 +552,6 @@ impl Sim {
                     ));
                     self.workers.insert(op, Some(voice));
                     self.mic_worker_ops.insert(op);
-                    // Live tracking is effect-driven only: the spawn
-                    // effect itself promotes this worker. Failure and
-                    // retire effects clear it again.
                     self.live_worker = Some((op, voice));
                     self.last_worker_op = Some(op);
                     if self.fault_next_worker_failed {
@@ -630,9 +622,6 @@ impl Sim {
                 }
                 DesktopEffect::SwapVoiceWorker { op } => {
                     self.worker_trace.push(format!("swap {op:?}"));
-                    // The swapped worker's voice arrived with its earlier
-                    // PrepareVoiceWorker effect; never peek at the core
-                    // snapshot to reconstruct shadow state.
                     if let Some(Some(voice)) = self.workers.get(&op).copied() {
                         if let Some((old_op, _)) = self.live_worker
                             && old_op != op
@@ -656,8 +645,6 @@ impl Sim {
                         .snapshot()
                         .lease_owner
                         .expect("mic stream start has an owning session");
-                    // The shadow moves only when the ack is delivered:
-                    // until then the core still shows the previous epoch.
                     self.pending_mic = Some((owner, op, epoch));
                     self.queue
                         .push_back(Delivery::ToDesktop(DesktopEvent::MicStreamStarted {
@@ -845,7 +832,7 @@ impl Sim {
                             self.desktop.snapshot().running.mic,
                             self.desktop.snapshot().lease_owner
                         ));
-                        let _ = op; // voice already arrived with the spawn effect
+                        let _ = op;
                     }
                     DesktopEvent::MicWorkerFailed { op } => {
                         self.workers.remove(op);
@@ -906,6 +893,7 @@ impl Sim {
                     self.shadow_persisted = Some(settings);
                     self.acked_persists.remove(&op);
                 }
+                self.process_desktop_effects(effects);
                 if let Some((mic, op, result)) = stream_ack {
                     let snapshot = self.desktop.snapshot();
                     let running = if mic {
@@ -953,7 +941,6 @@ impl Sim {
                         }
                     }
                 }
-                self.process_desktop_effects(effects);
                 let trusted = self.desktop.snapshot().trusted_fingerprints;
                 for (index, cert) in self.phone_certs.iter().enumerate() {
                     if trusted.contains(&cert.fingerprint()) {
@@ -962,8 +949,6 @@ impl Sim {
                 }
             }
             Delivery::ToPhone(phone, event) => {
-                // A Connected for a connection the simulator already closed
-                // is stale by construction; the runtime would never deliver it.
                 if matches!(
                     event,
                     PhoneEvent::Connected { .. } | PhoneEvent::HandoffConnected { .. }
@@ -976,8 +961,6 @@ impl Sim {
                     return;
                 }
                 if matches!(event, PhoneEvent::AudioClosed { .. }) {
-                    // The actor executes the close before delivering AudioClosed;
-                    // even a dropped callback leaves the hardware closed.
                     self.real_phone_hw[phone] = HwShadow::default();
                 }
                 if let PhoneEvent::RpcReply { record, .. } = &event
@@ -1345,9 +1328,6 @@ impl Sim {
                 self.process_desktop_effects(fx);
             }
             Action::PairStart { phone } => {
-                // Only an attempt the phone actually starts counts: a
-                // PairStart arriving mid-attempt is ignored by the phone
-                // and must not rewrite the in-flight attempt's tracking.
                 if matches!(self.phones[phone].snapshot().pairing, PairingView::Idle) {
                     self.untrusted_pair_in_progress[phone] = !self
                         .desktop
@@ -1843,11 +1823,6 @@ impl Sim {
                     self.real_phone_hw[index].open_mic,
                     "phone {index} mic Running without hardware mic"
                 );
-                // The phone's folded view can lag a desktop transition
-                // while anything is still queued (e.g. it folded the
-                // previous owner's epoch before its own Start is
-                // processed, or the desktop is mid-Starting); the
-                // implication is asserted strictly at quiescence.
                 if self.queue.is_empty() {
                     assert!(
                         snapshot.running.mic.is_some(),
@@ -2184,7 +2159,6 @@ fn s3_handoff_waits_for_hardware_release_and_c_busy() {
         muted: false,
         playback: false,
     });
-    // Deliver everything except the hardware-release ack.
     sim.deliver_except(|d| {
         matches!(
             d,
@@ -2200,7 +2174,6 @@ fn s3_handoff_waits_for_hardware_release_and_c_busy() {
         sim.desktop.snapshot().lease_owner.is_none(),
         "lease must be HandingOver, not owned"
     );
-    // C tries during handover: Busy.
     sim.act(Action::UserStart {
         phone: 2,
         takeover: Some(generation),
@@ -2404,7 +2377,6 @@ fn p_f4_late_reply_after_timeout_folds_monotonically() {
         muted: false,
         playback: false,
     });
-    // Deliver until a Status reply to phone 0 is queued, then hold it.
     let mut held: Option<Delivery> = None;
     for _ in 0..200 {
         let position = sim.queue.iter().position(|d| {
@@ -2574,7 +2546,6 @@ fn t_f2_discovery_never_persists_and_never_resurrects() {
     assert_eq!(sim.last_blob[0], blob_before);
     let saved = sim.phones[0].snapshot().saved;
     assert_eq!(saved[0].endpoint, addr(DESKTOP_ADDR));
-    // Forget + interleaved discovery must not resurrect.
     let fingerprint = sim.desktop_fp();
     sim.act(Action::UserForget {
         phone: 0,
@@ -2633,7 +2604,6 @@ fn t_f4_f5_qr_token_not_consumed_on_busy_then_commits() {
         sim.phones[2].snapshot().saved.is_empty(),
         "busy persist must not commit on the phone"
     );
-    // Same unspent token pairs again and auto-approves via the QR binding.
     sim.act(Action::PairStart { phone: 2 });
     sim.deliver_all();
     sim.quiescence_oracle();
@@ -3021,8 +2991,6 @@ fn reveal_timeout_terminates_both_sides_immediately() {
         sim.phones[2].snapshot().pairing,
         PairingView::AwaitingNonce
     ));
-    // Hold the PairNonce so the desktop is still in AwaitingReveal when
-    // the reveal deadline passes.
     sim.deliver_except(|d| {
         matches!(
             d,
@@ -3041,9 +3009,6 @@ fn reveal_timeout_terminates_both_sides_immediately() {
     sim.act(Action::Advance { ms: 10_001 });
     sim.deliver_all();
     assert_eq!(sim.phones[2].snapshot().pairing, PairingView::Idle);
-    // Both 10 s deadlines (desktop reveal window, phone nonce timeout)
-    // fire in the same advance; the phone's local timeout may win the
-    // race, but both sides must terminate with nothing trusted or saved.
     assert_eq!(
         sim.phones[2].snapshot().error,
         Some(omamic_state::types::Failure::PairingTimedOut)
@@ -3113,7 +3078,6 @@ fn slow_trust_persist_crosses_60s_and_still_commits() {
         }
         assert!(sim.deliver_one(), "pairing queue drained before Confirming");
     }
-    // Confirm at +59.5s: inside the confirm window, persist lands after +60s.
     sim.act(Action::Advance { ms: 59_500 });
     sim.act(Action::PairConfirm {
         phone: 2,
@@ -3206,7 +3170,6 @@ fn delayed_touch_after_forget_all_does_not_resurrect() {
         muted: false,
         playback: false,
     });
-    // Hold every TrustPersisted ack (the touch persist among them).
     sim.deliver_except(|d| matches!(d, Delivery::ToDesktop(DesktopEvent::TrustPersisted { .. })));
     assert!(
         sim.desktop
@@ -3470,7 +3433,6 @@ fn pairfinal_remember_error_fails_safely_without_touching_live_session() {
         sim.phones[2].snapshot().connection,
         omamic_state::phone::ConnectionView::NoDesktop
     );
-    // The desktop commit is durable; only the phone-side remember failed.
     assert!(
         sim.desktop
             .snapshot()
@@ -3483,7 +3445,6 @@ fn pairfinal_remember_error_fails_safely_without_touching_live_session() {
 fn dhcp_discovery_candidate_tried_before_persist_after_handshake() {
     let mut sim = sim2();
     sim.start_phone(0);
-    // Force a registry persist so there is a blob to observe.
     let fingerprint = sim.desktop_fp();
     sim.act(Action::UserSelect {
         phone: 0,
@@ -3629,7 +3590,6 @@ fn apply_route_conflicts_while_playback_running_then_succeeds_after_stop() {
     );
     assert_eq!(sim.desktop.snapshot().route, before.route);
     assert_eq!(sim.desktop.snapshot().revision, before.revision);
-    // Stop playback (switch intent to mic-only), then the route applies.
     sim.act(Action::UserStart {
         phone: 0,
         takeover: None,
@@ -3759,9 +3719,6 @@ fn coverage_counters_fire_across_seeded_runs() {
         handover_timeout |= sim.saw_handover_timeout;
         pairing_decline_or_expire |= sim.saw_pairing_decline_or_expire;
     }
-    // DesktopCore only emits CloseConnection with these four codes; CloseCode::Failed is
-    // coordinator/transport-owned (stalled outbound queue or wire failure, covered by the
-    // coordinator stalled-outbound test), never a DesktopEffect::CloseConnection code.
     let expected_core_codes: BTreeSet<u32> = [
         CloseCode::Ended,
         CloseCode::Moved,
@@ -3811,7 +3768,6 @@ fn dropped_pair_final_before_close_still_clears_pairing_and_trusts_nothing() {
         phone: 2,
         accepted: false,
     });
-    // Drop the PairFinal before the desktop's Ended disconnect arrives.
     sim.deliver_except(|delivery| {
         matches!(
             delivery,
@@ -4012,7 +3968,6 @@ fn forget_clears_intent_allows_selecting_other_desktop_and_repairing_same_deskto
     start_streaming(&mut core, MonoMs(0), conn_a, 7, addr(DESKTOP_ADDR));
     assert_eq!(core.snapshot().mic, DirectionView::Running);
 
-    // Populate desktop routes so forgetting can prove it clears them.
     let fx = core.handle(MonoMs(10), PhoneEvent::UserRefreshRoutes);
     let refresh_req = fx
         .iter()
@@ -4078,7 +4033,6 @@ fn forget_clears_intent_allows_selecting_other_desktop_and_repairing_same_deskto
     core.handle(MonoMs(21), PhoneEvent::AudioClosed { op: close_audio_op });
     assert_eq!(core.snapshot().hardware, HardwareAudioState::Closed);
 
-    // Selecting the other saved desktop transitions out of NoDesktop to Idle.
     core.handle(
         MonoMs(30),
         PhoneEvent::UserSelectDesktop {
@@ -4115,7 +4069,6 @@ fn forget_clears_intent_allows_selecting_other_desktop_and_repairing_same_deskto
         }
     );
 
-    // The same process can re-pair a desktop it previously forgot.
     let fx = core.handle(
         MonoMs(40),
         PhoneEvent::UserPair {
@@ -4343,7 +4296,6 @@ fn pairing_disconnect_does_not_close_live_audio_hardware() {
         effect,
         PhoneEffect::CloseConnection { conn } if *conn == live_conn
     )));
-    // A stale pairing RPC must not turn into ControlTimeout at the next sweep.
     core.handle(MonoMs(100_000), PhoneEvent::DeadlineReached);
     assert_eq!(
         core.snapshot().error,
@@ -4545,7 +4497,6 @@ fn audio_open_failed_does_not_hot_loop_reopen() {
             "AudioOpenFailed must not hot-loop reopen at step {step}: {fx:?}"
         );
     }
-    // A fresh UserStart re-arms the open attempt.
     let fx = core.handle(
         MonoMs(3_000),
         PhoneEvent::UserStart {
@@ -4573,7 +4524,6 @@ fn audio_open_failed_does_not_hot_loop_reopen() {
             has_playback: false,
         },
     );
-    // A fault then close must also stay quiet until a fresh start/device event.
     let fx = core.handle(
         MonoMs(3_002),
         PhoneEvent::AudioFault {
@@ -4599,7 +4549,6 @@ fn audio_open_failed_does_not_hot_loop_reopen() {
                 .any(|effect| matches!(effect, PhoneEffect::OpenAudio { .. }))
         );
     }
-    // AudioDeviceChanged clears the block and reopens.
     let fx = core.handle(MonoMs(5_000), PhoneEvent::AudioDeviceChanged);
     assert!(
         fx.iter()
@@ -4678,9 +4627,6 @@ fn deep_link_without_camera_qr_never_forwards_token() {
 
 #[test]
 fn epoch_max_exhaustion_does_not_deadlock() {
-    // The true u32::MAX boundary is covered by the phone.rs unit test
-    // (private counters); here repeated fault/restart cycles at the
-    // reachable scale must keep epochs advancing with no wedge.
     let mut sim = sim2();
     sim.start_phone(0);
     let mut last_epoch = 0u32;
@@ -5077,7 +5023,6 @@ fn rejected_start_never_emits_start_mic_stream() {
     let epoch1 = Epoch::new(1).expect("epoch 1");
     let epoch2 = Epoch::new(2).expect("epoch 2");
 
-    // Mic unavailable: RouteConflict, and no stream effect at all.
     let (mut core, conn) = owner_core(false);
     let fx = wire_effects(
         &mut core,
@@ -5100,7 +5045,6 @@ fn rejected_start_never_emits_start_mic_stream() {
         "rejected start spawned a worker: {fx:?}"
     );
 
-    // Busy: a second Start while the first is Starting is rejected.
     let (mut core, conn) = owner_core(true);
     let fx = wire_effects(
         &mut core,
@@ -5139,7 +5083,6 @@ fn rejected_start_never_emits_start_mic_stream() {
         "busy start emitted StartMicStream: {fx:?}"
     );
 
-    // Stale epoch: after a completed start/stop cycle, epoch 1 is replayed.
     let fx = core.handle(
         MonoMs(0),
         UnixSecs(0),

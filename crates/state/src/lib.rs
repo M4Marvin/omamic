@@ -1,10 +1,3 @@
-//! Pure sans-IO domain foundation for omamic wire v3.
-//!
-//! This crate has no clocks, locks, threads, sockets, or entropy: every
-//! function takes time, identity, and randomness as explicit arguments, and
-//! `clippy.toml` makes the ambient alternatives compile-time errors. Legacy
-//! crates (`omamic-core`, `omamic`, `omamic-phone`) keep running wire v2
-//! until the cutover layers replace them with this crate.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 

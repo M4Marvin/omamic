@@ -1,66 +1,48 @@
-//! Bounded value types for wire v3. Every invariant lives in a private
-//! field plus a checked constructor AND a validating `Deserialize`, so an
-//! illegal value cannot be constructed, encoded, or decoded.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 
-/// Phone/computer display names (legacy protocol bound).
 pub const MAX_DISPLAY_NAME: usize = 64;
-/// Endpoint name/label and desktop name characters (legacy bound).
 pub const MAX_ENDPOINT_TEXT: usize = 256;
-/// Outputs one inventory can carry (legacy bound).
 pub const MAX_ENDPOINTS: usize = 32;
-/// Platform strings such as "Linux" (legacy bound).
 pub const MAX_PLATFORM_TEXT: usize = 32;
-/// Suppression algorithms a desktop may advertise (legacy bound).
 pub const MAX_SUPPRESSION_ALGORITHMS: usize = 8;
-/// Certificate DER bytes: legacy pairing rejects certs over 4096 bytes.
 pub const MAX_CERT_DER: usize = 4096;
-/// Pairing token characters (legacy PairRequest token bound).
 pub const MAX_PAIR_TOKEN: usize = 64;
 
-/// Monotonic milliseconds, supplied by the caller's clock.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct MonoMs(pub u64);
-/// Unix epoch seconds, supplied by the caller's clock.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct UnixSecs(pub u64);
-/// Opaque connection identifier, assigned by the transport owner.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct ConnId(pub u64);
-/// Opaque operation identifier, assigned monotonically by its owner.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct OpId(pub u64);
-/// Audio ownership generation; every owner change increments it.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct Generation(pub u64);
-/// Settings revision, compared-and-swapped by `StreamSession`.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct Revision(pub u64);
 
-/// A request identifier. Zero is reserved for server pushes and is
-/// unrepresentable here, in memory and on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ReqId(NonZeroU32);
@@ -79,7 +61,6 @@ impl Default for ReqId {
     }
 }
 
-/// A stream epoch. Epochs only move forward within a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Epoch(NonZeroU32);
@@ -103,7 +84,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The phone's device id from legacy pairing (16 raw bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DeviceId(pub [u8; 16]);
@@ -126,8 +106,6 @@ impl Fingerprint {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-    /// Strict canonical form: exactly 64 lowercase hex characters.
-    /// Uppercase is rejected, never normalized.
     pub fn parse_hex(text: &str) -> Option<Self> {
         let bytes = text.as_bytes();
         if bytes.len() != 64 {
@@ -155,7 +133,6 @@ fn lowercase_hex(byte: u8) -> Option<u8> {
     }
 }
 
-/// A certificate in DER form, bounded to `1..=MAX_CERT_DER` bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CertDer(Vec<u8>);
 impl fmt::Debug for CertDer {
@@ -208,9 +185,6 @@ macro_rules! bounded_text {
         #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(String);
         impl $name {
-            /// Validates the exact legacy rule for this text kind: between
-            /// one and the maximum number of characters, none of them
-            /// control characters. Nothing is trimmed or normalized.
             pub fn new(text: impl Into<String>) -> Option<Self> {
                 let text = text.into();
                 if valid_text(&text, $max) {
@@ -258,7 +232,6 @@ bounded_text!(EndpointText, MAX_ENDPOINT_TEXT);
 bounded_text!(PlatformText, MAX_PLATFORM_TEXT);
 bounded_text!(PairToken, MAX_PAIR_TOKEN);
 
-/// EQ gain in decibels; the legacy wire admitted -12..=12 only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GainDb(i8);
 impl GainDb {
@@ -306,7 +279,6 @@ impl<'de> Deserialize<'de> for GainDb {
     }
 }
 
-/// Custom suppression ceiling in decibels; legacy decoding admitted 3..=100.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CustomSuppressionDb(u8);
 impl CustomSuppressionDb {
@@ -358,7 +330,6 @@ impl<'de> Deserialize<'de> for CustomSuppressionDb {
     }
 }
 
-/// One named audio output in a desktop inventory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
@@ -366,8 +337,6 @@ pub struct Endpoint {
     pub label: EndpointText,
 }
 
-/// A bounded endpoint inventory. Deserialization checks the length during
-/// iteration, before element `MAX_ENDPOINTS + 1` is pushed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndpointList(Vec<Endpoint>);
 impl EndpointList {
@@ -424,7 +393,6 @@ impl<'de> Deserialize<'de> for EndpointList {
     }
 }
 
-/// Which direction of audio a stream belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stream {
@@ -438,7 +406,6 @@ impl Stream {
     }
 }
 
-/// Why the desktop refused a request; part of the wire protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Code {
     Busy,
@@ -449,7 +416,7 @@ pub enum Code {
     RouteConflict,
 }
 
-/// Why a connection was closed; values match legacy QUIC application codes.
+/// Why a connection was closed; values match the QUIC application codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseCode {
     Ended,
@@ -470,8 +437,6 @@ impl CloseCode {
     }
 }
 
-/// A phone-visible failure. `InUse` carries the current owner and
-/// generation so a takeover must be re-confirmed explicitly by the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     InUse {
@@ -500,17 +465,10 @@ pub enum Failure {
         stream: Stream,
     },
     DesktopStorageFailed,
-    /// Local phone registry persistence failed; cleared when a subsequent
-    /// persist at the latest sequence number succeeds.
     LocalStorageFailed,
-    /// The per-connection epoch space is exhausted; the core closes and
-    /// reconnects cleanly instead of wrapping into a rejected epoch.
     EpochExhausted,
 }
 
-/// Settings as persisted by the desktop shell. Every save carries every
-/// field explicitly, so `check_updates` and `saved_trusted` can never be
-/// clobbered by a voice/route save built from a partial struct.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedSettings {
@@ -533,152 +491,7 @@ impl Default for PersistedSettings {
         }
     }
 }
-impl PersistedSettings {
-    /// Migrates a legacy v2 desktop `settings.json` payload. Missing or
-    /// null route becomes the default mirror; missing `trusted` means
-    /// untrusted; missing `check_updates` means enabled; a stored
-    /// `dpdf_net`/`DpdfNet` suppression (parked in v3) maps to `None`.
-    /// An incompatible voice object resets only the voice chain, matching
-    /// the legacy resilient voice loader.
-    pub fn from_v2_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        fn v2_default_true() -> bool {
-            true
-        }
 
-        #[derive(Deserialize)]
-        #[serde(default)]
-        struct V2Settings {
-            revision: u64,
-            route: Option<serde_json::Value>,
-            label: Option<String>,
-            voice: Option<serde_json::Value>,
-            trusted: bool,
-            #[serde(default = "v2_default_true")]
-            check_updates: bool,
-        }
-        impl Default for V2Settings {
-            fn default() -> Self {
-                Self {
-                    revision: 0,
-                    route: None,
-                    label: None,
-                    voice: None,
-                    trusted: false,
-                    check_updates: true,
-                }
-            }
-        }
-
-        #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum V2Level {
-            Light,
-            Balanced,
-            Max,
-            CustomDb(u8),
-        }
-
-        #[derive(Deserialize)]
-        #[serde(default)]
-        struct V2Chain {
-            #[serde(default = "v2_default_true")]
-            high_pass: bool,
-            #[serde(default = "v2_default_true")]
-            voice_gate_expander: bool,
-            #[serde(default = "v2_default_true")]
-            auto_leveling: bool,
-        }
-        impl Default for V2Chain {
-            fn default() -> Self {
-                Self {
-                    high_pass: true,
-                    voice_gate_expander: true,
-                    auto_leveling: true,
-                }
-            }
-        }
-
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct V2Voice {
-            suppression: Option<String>,
-            level: Option<V2Level>,
-            voice_chain: Option<V2Chain>,
-            eq_db: Option<[i8; 3]>,
-        }
-
-        fn parse_v2_voice(value: serde_json::Value) -> VoiceSettings {
-            let v2: V2Voice = match serde_json::from_value(value) {
-                Ok(voice) => voice,
-                Err(_) => return VoiceSettings::default(),
-            };
-            let suppression = match v2.suppression.as_deref() {
-                None | Some("none") | Some("dpdf_net") | Some("DpdfNet") => Suppression::None,
-                Some("rnnoise") => Suppression::Rnnoise,
-                Some("deep_filter_net") => Suppression::DeepFilterNet,
-                Some(_) => return VoiceSettings::default(),
-            };
-            let level = match v2.level {
-                None | Some(V2Level::Balanced) => SuppressionLevel::Balanced,
-                Some(V2Level::Light) => SuppressionLevel::Light,
-                Some(V2Level::Max) => SuppressionLevel::Max,
-                Some(V2Level::CustomDb(db)) => CustomSuppressionDb::new(db)
-                    .map(SuppressionLevel::CustomDb)
-                    .unwrap_or(SuppressionLevel::Balanced),
-            };
-            let voice_chain = match v2.voice_chain {
-                Some(chain) => VoiceChainConfig {
-                    high_pass: chain.high_pass,
-                    voice_gate_expander: chain.voice_gate_expander,
-                    auto_leveling: chain.auto_leveling,
-                },
-                None => VoiceChainConfig::default(),
-            };
-            let eq_db = v2
-                .eq_db
-                .map(|gains| gains.map(|gain| GainDb::new(gain).unwrap_or_default()))
-                .unwrap_or_default();
-            VoiceSettings {
-                suppression,
-                level,
-                voice_chain,
-                eq_db,
-            }
-        }
-
-        let v2: V2Settings = serde_json::from_slice(bytes)?;
-        let route = match v2.route {
-            None | Some(serde_json::Value::Null) => Route::Mirror { name: None },
-            Some(value) => serde_json::from_value(value)?,
-        };
-        let label = v2.label.and_then(EndpointText::new);
-        let voice = match v2.voice {
-            None | Some(serde_json::Value::Null) => VoiceSettings::default(),
-            Some(value) => parse_v2_voice(value),
-        };
-        Ok(Self {
-            revision: Revision(v2.revision),
-            route,
-            label,
-            voice,
-            saved_trusted: v2.trusted,
-            check_updates: v2.check_updates,
-        })
-    }
-}
-
-/// Sanitizes a legacy free-form name into a valid `DisplayName`: control
-/// characters are removed and the result truncated to the character bound.
-/// Returns `None` when nothing usable remains.
-pub(crate) fn sanitize_display_name(text: &str) -> Option<DisplayName> {
-    let cleaned: String = text
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(MAX_DISPLAY_NAME)
-        .collect();
-    DisplayName::new(cleaned)
-}
-/// Actual voice-effects state, independent of the saved preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceRuntime {
@@ -689,10 +502,8 @@ pub enum VoiceRuntime {
 }
 
 /// Noise-suppression algorithms shippable in wire v3. `DpdfNet` is parked
-/// upstream (its Tract lowering diverges from ONNX Runtime and it is not
-/// advertised or shipped), so v3 excludes it rather than documenting a
-/// variant that can never run; a stored v2 `DpdfNet` setting maps to the
-/// runtime fallback at cutover, not through this enum.
+/// upstream (its Tract lowering diverges from ONNX Runtime) and is neither
+/// advertised nor shipped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Suppression {
@@ -702,7 +513,6 @@ pub enum Suppression {
     DeepFilterNet,
 }
 
-/// Attenuation ceiling applied inside the denoiser's spectral mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SuppressionLevel {
@@ -726,7 +536,6 @@ impl SuppressionLevel {
     }
 }
 
-/// Toggles for the fixed voice chain. Defaults are the shipped chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceChainConfig {
@@ -743,7 +552,6 @@ impl Default for VoiceChainConfig {
         }
     }
 }
-/// Computer-wide microphone preferences, with validated integer gains.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceSettings {
@@ -762,7 +570,6 @@ impl VoiceSettings {
     }
 }
 
-/// Where playback is mirrored. `name: None` follows the default output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Route {
     Mirror { name: Option<EndpointText> },
@@ -791,7 +598,6 @@ impl Route {
     }
 }
 
-/// A bounded list of suppression algorithms a desktop advertises.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SuppressionList(Vec<Suppression>);
 impl SuppressionList {
@@ -845,7 +651,6 @@ impl<'de> Deserialize<'de> for SuppressionList {
     }
 }
 
-/// A snapshot of a desktop's outputs and effective routing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopRoutes {
@@ -883,7 +688,6 @@ mod tests {
         assert!(PlatformText::new("x".repeat(33)).is_none());
         assert!(PairToken::new("x".repeat(64)).is_some());
         assert!(PairToken::new("x".repeat(65)).is_none());
-        // Deserialize applies the same rule as the constructor.
         assert!(serde_json::from_str::<DisplayName>("\"bad\\nname\"").is_err());
         assert!(serde_json::from_str::<DisplayName>("\"ok name\"").is_ok());
     }
@@ -959,47 +763,5 @@ mod tests {
         assert!(serde_json::from_value::<EndpointList>(too_many).is_err());
         let algorithms: Vec<_> = (0..9).map(|_| serde_json::json!("rnnoise")).collect();
         assert!(serde_json::from_value::<SuppressionList>(serde_json::json!(algorithms)).is_err());
-    }
-
-    #[test]
-    fn v2_settings_migration_matches_legacy_defaults_and_dpdfnet() {
-        // The v3 default must be untrusted (fresh installs prompt).
-        assert!(!PersistedSettings::default().saved_trusted);
-        assert!(PersistedSettings::default().check_updates);
-
-        let migrated = PersistedSettings::from_v2_json(
-            br#"{"revision":7,"route":null,"voice":{"suppression":"dpdf_net","eq_db":[1,-2,3]}}"#,
-        )
-        .unwrap();
-        assert_eq!(migrated.revision, Revision(7));
-        assert_eq!(migrated.route, Route::Mirror { name: None });
-        assert!(!migrated.saved_trusted, "missing trusted means untrusted");
-        assert!(
-            migrated.check_updates,
-            "missing check_updates means enabled"
-        );
-        assert_eq!(migrated.voice.suppression, Suppression::None);
-        assert_eq!(migrated.voice.eq_db.map(GainDb::get), [1, -2, 3]);
-
-        // The PascalCase v2 tag maps the same way; an explicit trusted
-        // flag and a named route survive the migration.
-        let camel = PersistedSettings::from_v2_json(
-            br#"{"revision":1,"route":{"Mirror":{"name":"Speakers"}},"voice":{"suppression":"DpdfNet"},"trusted":true,"check_updates":false}"#,
-        )
-        .unwrap();
-        assert_eq!(camel.voice.suppression, Suppression::None);
-        assert!(camel.saved_trusted);
-        assert!(!camel.check_updates);
-        assert_eq!(
-            camel.route,
-            Route::Mirror {
-                name: EndpointText::new("Speakers")
-            }
-        );
-
-        // Missing route entirely also lands on the default mirror.
-        let bare = PersistedSettings::from_v2_json(br#"{"revision":0}"#).unwrap();
-        assert_eq!(bare.route, Route::Mirror { name: None });
-        assert_eq!(bare.voice, VoiceSettings::default());
     }
 }

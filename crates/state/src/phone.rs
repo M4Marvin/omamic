@@ -1,9 +1,3 @@
-//! Pure `PhoneCore`: the single process-wide phone engine as one
-//! deterministic state machine. It owns the `PhoneRegistry`, keeps discovery
-//! purely ephemeral, separates user intent from connection/hardware state,
-//! and tracks RPCs by `ReqId` — there is no `unanswered` counter and no
-//! boolean soup: pending work is explicit enums carrying the id that
-//! started it, so stale completions are discarded by id check.
 use crate::registry::{PhoneRegistry, SavedDesktop};
 use crate::sas;
 use crate::types::{
@@ -21,7 +15,6 @@ pub const RPC_TIMEOUT_MS: u64 = 5_000;
 pub const PAIR_NONCE_TIMEOUT_MS: u64 = 10_000;
 pub const AUDIO_OPEN_TIMEOUT_MS: u64 = 2_000;
 pub const CONNECT_DEADLINE_MS: u64 = 5_000;
-/// Reconnect backoff cap: 500 << attempt.min(5) ms, capped, plus jitter.
 pub const RECONNECT_CAP_MS: u64 = 15_000;
 pub const START_RETRY_CAP_MS: u64 = 2_000;
 
@@ -47,9 +40,6 @@ pub struct AudioRouteConfig {
     pub path: AudioPathPrefs,
 }
 
-/// Which directions an active intent drives. The neither-direction
-/// state is unrepresentable: a muted MicOnly is the connected-but-silent
-/// intent (queries work, nothing is acquired or opened).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveDirections {
     MicOnly { muted: bool },
@@ -95,28 +85,11 @@ impl AudioIntent {
             }
         )
     }
-    pub fn mic_present(&self) -> bool {
-        self.mic_wanted()
-    }
-    pub fn playback_present(&self) -> bool {
-        matches!(
-            self,
-            AudioIntent::Active {
-                directions: ActiveDirections::PlaybackOnly | ActiveDirections::Duplex { .. },
-                ..
-            }
-        )
-    }
     pub fn is_active(&self) -> bool {
         matches!(self, AudioIntent::Active { .. })
     }
 }
 
-/// How a pairing attempt was authorized. CameraQr and UserTrustedMode pin
-/// the expected desktop fingerprint at compile time; only manual-IP TOFU
-/// may omit it and always requires human confirmation. Only CameraQr
-/// forwards its token, and only CameraQr/UserTrustedMode may auto-confirm
-/// the SAS code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairTrust {
     RequireUserConfirm {
@@ -153,9 +126,6 @@ impl PairTrust {
     }
 }
 
-/// How the shell must authenticate the next desktop connection: pinned to
-/// the saved certificate, or provisional (pairing, fingerprint checked by
-/// the core before any PairRequest is sent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectTls {
     Pinned { cert: CertDer },
@@ -242,8 +212,6 @@ pub struct InFlightRpc {
     pub deadline: MonoMs,
 }
 
-/// Pairing client state machine. Every phase carries an explicit deadline,
-/// including `Confirming`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum PairingClientState {
     Idle,
@@ -303,7 +271,6 @@ pub enum PairingClientState {
 
 impl std::fmt::Debug for PairingClientState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Phases carry nonces and SAS codes; never render them.
         write!(f, "{:?}", std::mem::discriminant(self))
     }
 }
@@ -372,18 +339,11 @@ pub enum PhoneEvent {
         config: AudioRouteConfig,
     },
     UserStop,
-    /// Update mute in place; never closes hardware and never resurrects
-    /// a stopped intent.
     UserSetMuted {
         muted: bool,
     },
-    /// Connect to the selected desktop without starting audio intent, so
-    /// routes/ownership are live before the user starts streaming.
     UserConnect,
-    /// Manual disconnect: stops intent, closes the connection, and stays
-    /// idle (no auto-reconnect) until the user connects or starts again.
     UserDisconnect,
-    /// Abort any active pairing phase; a live session is untouched.
     UserCancelPair,
     UserSelectDesktop {
         fingerprint: Fingerprint,
@@ -500,7 +460,6 @@ pub enum PhoneEffect {
 
 impl std::fmt::Debug for PhoneEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Events can carry pairing nonces; never render payloads.
         write!(f, "{:?}", std::mem::discriminant(self))
     }
 }
@@ -585,15 +544,18 @@ impl AudioFailures {
 enum StreamSignalState {
     #[default]
     Idle,
-    /// `Start` RPC sent; awaiting desktop reply or authoritative `Status`.
-    Starting { req: ReqId, epoch: Epoch },
-    /// Authoritatively running on the desktop at `epoch`.
-    Running { epoch: Epoch },
-    /// Desktop reported `mic_available == false` or `Code::RouteConflict`.
+    Starting {
+        req: ReqId,
+        epoch: Epoch,
+    },
+    Running {
+        epoch: Epoch,
+    },
     BlockedRoute,
-    /// Transient desktop refusal (e.g. `Code::Busy`); eligible after `retry_at`.
-    Backoff { retry_at: MonoMs, attempt: u32 },
-    /// Non-retryable desktop refusal until user action or reconnect.
+    Backoff {
+        retry_at: MonoMs,
+        attempt: u32,
+    },
     LatchedError,
 }
 
@@ -961,7 +923,6 @@ impl PhoneCore {
         }
     }
 
-    /// Exact validated stream epochs the shell may encode/decode against.
     pub fn running_streams(&self) -> RunningStreams {
         RunningStreams {
             mic: self.mic.running_epoch(),
@@ -969,14 +930,8 @@ impl PhoneCore {
         }
     }
 
-    /// The phone's own pinned identity (certificate DER, private key).
     pub fn client_identity(&self) -> (&CertDer, &[u8]) {
         (self.registry.certificate(), self.registry.private_key())
-    }
-
-    /// Serializes the registry for initial creation and tests.
-    pub fn registry_bytes(&self) -> Result<Vec<u8>, &'static str> {
-        serde_json::to_vec(&self.registry).map_err(|_| "registry encode failed")
     }
 
     fn direction_view(&self, stream: Stream) -> DirectionView {
@@ -991,7 +946,6 @@ impl PhoneCore {
             Stream::Mic => self.intent.mic_effective(),
             Stream::Playback => self.intent.playback_effective(),
         };
-        // Surface latched audio faults even while soft-muted (#14).
         if matches!(&self.error, Some(Failure::AudioFault { stream: fault }) if *fault == stream) {
             return DirectionView::Error(Failure::AudioFault { stream });
         }
@@ -1113,8 +1067,6 @@ impl PhoneCore {
         }
     }
 
-    /// The next instant the shell must wake this core for a deadline:
-    /// connection, reconnect, RPC, pairing, or hardware transitions.
     pub fn next_deadline(&self) -> Option<MonoMs> {
         let mut best: Option<MonoMs> = None;
         let mut consider = |candidate: Option<MonoMs>| {
@@ -1154,7 +1106,6 @@ impl PhoneCore {
     }
 
     fn sweep(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
-        // 1. Session RPC deadlines: ignore stale-generation entries.
         let expired: Vec<(ReqId, InFlightRpc)> = self
             .in_flight
             .iter()
@@ -1200,7 +1151,6 @@ impl PhoneCore {
             }
         }
 
-        // 2. Start backoff timers (#7).
         if matches!(self.mic.state, StreamSignalState::Backoff { retry_at, .. } if now.0 >= retry_at.0)
         {
             self.mic.state = StreamSignalState::Idle;
@@ -1210,8 +1160,6 @@ impl PhoneCore {
             self.playback.state = StreamSignalState::Idle;
         }
 
-        // 3. Hardware open timeout (#2): transition Opening -> Closing and emit CloseAudio
-        //    so a late-completing Oboe open cannot leak capturing hardware.
         let opening_expired = match &self.hardware {
             HardwareAudioState::Opening {
                 want_mic,
@@ -1240,7 +1188,6 @@ impl PhoneCore {
             self.hardware = HardwareAudioState::Closed;
         }
 
-        // 4. Pairing deadlines (every phase, including Confirming).
         let pairing_expired = match &self.pairing {
             PairingClientState::Idle => false,
             PairingClientState::Connecting { deadline, .. }
@@ -1253,7 +1200,6 @@ impl PhoneCore {
             self.abort_pairing(fx, Some(Failure::PairingTimedOut));
         }
 
-        // 5. Connection deadline (#17): prune failed candidate and advance reconnect_attempt.
         let connecting_expired = match &self.lifecycle {
             ConnLifecycle::Connecting {
                 endpoint, deadline, ..
@@ -1280,7 +1226,6 @@ impl PhoneCore {
             self.error = Some(Failure::ConnectTimeout);
         }
 
-        // 6. Reconnect retry.
         let retry_due = matches!(
             &self.lifecycle,
             ConnLifecycle::Reconnecting { retry_at, .. } if now.0 >= retry_at.0
@@ -1298,9 +1243,6 @@ impl PhoneCore {
             return;
         };
         let op = self.next_op();
-        // Try the freshest unauthenticated discovery candidate first
-        // (falling back to the verified endpoint); the candidate is only
-        // persisted after an exact-DER-pinned Connected succeeds.
         let verified = selected.verified_endpoint();
         let mut candidates: Vec<SocketAddr> = Vec::new();
         if let Some(list) = self.discovery.get(&selected.fingerprint()) {
@@ -1369,7 +1311,6 @@ impl PhoneCore {
                 match self.stage {
                     IntentStage::Synced => self.begin_apply(now, conn, fx),
                     IntentStage::StartingStreams => self.ensure_streams_started(now, fx),
-                    // Never open hardware or send Start before handshake/Acquire completes (#15).
                     IntentStage::Handshaking | IntentStage::Acquiring => {}
                 }
             }
@@ -1643,8 +1584,6 @@ impl PhoneCore {
             self.stage = IntentStage::StartingStreams;
             self.ensure_streams_started(now, fx);
         } else if !self.intent.mic_wanted() && !self.intent.playback_effective() {
-            // Nothing wanted: never steal the lease, not even with an
-            // explicit takeover generation.
             self.stage = IntentStage::Synced;
         } else if let Some(conn) = self.active_conn() {
             self.stage = IntentStage::Acquiring;
@@ -1660,10 +1599,6 @@ impl PhoneCore {
         }
     }
 
-    /// Single authoritative reconciliation at the exit of every handler:
-    /// closes hardware holding/opening directions that are no longer
-    /// effectively wanted (or any direction while not connected+owned),
-    /// then drives streams toward intent when connected and owned.
     fn reconcile(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
         if !self.intent.is_active()
             && self.owned_by_self()
@@ -1935,7 +1870,6 @@ impl PhoneCore {
                 ..
             } if *opening == op => (*want_mic, *want_playback, *path),
             _ => {
-                // Late open completion after timeout/stop: close leaked backend immediately (#2).
                 if matches!(self.hardware, HardwareAudioState::Closed) && (has_mic || has_playback)
                 {
                     let close_op = self.next_op();
@@ -2098,9 +2032,6 @@ impl PhoneCore {
             fx,
         );
         self.session_gen = self.session_gen.saturating_add(1);
-        // Every fresh connection starts with clean desktop-scoped state, so
-        // a restarted desktop at a lower revision can never wedge this
-        // phone in a permanent RevisionConflict.
         self.reset_desktop_scoped();
         self.begin_apply(now, conn, fx);
     }
@@ -2113,8 +2044,6 @@ impl PhoneCore {
         fx: &mut Vec<PhoneEffect>,
     ) {
         if self.pairing_conn() == Some(conn) && !matches!(self.pairing, PairingClientState::Idle) {
-            // The connection is already gone; clear the pairing state
-            // without emitting a redundant CloseConnection for it.
             self.pairing = PairingClientState::Idle;
             self.pairing_forgotten.clear();
             self.error = Some(Failure::PairingFailed {
@@ -2162,8 +2091,6 @@ impl PhoneCore {
                     });
                 }
                 crate::types::CloseCode::Failed => {
-                    // Non-retryable: same manual-recovery stop as
-                    // Forgotten/Storage, never an auto-reconnect loop.
                     self.intent = AudioIntent::Stopped;
                     self.reconnect_attempt = 0;
                     self.set_lifecycle(idle, fx);
@@ -2295,8 +2222,6 @@ impl PhoneCore {
         if let Some(expected) = trust.expected()
             && verified_cert.fingerprint() != expected
         {
-            // MITM or wrong desktop: never send PairRequest, never leak the
-            // commitment (or a QR token) to an unverified peer.
             self.abort_pairing(fx, Some(Failure::IdentityChanged));
             fx.push(PhoneEffect::CloseConnection { conn });
             return;
@@ -2429,8 +2354,6 @@ impl PhoneCore {
         }
     }
 
-    /// Only status/routes are safe to fold from late/untracked replies;
-    /// late `Ownership` replies must never re-grant an aborted lease.
     fn fold_untracked_reply(&mut self, message: &ServerReply) {
         match message {
             ServerReply::Status { revision, running } => {
@@ -2736,8 +2659,6 @@ impl PhoneCore {
         message: ServerReply,
         fx: &mut Vec<PhoneEffect>,
     ) {
-        // Every pairing reply is verified against the exact ReqId the
-        // current phase is awaiting; stale ids are ignored.
         let expected_req = match (&self.pairing, &message) {
             (PairingClientState::AwaitingNonce { req, .. }, ServerReply::PairNonce { .. }) => {
                 Some(*req)
@@ -2762,10 +2683,6 @@ impl PhoneCore {
             }
             _ => None,
         };
-        // PairFinal is terminal: accept it in any waiting phase even if
-        // the phone has since advanced to a newer ReqId (the abort was
-        // addressed to the request pending at abort time). The DeviceId
-        // is still verified in the arm below.
         let is_pair_final = matches!(message, ServerReply::PairFinal { .. });
         if is_pair_final {
             let waiting = matches!(
@@ -2794,8 +2711,6 @@ impl PhoneCore {
                 else {
                     return;
                 };
-                // (req matched by the caller removing this req's tracking;
-                // the state checks below verify it is still the awaited req.)
                 let code = sas::verification_code(
                     self.registry.certificate().as_bytes(),
                     desktop_cert.as_bytes(),
@@ -3037,7 +2952,6 @@ mod tests {
     fn late_reply_folds_without_a_tracking_entry() {
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
-        // Drain handshake replies by simulating desktop answers.
         let handshake: Vec<ReqId> = core.in_flight.keys().copied().collect();
         for req in &handshake {
             let kind = core.in_flight[req].kind;
@@ -3059,7 +2973,6 @@ mod tests {
                 },
             );
         }
-        // A reply for a req that already timed out folds monotonically.
         let unknown = ReqId::new(999).unwrap();
         core.handle(
             MonoMs(2),
@@ -3079,7 +2992,6 @@ mod tests {
         );
         assert_eq!(core.revision, Revision(9));
         assert_eq!(core.mic.running_epoch(), Some(Epoch::MIN));
-        // An older revision does not rewind state.
         core.handle(
             MonoMs(3),
             PhoneEvent::RpcReply {
@@ -3100,8 +3012,6 @@ mod tests {
     fn acquire_mismatch_never_auto_retries() {
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
-        // Answer GetState; answer GetOwnership as owned-by-other so the
-        // Acquire goes out once with takeover=None.
         let replies: Vec<(ReqId, InFlightKind)> = core
             .in_flight
             .iter()
@@ -3166,8 +3076,6 @@ mod tests {
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
         core.mic.epoch = u32::MAX;
-        // Complete the handshake as owner, then open the hardware: the
-        // first StartMic would need epoch MAX+1.
         let handshake: Vec<ReqId> = core.in_flight.keys().copied().collect();
         let mut open_op = None;
         for req in &handshake {
@@ -3231,7 +3139,6 @@ mod tests {
             )),
             "no wrapped Start may be sent after exhaustion, got {fx:?}"
         );
-        // The core is not wedged: a fresh deadline tick is handled cleanly.
         let _ = core.handle(MonoMs(3), PhoneEvent::DeadlineReached);
     }
 
@@ -3497,8 +3404,6 @@ mod tests {
 
     #[test]
     fn user_stop_invalidates_stale_ownership_replies() {
-        // Handshaking: ownership already OwnedBySelf, then stop bumps the
-        // ownership watermark and clears the lease.
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
         let ownership_req = core
@@ -3553,8 +3458,6 @@ mod tests {
             "ownership below min_ownership_gen must be ignored"
         );
 
-        // Acquiring: a stale Acquire reply from the old session_gen must
-        // not adopt ownership either.
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
         let replies: Vec<(ReqId, InFlightKind)> = core
@@ -3690,7 +3593,6 @@ mod tests {
                 .map(|(req, _)| req)
                 .expect("backoff expiry sends a fresh Start");
         }
-        // A running status resets the attempt counter.
         let _fx = core.handle(
             MonoMs(now),
             PhoneEvent::RpcReply {
@@ -3709,7 +3611,6 @@ mod tests {
         );
         assert_eq!(core.mic.busy_attempts, 0);
         assert!(matches!(core.mic.state, StreamSignalState::Running { .. }));
-        // Authoritative None restarts; the next Busy starts again at 250 ms.
         let fx = core.handle(
             MonoMs(now),
             PhoneEvent::RpcReply {
@@ -3760,7 +3661,6 @@ mod tests {
             },
         );
         assert_eq!(core.mic.state, StreamSignalState::LatchedError);
-        // Revision bump with running None must not clear LatchedError.
         core.handle(
             MonoMs(4),
             PhoneEvent::RpcReply {
@@ -3774,7 +3674,6 @@ mod tests {
             },
         );
         assert_eq!(core.mic.state, StreamSignalState::LatchedError);
-        // Explicit user start unlocks the latch.
         core.handle(
             MonoMs(5),
             PhoneEvent::UserStart {
@@ -3961,7 +3860,6 @@ mod tests {
 
     #[test]
     fn muted_partial_open_exposes_audio_fault_in_direction_view_and_dual_fail_closes_hw() {
-        // Muted partial-open mic fault stays visible in direction_view.
         let mut core = core_with_saved();
         let conn = connect(&mut core, MonoMs(0));
         let open_op = complete_handshake_owned(&mut core, conn, MonoMs(1));
@@ -3982,7 +3880,6 @@ mod tests {
             })
         );
 
-        // Dual failure marks both directions and closes hardware.
         let mut core = core_with_saved();
         core.handle(
             MonoMs(0),
@@ -4105,7 +4002,6 @@ mod tests {
             })
             .expect("third dial");
         assert_eq!(third.1, verified, "rotates to verified endpoint");
-        // Exhausting all candidates starts a fresh cycle.
         core.handle(
             MonoMs(retry_at.0 + 1),
             PhoneEvent::ConnectionFailed {
@@ -4130,7 +4026,6 @@ mod tests {
             "cycle restarts from newest candidate"
         );
 
-        // Healthy session resets reconnect_attempt; Ended retries at attempt 0.
         let conn = ConnId(1);
         core.handle(
             retry_at,
@@ -4180,7 +4075,6 @@ mod tests {
                 endpoint: dial.1,
             },
         );
-        // Flap before handshake completes: next Ended must back off further.
         let flap_at = MonoMs(retry_at.0 + 1);
         core.handle(
             flap_at,

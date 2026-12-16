@@ -1,10 +1,3 @@
-//! Pure `DesktopCore`: the desktop control plane as one deterministic state
-//! machine. No clocks, locks, threads, sockets, or entropy of its own —
-//! time (`MonoMs`/`UnixSecs`), certificates, nonces (derived from a
-//! shell-supplied secret plus a counter), and every completion arrive as
-//! explicit event arguments. All pending work is an enum carrying the
-//! `OpId`/`ReqId` that started it, so stale completions are ignored by
-//! construction.
 use crate::sas;
 use crate::session::StreamSession;
 use crate::trust::TrustStore;
@@ -19,34 +12,20 @@ use crate::wire::{
 };
 use std::collections::{BTreeMap, VecDeque};
 
-/// Opaque source bucket for per-source pairing rate limiting (e.g. a LAN peer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerSourceId(pub u64);
 
-// Admission bounds, in one place: connected phones, the global pairing
-// rate limit, and the bounded per-source rate table.
 pub const MAX_CONNECTIONS: usize = 16;
 pub const PAIRING_GLOBAL_LIMIT: usize = 5;
 pub const PAIRING_GLOBAL_WINDOW_MS: u64 = 30_000;
 pub const PAIRING_SOURCE_LIMIT: usize = 3;
 pub const PAIRING_SOURCE_WINDOW_MS: u64 = 60_000;
-/// Cap on per-source pairing rate buckets retained.
 pub const MAX_RATE_SOURCES: usize = 256;
-/// PairReveal must arrive within this window after PairNonce is sent.
 pub const REVEAL_WINDOW_MS: u64 = 10_000;
-/// Hardware release ack deadline for lease handovers. Strictly less than
-/// the phone RPC timeout (5_000 ms) so a waiting Acquire gets Busy
-/// cleanly before the phone's RPC deadline fires.
 pub const HANDOVER_TIMEOUT_MS: u64 = 3_000;
-/// Trust persistence deadline: on expiry the rename may still land, so
-/// the core fails closed (storage-durability-uncertain) instead of
-/// rolling `PersistingTrust` back to `Idle`.
 pub const PERSIST_TIMEOUT_MS: u64 = 5_000;
-/// Voice worker build deadline for a mic start or voice preparation.
 pub const WORKER_START_TIMEOUT_MS: u64 = 15_000;
-/// Pump stream-start handshake deadline (receiver/encoder + activation).
 pub const STREAM_START_TIMEOUT_MS: u64 = 5_000;
-/// Settings persistence / route open / rollback deadline per phase.
 pub const SETTINGS_OP_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Clone)]
@@ -213,7 +192,6 @@ pub struct PairingPending {
     pub op: OpId,
 }
 
-/// An in-flight trust-touch persistence, merge-only on acknowledgement.
 #[derive(Clone, Debug)]
 struct PendingTouch {
     op: OpId,
@@ -522,9 +500,6 @@ impl ActiveSession {
             )
     }
 
-    /// Stops the mic phase and retires its worker, answering any pending
-    /// start request with reply_code. Returns true when a running epoch
-    /// was stopped.
     fn abort_mic(&mut self, effects: &mut Vec<DesktopEffect>, reply_code: Option<Code>) -> bool {
         let was_running = self.session.running().mic.is_some();
         let prev = std::mem::replace(&mut self.mic, MicSessionState::Stopped);
@@ -563,8 +538,6 @@ impl ActiveSession {
         was_running
     }
 
-    /// Stops the playback phase, answering any pending start request with
-    /// reply_code. Returns true when a running epoch was stopped.
     fn abort_playback(
         &mut self,
         effects: &mut Vec<DesktopEffect>,
@@ -598,8 +571,6 @@ impl ActiveSession {
         was_running
     }
 
-    /// Ends any pending settings operation, retiring its prepared worker
-    /// and always clearing a parked playback reopen.
     fn abort_settings_op(&mut self, effects: &mut Vec<DesktopEffect>, reply_code: Option<Code>) {
         match self.settings_op.take() {
             None => {}
@@ -645,8 +616,6 @@ impl ActiveSession {
         }
     }
 
-    /// Aborts every in-flight stream and settings phase of this session.
-    /// Returns true if any running stream epoch stopped.
     fn teardown_all(
         &mut self,
         effects: &mut Vec<DesktopEffect>,
@@ -657,6 +626,18 @@ impl ActiveSession {
         self.abort_settings_op(effects, reply_pending);
         mic || playback
     }
+}
+
+struct PairRequestArgs {
+    id: DeviceId,
+    name: DisplayName,
+    commitment: [u8; 32],
+    token: Option<PairToken>,
+}
+
+struct PairConfirmArgs {
+    id: DeviceId,
+    accepted: bool,
 }
 
 impl DesktopCore {
@@ -939,9 +920,6 @@ impl DesktopCore {
         self.settings.clone()
     }
 
-    /// The current revision: the owning session's CAS revision while a
-    /// lease is held, otherwise the persisted settings revision. Commits
-    /// update both together, so the two never diverge observably.
     fn revision(&self) -> Revision {
         match &self.lease {
             LeaseState::Owned(session) => session.session.revision(),
@@ -958,7 +936,6 @@ impl DesktopCore {
         OpId(self.next_op)
     }
 
-    /// Resets voice_runtime to Off and reports whether it changed.
     fn reset_voice_runtime(&mut self) -> bool {
         if self.voice_runtime == VoiceRuntime::Off {
             return false;
@@ -967,7 +944,6 @@ impl DesktopCore {
         true
     }
 
-    /// Resets voice_runtime to Off and pushes DesktopRoutes iff it changed.
     fn reset_voice_runtime_and_push(&mut self, fx: &mut Vec<DesktopEffect>) {
         if self.reset_voice_runtime() {
             self.push_routes(fx);
@@ -999,8 +975,6 @@ impl DesktopCore {
         if expired {
             self.abort_pairing(fx, Some(PairFinalOutcome::Expired));
         }
-        // Handover watchdog: a lost hardware-release ack force-resets the
-        // hardware and moves to Resetting until the release ack arrives.
         let handover_expired =
             matches!(&self.lease, LeaseState::HandingOver { deadline, .. } if now.0 >= deadline.0);
         if handover_expired {
@@ -1020,9 +994,6 @@ impl DesktopCore {
                 }
             }
         }
-        // Async-op deadlines: a stuck worker build, stream start,
-        // settings persist, or route open must fail its request
-        // instead of wedging the session on Busy forever.
         let mic_expired = match &self.lease {
             LeaseState::Owned(session) => match &session.mic {
                 MicSessionState::StartingWorker { deadline, .. }
@@ -1130,14 +1101,8 @@ impl DesktopCore {
         }
     }
 
-    /// Aborts the pairing slot: cancels a human prompt, unbinds (never
-    /// consumes) the QR token, and optionally replies a terminal outcome.
     fn abort_pairing(&mut self, fx: &mut Vec<DesktopEffect>, outcome: Option<PairFinalOutcome>) {
         let taken = std::mem::replace(&mut self.slot, PairingSlot::Idle);
-        // Addressing: phases with a client request awaiting a reply get a
-        // Reply; AwaitingConfirm has none outstanding (the phone already
-        // received PairAwaitingConfirm), so it gets a Push plus a clean
-        // connection close instead.
         let (pending, reply_req, was_approval) = match taken {
             PairingSlot::Idle => return,
             PairingSlot::AwaitingNonceGeneration { pending, req } => (pending, Some(req), false),
@@ -1231,8 +1196,6 @@ impl DesktopCore {
             });
         }
     }
-    /// Routes pushes go to every authenticated peer, not only the lease
-    /// owner, so a second phone learns e.g. that the mic vanished.
     fn push_routes_all(&self, fx: &mut Vec<DesktopEffect>) {
         let mut targets: std::collections::BTreeSet<ConnId> = self.peers.keys().copied().collect();
         if let LeaseState::Owned(session) = &self.lease {
@@ -1539,9 +1502,6 @@ impl DesktopCore {
                 name: owner_name,
                 fingerprint: owner_fingerprint,
             } => {
-                // Same certificate on a different connection is a stale
-                // self (the old connection died silently): depose it with
-                // a clean handover instead of OwnedByOther{self}.
                 let same_self = self
                     .connections
                     .get(&conn)
@@ -1623,8 +1583,6 @@ impl DesktopCore {
             fx.push(DesktopEffect::ReleaseAudioHardware { session_op: op });
         }
         let ownership = self.ownership_for(conn);
-        // The releaser is told the lease is free even though the hardware
-        // release is still in flight; grants wait for the ack.
         let ownership = if is_owner {
             Ownership {
                 generation: self.generation,
@@ -1857,8 +1815,6 @@ impl DesktopCore {
         self.peers.clear();
     }
 
-    // -- pairing ------------------------------------------------------------
-
     fn pairing_message(
         &mut self,
         now: MonoMs,
@@ -1874,10 +1830,21 @@ impl DesktopCore {
                 name,
                 commitment,
                 token,
-            } => self.pair_request(now, conn, req, id, name, commitment, token, fx),
+            } => self.pair_request(
+                now,
+                conn,
+                req,
+                PairRequestArgs {
+                    id,
+                    name,
+                    commitment,
+                    token,
+                },
+                fx,
+            ),
             ClientMessage::PairReveal { nonce } => self.pair_reveal(now, conn, req, nonce, fx),
             ClientMessage::PairConfirm { id, accepted } => {
-                self.pair_confirm(now, conn, req, id, accepted, wall, fx)
+                self.pair_confirm(now, conn, req, PairConfirmArgs { id, accepted }, wall, fx)
             }
             _ => self.err(fx, conn, req, Code::Invalid),
         }
@@ -1893,19 +1860,20 @@ impl DesktopCore {
         }
     }
 
-    // Arguments mirror ClientMessage::PairRequest plus the envelope ids.
-    #[allow(clippy::too_many_arguments)]
     fn pair_request(
         &mut self,
         now: MonoMs,
         conn: ConnId,
         req: ReqId,
-        id: DeviceId,
-        name: DisplayName,
-        commitment: [u8; 32],
-        token: Option<PairToken>,
+        args: PairRequestArgs,
         fx: &mut Vec<DesktopEffect>,
     ) {
+        let PairRequestArgs {
+            id,
+            name,
+            commitment,
+            token,
+        } = args;
         if self.failed {
             self.err(fx, conn, req, Code::Busy);
             return;
@@ -2032,8 +2000,6 @@ impl DesktopCore {
             return;
         };
         if pending.conn != conn {
-            // A reveal from another connection must not kill the active
-            // pairing slot.
             self.err(fx, conn, req, Code::Invalid);
             return;
         }
@@ -2120,8 +2086,6 @@ impl DesktopCore {
         if !matches_op {
             return;
         }
-        // Explicit decline is Declined even at the 16-phone cap: the cap is
-        // never consulted on this path.
         self.abort_pairing(fx, Some(PairFinalOutcome::Declined));
     }
 
@@ -2132,18 +2096,16 @@ impl DesktopCore {
         }
     }
 
-    // Arguments mirror ClientMessage::PairConfirm plus envelope ids.
-    #[allow(clippy::too_many_arguments)]
     fn pair_confirm(
         &mut self,
         now: MonoMs,
         conn: ConnId,
         req: ReqId,
-        id: DeviceId,
-        accepted: bool,
+        args: PairConfirmArgs,
         wall: UnixSecs,
         fx: &mut Vec<DesktopEffect>,
     ) {
+        let PairConfirmArgs { id, accepted } = args;
         let (pending, human) = match &self.slot {
             PairingSlot::AwaitingConfirm { pending, .. } => (pending, false),
             PairingSlot::AwaitingConfirmHuman { pending, .. } => (pending, true),
@@ -2162,8 +2124,6 @@ impl DesktopCore {
         }
         let auto = self.trusted_mode || self.qr_valid_now(conn);
         if !human && !auto {
-            // The QR binding lapsed before commit: expire cleanly instead of
-            // committing on a stale binding.
             self.reply(
                 fx,
                 conn,
@@ -2203,8 +2163,6 @@ impl DesktopCore {
         {
             Ok(next_trust) => {
                 let op = pending.op;
-                // Spend the QR token at commit decision: a failed disk
-                // save must never leave it replayable.
                 if let Some(qr) = &self.qr
                     && qr.bound_to == Some(pending.conn)
                 {
@@ -2251,8 +2209,6 @@ impl DesktopCore {
         if self.pending_revoke_ops.contains(&op) {
             self.pending_revoke_ops.retain(|&pending| pending != op);
             if result.is_err() {
-                // The revoked set may not have reached disk: fail closed
-                // instead of letting revoked phones resurrect on restart.
                 self.storage_failed(fx);
             }
             return;
@@ -2314,8 +2270,6 @@ impl DesktopCore {
             }
             return;
         }
-        // Touch acknowledgements routed through the generic event merge
-        // against the pending touch's fingerprint/time, never wholesale.
         if let Some(touch) = self.pending_touch.clone()
             && touch.op == op
         {
@@ -2327,9 +2281,6 @@ impl DesktopCore {
         }
     }
 
-    /// Merge-only touch acknowledgement: updates `last_seen` for the touched
-    /// fingerprint iff it is still trusted and no membership change landed
-    /// since the touch persist began.
     fn touch_persisted(&mut self, op: OpId, fingerprint: Fingerprint, unix_secs: UnixSecs) {
         let Some(touch) = &self.pending_touch else {
             return;
@@ -2346,7 +2297,6 @@ impl DesktopCore {
             self.trust = next;
         }
     }
-    // -- streams and settings -------------------------------------------------
 
     fn owner_check(&self, conn: ConnId, req: ReqId, fx: &mut Vec<DesktopEffect>) -> bool {
         if matches!(&self.lease, LeaseState::Owned(session) if session.conn == conn) {
@@ -2408,8 +2358,6 @@ impl DesktopCore {
                 let LeaseState::Owned(session) = &mut self.lease else {
                     return;
                 };
-                // A start while Running is a restart: the previous
-                // epoch keeps rendering until the new stream acks.
                 let replaced_worker = if mic_running {
                     session.mic_worker
                 } else {
@@ -3103,8 +3051,6 @@ impl DesktopCore {
                 next_rev,
             } => match result {
                 Ok(()) => {
-                    // Persisted: now open the route. Live route/revision
-                    // adopt only on RouteOpened(Ok).
                     {
                         let LeaseState::Owned(session) = &mut self.lease else {
                             return;
@@ -3150,10 +3096,7 @@ impl DesktopCore {
                     }
                 }
             },
-            Snapshot::Preparing => {
-                // Wrong phase: persist credit is only granted in the
-                // persisting phase, never while PreparingVoice.
-            }
+            Snapshot::Preparing => {}
             Snapshot::None => {}
         }
     }
@@ -3224,7 +3167,6 @@ impl DesktopCore {
                 });
             }
             Err(_) => {
-                // Roll back the persisted settings with a fresh OpId.
                 self.begin_route_rollback(now, fx, req);
             }
         }
@@ -3367,7 +3309,6 @@ mod tests {
             assert!(fx.is_empty());
             core.handle(now, wall, DesktopEvent::ConnectionAuthenticated { conn });
         }
-        // Phone A takes the lease so routes pushes have an owner too.
         let fx = core.handle(
             now,
             wall,
@@ -3874,7 +3815,6 @@ mod tests {
     fn stop_during_stream_phases_cancels_and_cleans_up() {
         let epoch = Epoch::new(1).expect("epoch");
 
-        // StartingWorker
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -3907,7 +3847,6 @@ mod tests {
         assert!(status_replies(&fx).contains(&test_req(31)));
         assert_eq!(core.snapshot().running.mic, None);
 
-        // StartingStream
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -3948,7 +3887,6 @@ mod tests {
         ));
         assert!(status_replies(&fx).contains(&test_req(33)));
 
-        // Playback Starting
         let (mut core, conn, _) = test_core(true);
         wire(
             &mut core,
@@ -4134,7 +4072,6 @@ mod tests {
     fn sweep_expires_every_async_phase() {
         let epoch = Epoch::new(1).expect("epoch");
 
-        // StartingWorker
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -4164,7 +4101,6 @@ mod tests {
         ));
         assert_eq!(core.snapshot().running.mic, None);
 
-        // StartingStream
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -4202,7 +4138,6 @@ mod tests {
             |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == worker_op)
         ));
 
-        // Playback Starting
         let (mut core, conn, _) = test_core(true);
         wire(
             &mut core,
@@ -4226,7 +4161,6 @@ mod tests {
         );
         assert_eq!(core.snapshot().running.playback, None);
 
-        // PreparingVoice
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -4258,7 +4192,6 @@ mod tests {
             |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == prep_op)
         ));
 
-        // PersistingVoice
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -4295,7 +4228,6 @@ mod tests {
             |effect| matches!(effect, DesktopEffect::RetireVoiceWorker { op } if *op == prep_op)
         ));
 
-        // ApplyingRoute
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -4318,7 +4250,6 @@ mod tests {
         );
         assert_eq!(error_replies(&fx), vec![(test_req(75), Code::Busy)]);
 
-        // OpeningRoute -> rollback persist -> RollingBackRoute expiry
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -4552,7 +4483,6 @@ mod tests {
         assert!(core.snapshot().running.mic.is_none());
         assert!(core.snapshot().running.playback.is_none());
 
-        // ApplyingRoute parked playback plus Release replies Busy to both.
         let (mut core, conn, _) = test_core(true);
         wire(
             &mut core,
@@ -4632,8 +4562,6 @@ mod tests {
         );
         assert_eq!(core.snapshot().running.playback, None);
 
-        // Restart then timeout sweep: old running epoch is stopped and
-        // Status is pushed.
         start_playback_running(&mut core, conn, 32, Epoch::new(3).expect("epoch"));
         wire(
             &mut core,
@@ -4793,7 +4721,6 @@ mod tests {
         );
         assert_eq!(core.snapshot().running.mic, Some(epoch));
 
-        // Also while StartingStream with worker_op == op.
         let (mut core, conn, _) = test_core(true);
         let fx = wire(
             &mut core,
@@ -5120,7 +5047,6 @@ mod tests {
         assert_eq!(core.snapshot().voice, voice);
         assert_eq!(core.snapshot().revision, Revision(1));
 
-        // Aborting an in-place persist does not retire the live worker.
         let fx = wire(
             &mut core,
             conn,
@@ -5345,8 +5271,6 @@ mod tests {
             Some(VoiceRuntime::Off)
         );
 
-        // StartingWorker has a matching mic_worker, but no stream yet:
-        // Active must still be rejected until StartingStream/Running.
         let fx = wire(
             &mut core,
             conn,
@@ -5390,7 +5314,6 @@ mod tests {
     fn mic_teardown_paths_push_routes_when_voice_runtime_resets_to_off() {
         let epoch = Epoch::new(1).expect("epoch");
 
-        // stop_stream(Mic)
         let (mut core, conn, session_op) = test_core(true);
         let worker = start_mic_running(&mut core, conn, 90, epoch);
         core.handle(
@@ -5412,7 +5335,6 @@ mod tests {
         );
         assert!(routes_push_voice_runtime(&fx, VoiceRuntime::Off));
 
-        // sweep mic timeout (StartingStream)
         let (mut core, conn, session_op) = test_core(true);
         let fx = wire(
             &mut core,
@@ -5451,7 +5373,6 @@ mod tests {
         );
         assert!(routes_push_voice_runtime(&fx, VoiceRuntime::Off));
 
-        // mic_worker_failed (active worker)
         let (mut core, conn, session_op) = test_core(true);
         let worker = start_mic_running(&mut core, conn, 93, epoch);
         core.handle(
@@ -5470,7 +5391,6 @@ mod tests {
         );
         assert!(routes_push_voice_runtime(&fx, VoiceRuntime::Off));
 
-        // mic_worker_ready (Action::Aborted via epoch conflict)
         let (mut core, conn, session_op) = test_core(true);
         let worker = start_mic_running(&mut core, conn, 94, epoch);
         core.handle(
@@ -5513,7 +5433,6 @@ mod tests {
         );
         assert!(routes_push_voice_runtime(&fx, VoiceRuntime::Off));
 
-        // mic_stream_started (Outcome::Failed)
         let (mut core, conn, session_op) = test_core(true);
         let fx = wire(
             &mut core,

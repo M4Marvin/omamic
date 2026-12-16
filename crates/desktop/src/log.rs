@@ -68,7 +68,6 @@ pub fn write(level: Level, line: Arguments) {
     if level == Level::Debug && !sink.debug {
         return;
     }
-    // A closed or broken stderr pipe must never panic a daemon thread.
     if sink.journal {
         let _ = writeln!(std::io::stderr(), "<{}>{line}", level as u8);
     } else if sink.timed {
@@ -81,8 +80,6 @@ pub fn write(level: Level, line: Arguments) {
     }
 }
 
-/// `seconds` since the Unix epoch as an ISO 8601 UTC time, using Howard
-/// Hinnant's days-to-civil algorithm.
 fn utc(seconds: u64) -> String {
     let days = (seconds / 86_400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
@@ -116,10 +113,13 @@ macro_rules! warning {
 macro_rules! info {
     ($($line:tt)*) => { $crate::log::write($crate::log::Level::Info, format_args!($($line)*)) };
 }
+#[cfg(target_os = "linux")]
 macro_rules! debug {
     ($($line:tt)*) => { $crate::log::write($crate::log::Level::Debug, format_args!($($line)*)) };
 }
-pub(crate) use {debug, error, info, warning};
+#[cfg(target_os = "linux")]
+pub(crate) use debug;
+pub(crate) use {error, info, warning};
 
 #[cfg(test)]
 mod tests {

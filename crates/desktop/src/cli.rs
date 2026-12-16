@@ -19,7 +19,6 @@ pub enum Command {
     Forget(String),
     ForgetAll,
     Run {
-        tone: bool,
         route: Option<Route>,
         trusted: Option<bool>,
     },
@@ -40,10 +39,6 @@ pub fn parse(args: Vec<String>) -> Result<Command, &'static str> {
     let mut args = args.into_iter();
     let mut route = None;
     let mut trusted = None;
-    #[cfg(feature = "test-tone")]
-    let mut tone = false;
-    #[cfg(not(feature = "test-tone"))]
-    let tone = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mirror" if route.is_none() => {
@@ -58,16 +53,10 @@ pub fn parse(args: Vec<String>) -> Result<Command, &'static str> {
             "--trusted" if trusted.is_none() => trusted = Some(true),
             "--untrusted" if trusted.is_none() => trusted = Some(false),
             "--first-run" => {}
-            #[cfg(feature = "test-tone")]
-            "--test-tone" if !tone => tone = true,
             _ => return Err("unknown or conflicting agent argument; see --help"),
         }
     }
-    Ok(Command::Run {
-        tone,
-        route,
-        trusted,
-    })
+    Ok(Command::Run { route, trusted })
 }
 
 #[cfg(test)]
@@ -84,7 +73,6 @@ mod tests {
         assert!(matches!(
             parse(vec![]),
             Ok(Command::Run {
-                tone: false,
                 route: None,
                 trusted: None
             })
@@ -103,14 +91,7 @@ mod tests {
                 ..
             }) if name == "studio-headphones"
         ));
-        if cfg!(feature = "test-tone") {
-            assert!(matches!(
-                parse_args("--test-tone"),
-                Ok(Command::Run { tone: true, .. })
-            ));
-        } else {
-            assert!(parse_args("--test-tone").is_err());
-        }
+        assert!(parse_args("--test-tone").is_err());
     }
 
     #[test]

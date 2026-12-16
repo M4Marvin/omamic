@@ -5,7 +5,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-/// A state directory with saved phones and no daemon running.
 struct Saved {
     directory: PathBuf,
 }
@@ -17,21 +16,32 @@ impl Saved {
         fs::create_dir_all(&state).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let desktop = rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
-        let phones: Vec<_> = phones
+        let trusted: Vec<_> = phones
             .iter()
             .map(|name| {
                 let phone =
                     rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
-                serde_json::json!({"certificate": phone.cert.der().to_vec(), "name": name})
+                omamic_state::trust::SavedPeer::new(
+                    omamic_state::types::CertDer::new(phone.cert.der().to_vec()).unwrap(),
+                    omamic_state::types::DisplayName::new(*name).unwrap(),
+                    omamic_state::types::UnixSecs(1000),
+                )
             })
             .collect();
-        let identity = serde_json::json!({"registry_version": 1,
+        let identity = serde_json::json!({
             "certificate": desktop.cert.der().to_vec(),
             "private_key": desktop.signing_key.serialize_der(),
-            "bind": "127.0.0.1:0", "trust": {"phones": phones}});
+            "bind": "127.0.0.1:0",
+        });
         let path = state.join("identity.json");
         fs::write(&path, identity.to_string()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let trust = omamic_state::trust::TrustStore::from_persisted(trusted).unwrap();
+        fs::write(
+            state.join("trust.json"),
+            serde_json::to_vec(&trust).unwrap(),
+        )
+        .unwrap();
         Self { directory }
     }
 

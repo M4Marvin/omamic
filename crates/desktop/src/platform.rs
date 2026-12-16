@@ -13,8 +13,6 @@ pub fn directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "User state directory unavailable"))
 }
 
-/// An empty or relative override (an unset shell variable exported as "")
-/// would otherwise drop state into the working directory.
 fn usable(path: std::ffi::OsString) -> Option<PathBuf> {
     let path = PathBuf::from(path);
     path.is_absolute().then_some(path)
@@ -29,8 +27,6 @@ fn state_home(
         .or_else(|| home.and_then(usable).map(|home| home.join(".local/state")))
 }
 
-/// Raises the calling thread above ordinary desktop work. It refills audio
-/// rings every few milliseconds, and a refusal only keeps the default priority.
 #[cfg(target_os = "linux")]
 pub async fn raise_thread_priority() {
     const NICE: i32 = -11;
@@ -62,7 +58,6 @@ pub async fn raise_thread_priority() {
 pub async fn raise_thread_priority() {
     pro_audio_thread();
 }
-/// Registers the calling thread with the Multimedia Class Scheduler.
 #[cfg(windows)]
 pub fn pro_audio_thread() {
     use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
@@ -78,7 +73,6 @@ pub fn pro_audio_thread() {
         );
     }
 }
-/// Bound allocations even if a file grows between metadata validation and read.
 pub fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     use io::Read;
     let mut bytes = Vec::new();

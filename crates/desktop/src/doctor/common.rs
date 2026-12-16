@@ -1,5 +1,3 @@
-/// One line of the verdict. A fix is printed under any non-passing check so
-/// the person reading it knows what to do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub label: &'static str,
@@ -45,16 +43,6 @@ impl Check {
 
     pub fn failed(&self) -> bool {
         matches!(self.verdict, Verdict::Fail)
-    }
-
-    /// The worst verdict wins when several firewalls are active at once.
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn rank(&self) -> u8 {
-        match self.verdict {
-            Verdict::Pass => 0,
-            Verdict::Warn => 1,
-            Verdict::Fail => 2,
-        }
     }
 
     pub fn models() -> Self {

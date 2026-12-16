@@ -1,8 +1,3 @@
-//! Desktop binary startup and the live coordinator runtime: binds the
-//! QUIC v3 endpoint, loads identity/settings/trust through DesktopStore,
-//! spawns the coordinator with a LiveCoordinatorRuntime that owns the
-//! session audio rig by value, the media pump, voice workers, capture
-//! routing, human approvals, discovery, and power-resume recovery.
 use crate::approval::{Answer, Request as ApprovalRequest};
 use crate::coordinator::{CoordinatorInput, CoordinatorRuntime};
 use crate::identity::Identity;
@@ -110,9 +105,6 @@ pub enum ActiveAdmit {
     Apply,
 }
 
-/// Stateful dequeue admission for Active capture commands: cancelled
-/// commands skip silently, stale sequence numbers are rejected, and only
-/// fresh strictly newer commands advance the high-water mark.
 #[derive(Debug, Default)]
 pub struct ActiveSequencer {
     last_seq: u64,
@@ -135,8 +127,6 @@ impl ActiveSequencer {
     }
 }
 
-/// True only while a route open may still deliver its new capture:
-/// cancellation or a dropped caller keeps the backend's old capture.
 pub fn route_reply_open(
     ticket: &CommandTicket,
     reply: &oneshot::Sender<Option<CaptureRoute>>,
@@ -150,9 +140,6 @@ pub type CaptureCommand = (
     tokio::sync::OwnedSemaphorePermit,
 );
 
-/// Lock-free startup input from an audio backend: the session rig moves
-/// by value through MediaPump sessions, and the remaining fields are
-/// immutable configuration or shared atomic/watch state.
 pub struct AudioHardware {
     pub rig: SessionAudioRig,
     pub mic_available: Arc<AtomicBool>,
@@ -167,7 +154,6 @@ pub struct AudioHardware {
     pub ui: Arc<UiState>,
 }
 
-/// The right to serve phones, which one omamic holds for its whole life.
 pub struct Claim {
     _lock: fs::File,
     dir: PathBuf,
@@ -183,8 +169,6 @@ impl Claim {
     }
 }
 
-/// Taken before touching the sound server, whose leftovers from an earlier
-/// omamic are removed on start.
 pub fn claim() -> Result<Claim> {
     let directory = crate::identity::directory()?;
     fs::create_dir_all(&directory)?;
@@ -195,10 +179,6 @@ pub fn claim() -> Result<Claim> {
     })
 }
 
-/// Saved startup settings through DesktopStore (v3 with v2 migration and
-/// corrupt-file quarantine), so backends never import the legacy
-/// settings module. Called once per backend serve and moved into
-/// AudioHardware so server startup never reloads disk.
 pub fn load_startup_settings(claim: &Claim) -> LoadedSettings {
     let store = DesktopStore::open(claim.dir().to_path_buf());
     let settings = store.load_settings();
@@ -211,7 +191,6 @@ pub fn load_startup_settings(claim: &Claim) -> LoadedSettings {
     }
 }
 
-/// The saved label names only the saved route.
 pub fn saved_label(
     saved: &omamic_state::types::PersistedSettings,
     route: &StateRoute,
@@ -281,7 +260,6 @@ pub struct Network {
 }
 
 impl Network {
-    /// Stops the engine and returns why it ended, if it failed first.
     pub fn finish(mut self) -> Result<()> {
         self.backend_closed.store(true, Ordering::Release);
         if let Some(stop) = self.stop.take() {
@@ -307,8 +285,6 @@ impl Drop for Network {
     }
 }
 
-/// Calls failed unless the engine exits successfully. The drop guard also
-/// runs while a panic unwinds out of Runtime::block_on.
 struct FailureCallback<F: FnOnce(String)> {
     callback: Option<F>,
 }
@@ -607,8 +583,6 @@ impl ActiveControl {
         }
     }
 
-    /// Enqueue Active only if playback generation still matches;
-    /// seq allocation and send happen atomically under ActiveGate.
     async fn enqueue_active_if_gen(
         &self,
         expected_gen: u64,
@@ -687,9 +661,6 @@ struct RouteInstall {
 impl RouteInstall {
     fn install(&self, capture: CaptureRoute) -> bool {
         let resolved = capture.resolved.clone();
-        // One pump-lock acquisition decides the install target (rig
-        // checked while holding it): no check-then-lock race against
-        // release/attach.
         let installed = {
             let slot = lock(&self.pump);
             match &*slot {
@@ -707,8 +678,6 @@ impl RouteInstall {
             }
         };
         if installed {
-            // Publish only after the route is actually installed, so a
-            // failed open never corrupts the outputs watcher.
             *lock(&self.resolved_watch) = Some(resolved);
             let next = self.resolved_tx.borrow().saturating_add(1);
             let _ = self.resolved_tx.send(next);
@@ -730,9 +699,6 @@ impl RouteInstall {
     }
 }
 
-/// The live CoordinatorRuntime: owns the idle rig, the active pump,
-/// prepared workers, approval prompts, and the backend command channel.
-/// Every Mutex guard is dropped before any await.
 #[derive(Default)]
 struct WorkerRegistry {
     session_epoch: u64,
@@ -898,78 +864,57 @@ async fn release_inner(
 ) {
     reset_worker_registry(&parts.workers);
     deactivate_if_gen(&parts.control, release_playback_gen).await;
-    let mut rig = None;
     let taken_pump = lock(&parts.pump).take();
     let had_pump = taken_pump.is_some();
     if let Some(mut pump) = taken_pump {
         if *force_rx.borrow() || *shutting_down_rx.borrow() {
             pump.abort();
-            let returned = lock(&parts.rig_return_rx).take();
-            if let Some(mut rx) = returned {
-                rig = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                    .await
-                    .ok()
-                    .flatten();
-            }
         } else {
             let abort = pump.abort_handle();
-            let forced_now = {
-                let shutdown = tokio::time::timeout(Duration::from_secs(2), pump.shutdown());
-                tokio::pin!(shutdown);
-                let forced = async {
-                    loop {
-                        if *force_rx.borrow() || *shutting_down_rx.borrow() {
-                            return true;
-                        }
-                        tokio::select! {
-                            changed = force_rx.changed() => {
-                                if changed.is_err() {
-                                    std::future::pending::<()>().await;
-                                }
-                            }
-                            changed = shutting_down_rx.changed() => {
-                                if changed.is_err() {
-                                    std::future::pending::<()>().await;
-                                }
+            let shutdown = tokio::time::timeout(Duration::from_secs(2), pump.shutdown());
+            tokio::pin!(shutdown);
+            let forced = async {
+                loop {
+                    if *force_rx.borrow() || *shutting_down_rx.borrow() {
+                        return;
+                    }
+                    tokio::select! {
+                        changed = force_rx.changed() => {
+                            if changed.is_err() {
+                                std::future::pending::<()>().await;
                             }
                         }
-                    }
-                };
-                tokio::pin!(forced);
-                tokio::select! {
-                    biased;
-                    result = &mut shutdown => {
-                        rig = result.ok().flatten();
-                        false
-                    }
-                    is_forced = &mut forced => {
-                        if is_forced && let Some(abort) = &abort {
-                            abort.abort();
+                        changed = shutting_down_rx.changed() => {
+                            if changed.is_err() {
+                                std::future::pending::<()>().await;
+                            }
                         }
-                        is_forced
                     }
                 }
             };
-            // A force reset mid-shutdown aborts the pump task immediately; the
-            // aborted task's Drop guard returns the rig through the return slot.
-            if forced_now || rig.is_none() {
-                // Shutdown timed out, was forced, or the pump task died before
-                // its ack: its Drop guard (or the ack-failure forward)
-                // returns the rig through the return channel instead.
-                let returned = lock(&parts.rig_return_rx).take();
-                if let Some(mut rx) = returned {
-                    rig = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                        .await
-                        .ok()
-                        .flatten();
+            tokio::pin!(forced);
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {}
+                _ = &mut forced => {
+                    if let Some(abort) = &abort {
+                        abort.abort();
+                    }
                 }
             }
         }
     }
+    let mut rig = None;
+    if had_pump {
+        let returned = lock(&parts.rig_return_rx).take();
+        if let Some(mut rx) = returned {
+            rig = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten();
+        }
+    }
     if let Some(rig) = rig {
-        // The rig is back in its idle slot BEFORE the release event:
-        // DesktopCore may grant the next session only after this, and
-        // that grant must find the rig waiting.
         let mut slot = lock(&parts.rig);
         if slot.is_some() {
             warning!("session rig returned while another rig is idle; dropping the extra rig");
@@ -985,9 +930,6 @@ async fn release_inner(
         {
             *active = None;
         }
-        // Rig lost: never tell the core the hardware is released (the
-        // next grant would run pump-less). Trip the fatal path so the
-        // backend restarts the engine cleanly instead.
         warning!("media pump release for {session_op:?} lost the session rig; restarting engine");
         parts.trip_fatal();
         return;
@@ -1168,8 +1110,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         voice: omamic_state::types::VoiceSettings,
         epoch: Epoch,
     ) {
-        // Install only: DesktopCore starts the mic stream itself via
-        // StartMicStream once this worker reports MicWorkerReady.
         LiveCoordinatorRuntime::spawn_voice_worker(self, tx, op, voice, epoch);
     }
 
@@ -1200,8 +1140,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         let my_gen = control.bump_mic_gen();
         let (reply_tx, reply_rx) = oneshot::channel();
         let tx = tx.clone();
-        // Enqueue synchronously on the coordinator thread so StartMic
-        // stays FIFO with subsequent pump commands.
         if !MediaPumpHandle::start_mic(
             &my_pump_tx,
             my_gen,
@@ -1277,8 +1215,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
             return;
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        // Enqueue synchronously on the coordinator thread so StartPlayback
-        // stays FIFO with subsequent pump commands.
         if my_pump_tx
             .send(MediaPumpCmd::StartPlayback {
                 r#gen: my_gen,
@@ -1438,9 +1374,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     }
 
     fn retire_voice_worker(&self, op: OpId) {
-        // Never stop the mic stream here: DesktopCore owns stream
-        // start/stop (StopMicStream arrives separately). Retiring is
-        // op-aware so a stale retire cannot touch a newer worker.
         let removed = {
             let mut registry = lock(&self.workers);
             registry.in_flight.remove(&op);
@@ -1516,9 +1449,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
                 }
                 RouteCommandOutcome::Replied { capture: None, .. } => Err(Code::RouteConflict),
                 RouteCommandOutcome::TimedOut => {
-                    // The backend may have raced and committed the new
-                    // route right as we timed out: restore the previous only
-                    // if this generation still owns the backend route.
                     if control.current_route_gen() == my_route_gen {
                         install
                             .restore_route_if_gen(&control, my_route_gen, prev)
@@ -1675,9 +1605,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     }
 
     fn cancel_human_approval(&self, op: OpId) {
-        // Dropping the sender completes the abandoned future, which
-        // withdraws the prompt; the task then reports Declined, which the
-        // core ignores for the already-cancelled op.
         let _ = lock(&self.approvals).remove(&op);
     }
 
@@ -1727,8 +1654,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     }
 }
 
-/// Starts the engine that serves phones; failed asks the audio loop to
-/// stop if the engine ends with an error.
 pub fn start(
     claim: &Claim,
     hardware: AudioHardware,
@@ -1783,8 +1708,6 @@ fn project_pairing_uri(
             .map(|uri| uri.format());
             ui.set_pairing_info(uri, Some(endpoint));
         }
-        // Never project a tokenless URI: a displayed QR without the
-        // bound token would be dead on arrival.
         None => ui.set_pairing_info(None, Some(endpoint)),
     }
 }
@@ -1832,8 +1755,6 @@ async fn resolved_changed(
         None => std::future::pending().await,
     };
     if result.is_err() {
-        // Never spin on a closed resolved watch: wait for a fresh one
-        // signalled by open_route through resolved_signal.
         *watch = None;
     }
     result
@@ -1956,17 +1877,10 @@ async fn listen(
     let outputs_task = tokio::spawn({
         let mut outputs = hardware.outputs;
         let watcher_runtime = runtime.clone();
-        // The resolved-output watch lives on the rig capture route;
-        // cloning its receiver here lets this task publish the output
-        // a Mirror route currently follows, not only the inventory.
         let mut resolved_watch = watcher_runtime.resolved_watch();
         let mut resolved_signal = watcher_runtime.resolved_tx.subscribe();
         let handle = coordinator_handle.clone();
         async move {
-            // Outputs may have been enumerated before this receiver was
-            // created (the graph watch only fires on later changes), so
-            // publish one inventory up front, then follow changes. The
-            // resolved output rides along on every publish.
             let mut endpoints =
                 EndpointList::new(Vec::new()).expect("empty endpoint list is valid");
             let mut first = true;
@@ -2044,8 +1958,6 @@ async fn listen(
                 if changed.is_err() {
                     break Err("power-resume watcher closed".into());
                 }
-                // Always refresh the pairing URI, even if the rebind
-                // below turns out unnecessary or fails.
                 let preserved = ui.pairing_uri();
                 let current_port = endpoint
                     .local_addr()
@@ -2059,10 +1971,6 @@ async fn listen(
                     current_port,
                     preserved.as_deref(),
                 );
-                // Prefer a fresh bind beside the live endpoint; if the
-                // old socket still holds the port (the common case: no
-                // SO_REUSEADDR), retire it first, then bind. Existing
-                // connections are already presumed dead after suspend.
                 match transport::server_endpoint_v3(server_config.clone(), identity.bind) {
                     Ok(fresh) => {
                         let old = std::mem::replace(&mut endpoint, fresh);
@@ -2153,8 +2061,10 @@ async fn listen(
     }
     devices_task.abort();
     #[cfg(target_os = "linux")]
-    logind_task.abort();
-    let _ = logind_task.await;
+    {
+        logind_task.abort();
+        let _ = logind_task.await;
+    }
     outputs_task.abort();
     mic_task.abort();
     endpoint.close(close::ENDED, b"shutdown");
@@ -2282,11 +2192,9 @@ mod tests {
         let dir = scratch(name);
         let (desktop_cert, desktop_key) = generated_identity();
         let identity = Identity {
-            registry_version: 1,
             certificate: desktop_cert.clone(),
             private_key: desktop_key,
             bind: "127.0.0.1:0".parse().expect("bind"),
-            trust: omamic_core::session::Trust::default(),
         };
         crate::identity::save(&dir.join("identity.json"), &identity).expect("seed identity");
         let claim = Claim {
@@ -2578,7 +2486,6 @@ mod tests {
         )
         .await;
         phone.pair([7u8; 16], "Test Phone").await;
-        // Trust reached disk through DesktopStore (public surface).
         let stored = DesktopStore::open(server.dir.clone())
             .load_trust()
             .expect("trust loads after pairing");
@@ -2664,7 +2571,6 @@ mod tests {
         let mut phone_b =
             TestPhone::connect(addr, &server.desktop_cert.clone(), cert_b, key_b).await;
         phone_b.pair([2u8; 16], "Phone B").await;
-        // Concurrent control plane answers while A streams.
         let record = phone_b.call(ClientMessage::GetState {}).await;
         match &record {
             ServerRecord::Reply {
@@ -2701,7 +2607,6 @@ mod tests {
             } => assert!(ownership.owned_by_self(), "B took over: {record:?}"),
             other => panic!("expected Ownership for B, got {other:?}"),
         }
-        // A is deposed with Moved.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if phone_a.close_code() == Some(0x20) {
@@ -3050,11 +2955,7 @@ mod tests {
             }
             _other => panic!("expected RouteOpened Ok"),
         }
-        // apply_route forbids active playback, so opening a route must
-        // never re-activate capture behind the core's back.
         assert_eq!(lock(&log).as_slice(), &[true]);
-        // The pump owns the rig while attached; route installation
-        // succeeded on the pump, proven by RouteOpened.
         assert!(lock(&runtime.rig).is_none());
 
         runtime.stop_playback_stream();
@@ -3319,8 +3220,6 @@ mod tests {
 
         let op = OpId(2);
         runtime.start_playback_stream(&tx, op, Epoch::new(1).expect("epoch"));
-        // Stop synchronously before the delayed start task gets a chance
-        // to enqueue Active(true).
         runtime.stop_playback_stream();
 
         let event = rx.recv().await.expect("coordinator event");
@@ -3333,8 +3232,6 @@ mod tests {
         }
         let active = active_rx.recv().await.expect("active notification");
         assert!(!active, "stop must enqueue Active(false)");
-        // Backend drain barrier: the FIFO command channel guarantees every
-        // Active command enqueued before this Inventory has been processed.
         let barrier = runtime.active_control().inventory_command().await;
         assert!(matches!(barrier, CommandOutcome::Replied(Ok(_))));
         assert_eq!(
@@ -3741,7 +3638,6 @@ mod tests {
         let runtime = test_runtime(commands, Some(test_rig(reset)));
         let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
 
-        // Session A opens route A; backend holds the Route A reply.
         let route_a_op = OpId(10);
         runtime.open_route(
             &tx,
@@ -3758,7 +3654,6 @@ mod tests {
             }]
         );
 
-        // Session A releases while its route open is still in flight.
         let session_a = OpId(11);
         runtime.release_session_hardware(&tx, session_a, false);
         runtime.await_in_flight_release().await;
@@ -3769,7 +3664,6 @@ mod tests {
             _other => panic!("expected AudioHardwareReleased for session A"),
         }
 
-        // Session B attaches a fresh pump and opens route B successfully.
         let control = runtime.active_control();
         control.bump_generations();
         let _ = control.bump_route_gen();
@@ -3813,7 +3707,6 @@ mod tests {
             }
         );
 
-        // A's held route command reaches its 3 s deadline after B committed.
         let routes_before_stale_timeout = lock(&routes).clone();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(4)).await;
@@ -3932,8 +3825,6 @@ mod tests {
             (commands, route_rx)
         };
 
-        // Part A (P2-4a): a clean release restore supersedes an open
-        // route even before its reply arrives; the stale task stays quiet.
         {
             let (commands, mut route_rx) = make_commands();
             let reset = Arc::new(TestAtomicBool::new(false));
@@ -3998,9 +3889,6 @@ mod tests {
             );
         }
 
-        // Part B (P2-4b): playback start supersedes route A while the
-        // session is still attached; its sequence stays unconfirmed until
-        // a clean newer route installs.
         {
             let (commands, mut route_rx) = make_commands();
             let reset = Arc::new(TestAtomicBool::new(false));

@@ -1,12 +1,3 @@
-//! Single-owner desktop coordinator: one actor owns DesktopCore and is
-//! the only task that mutates it. Every slow effect (disk, audio hardware,
-//! worker spawn/retire, human approval) runs in a spawned task owned by
-//! the CoordinatorRuntime implementation and reports completion back
-//! through the coordinator input channel, so the event loop never blocks
-//! on I/O. Per-connection QUIC tasks feed WireIn events in and drain the
-//! bounded outbound channel; an RAII guard reports disconnects even on
-//! panic, and a stalled peer times out its own writes without stalling
-//! the coordinator or any other phone.
 use crate::log::warning;
 use crate::persistence::PersistenceHandle;
 use crate::ui_state::{PowerEvent, UiCommand, UiState};
@@ -31,9 +22,6 @@ use tokio::task::JoinHandle;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QR_TTL_MS: u64 = 300_000;
 
-/// Everything that can wake the coordinator event loop besides UI commands
-/// and the deadline timer. Slow completions (disk, worker, approval)
-/// arrive here as Desktop events.
 pub enum CoordinatorInput {
     Desktop(DesktopEvent),
     NewConnection {
@@ -64,13 +52,7 @@ pub enum CoordinatorInput {
     ListTrusted(oneshot::Sender<Vec<SavedPeer>>),
 }
 
-/// The hardware/worker boundary. Every DesktopEffect with a slow or
-/// blocking completion is routed to exactly one of these methods (Send and
-/// CloseConnection are handled inside the coordinator); implementations
-/// must never block the caller and must report completion by sending the
-/// documented DesktopEvent on `tx`.
 pub trait CoordinatorRuntime: Send + Sync {
-    /// Spawn the mic voice worker; send MicWorkerReady/MicWorkerFailed.
     fn spawn_voice_worker(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
@@ -78,8 +60,6 @@ pub trait CoordinatorRuntime: Send + Sync {
         voice: VoiceSettings,
         epoch: Epoch,
     );
-    /// DesktopCore moved the mic to StartingStream with this op: start
-    /// the pump mic receiver and report MicStreamStarted for the same op.
     fn start_mic_stream(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
@@ -87,38 +67,24 @@ pub trait CoordinatorRuntime: Send + Sync {
         worker_op: OpId,
         epoch: Epoch,
     );
-    /// DesktopCore transitioned the mic out of Running: stop the pump
-    /// mic receiver.
     fn stop_mic_stream(&self);
-    /// DesktopCore moved playback to Starting with this op: start the
-    /// pump playback encoder and report PlaybackStreamStarted for the same op.
     fn start_playback_stream(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         epoch: Epoch,
     );
-    /// DesktopCore transitioned playback out of Running: stop the pump
-    /// playback encoder.
     fn stop_playback_stream(&self);
-    /// Prepare a replacement worker for a pending voice change; send
-    /// MicWorkerReady/MicWorkerFailed for the same op.
     fn prepare_voice_worker(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         voice: VoiceSettings,
     );
-    /// Reconfigure the live voice worker in place without swapping it.
     fn configure_voice_worker(&self, op: OpId, voice: VoiceSettings);
-    /// Detach-drop the worker without joining it on this thread.
     fn retire_voice_worker(&self, op: OpId);
-    /// Swap the prepared worker into the live mic chain.
     fn swap_voice_worker(&self, op: OpId);
-    /// Open the output route; send RouteOpened.
     fn open_route(&self, tx: &mpsc::UnboundedSender<CoordinatorInput>, op: OpId, route: Route);
-    /// Attach the per-session media pump; called only when DesktopCore
-    /// transitions the lease to Owned for this session.
     fn attach_session_hardware(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
@@ -126,15 +92,12 @@ pub trait CoordinatorRuntime: Send + Sync {
         session_op: OpId,
         quinn_conn: quinn::Connection,
     );
-    /// Stop the per-session media pump (flushing the virtual mic ring so
-    /// no stale samples leak), then send AudioHardwareReleased.
     fn release_session_hardware(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         session_op: OpId,
         force: bool,
     );
-    /// Ask the person; send HumanApproved/HumanDeclined for the op.
     fn request_human_approval(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
@@ -143,10 +106,6 @@ pub trait CoordinatorRuntime: Send + Sync {
         name: DisplayName,
         replaces: Option<(String, u64)>,
     );
-    /// request_human_approval with the requesting peer's real socket
-    /// address, so prompts can show the phone's IP. Runtimes that can
-    /// display an address override this; the default keeps the plain
-    /// prompt (used only by test runtimes with no display).
     fn request_human_approval_from(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
@@ -160,14 +119,11 @@ pub trait CoordinatorRuntime: Send + Sync {
         self.request_human_approval(tx, op, code, name, replaces);
     }
     fn cancel_human_approval(&self, op: OpId);
-    /// Force-reset the audio hardware after a lost release ack; must also
-    /// complete the release by sending AudioHardwareReleased.
     fn force_reset_audio_hardware(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         session_op: OpId,
     );
-    /// Fresh pairing nonce entropy. The all-zero nonce is rejected.
     fn generate_nonce(&self) -> Result<[u8; 32], String> {
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
@@ -176,21 +132,12 @@ pub trait CoordinatorRuntime: Send + Sync {
         }
         Ok(nonce)
     }
-    /// Re-advertise discovery (QR changed or the machine woke).
     fn refresh_discovery(&self, pairing_uri: Option<String>);
-    /// The machine woke: rebind network listeners, restart discovery,
-    /// and resume audio hardware through this one path.
     fn on_power_resume(&self);
-    /// Resolves once any in-flight hardware release task has finished,
-    /// or immediately when no release is running. Bounded by the caller
-    /// during teardown so a wedged release can never hang shutdown.
     fn await_in_flight_release(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-    /// Escalates any in-flight release to forced shutdown mode and aborts
-    /// pending dirty-route restore work.
     fn escalate_in_flight_release_for_shutdown(&self);
 }
 
-/// Cloneable handle to the coordinator actor.
 #[derive(Clone)]
 pub struct CoordinatorHandle {
     input_tx: mpsc::UnboundedSender<CoordinatorInput>,
@@ -213,8 +160,6 @@ impl CoordinatorHandle {
             .map_err(|_| "coordinator dropped the reply".to_string())
     }
 
-    /// Forget the trusted phone matching a name or fingerprint (prefix ok).
-    /// Err when no phone matches or the name/query is ambiguous.
     pub async fn forget_peer(&self, query: &str) -> Result<String, String> {
         let (reply, rx) = oneshot::channel();
         self.input_tx
@@ -255,16 +200,11 @@ impl CoordinatorHandle {
             .is_ok()
     }
 
-    /// Graceful teardown: the loop stops accepting, releases active
-    /// session hardware, flushes persistence, and closes every QUIC
-    /// connection with CloseCode::Ended.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
 }
 
-/// Spawns the coordinator. `make_persistence` receives the coordinator
-/// input sender so the persistence actor can report completions back in.
 pub fn spawn(
     config: DesktopConfig,
     trust: TrustStore,
@@ -311,10 +251,7 @@ pub fn spawn(
 struct ConnHandle {
     quinn: quinn::Connection,
     remote_addr: std::net::SocketAddr,
-    /// Dropping `out_tx` signals a graceful `CloseCode::Ended` close after
-    /// draining every already-queued record.
     out_tx: mpsc::Sender<ServerRecord>,
-    /// High-priority preemptive close (`Forgotten`, `Storage`, `Moved`, `Failed`).
     preempt_tx: Option<oneshot::Sender<CloseCode>>,
     task: JoinHandle<()>,
 }
@@ -409,8 +346,6 @@ impl State {
                         None => false,
                     };
                     if stalled {
-                        // Stalled/full outbound queue: close this one
-                        // phone rather than blocking the coordinator.
                         warning!("outbound queue full for conn {}; closing it", conn.0);
                         if let Some(mut handle) = self.connections.remove(&conn) {
                             if let Some(preempt) = handle.preempt_tx.take() {
@@ -426,13 +361,9 @@ impl State {
                 DesktopEffect::CloseConnection { conn, code } => {
                     if let Some(mut handle) = self.connections.remove(&conn) {
                         if code == CloseCode::Ended {
-                            // Graceful close: drop out_tx so run_connection
-                            // drains every queued record before finishing.
                             drop(handle.out_tx);
                             let _ = handle.preempt_tx.take();
                         } else {
-                            // Preemptive close: bypass queued records and any
-                            // blocked write immediately.
                             if let Some(tx) = handle.preempt_tx.take() {
                                 let _ = tx.send(code);
                             }
@@ -456,9 +387,6 @@ impl State {
                             .find(|peer| peer.fingerprint() == fingerprint)
                             .map(|peer| (peer.name().to_string(), peer.last_seen().0))
                     });
-                    // The prompting connection is live by construction
-                    // (pairing aborts on disconnect); loopback is only
-                    // the unreachable fallback and never unspecified.
                     let remote_addr = self
                         .connections
                         .get(&conn)
@@ -592,8 +520,6 @@ impl State {
                     token: pair_token,
                     expires_at,
                 });
-                // Project the canonical v3 pairing URI (with token) for
-                // the shell to render as a QR code.
                 let endpoint = self.ui.pairing_endpoint();
                 let uri = endpoint
                     .as_deref()
@@ -761,9 +687,6 @@ impl State {
             self.runtime
                 .release_session_hardware(&self.input_tx, session_op, true);
         }
-        // A release effect may have already cleared active_session while
-        // its spawned task is still running; always wait for it (bounded)
-        // so the rig is reclaimed before the runtime exits.
         if tokio::time::timeout(
             Duration::from_secs(6),
             self.runtime.await_in_flight_release(),
@@ -813,11 +736,6 @@ async fn run(
                 match command {
                     Some(command) => state.handle_ui(command),
                     None => {
-                        // UiState dropped: park this branch forever by
-                        // replacing it with a pending receiver is not
-                        // possible, so keep the (closed) receiver; recv on
-                        // a closed channel returns None immediately and
-                        // would spin. Exit instead: no UI, no coordinator.
                         break;
                     }
                 }
@@ -837,8 +755,6 @@ async fn run(
     state.teardown().await;
 }
 
-/// Sends Disconnected when the connection task exits for any reason,
-/// including panic unwind.
 struct DisconnectGuard {
     tx: mpsc::UnboundedSender<CoordinatorInput>,
     conn: ConnId,
@@ -875,10 +791,6 @@ async fn run_connection(
         tx: tx.clone(),
         conn: conn_id,
     };
-    // Register with DesktopCore as soon as the peer certificate is known,
-    // before waiting for a stream or the first frame: an idle post-TLS
-    // peer then counts against MAX_CONNECTIONS from the start and the
-    // disconnect guard cleans it up on the handshake timeout below.
     let Ok(cert_bytes) = transport::peer_certificate(&conn) else {
         conn.close(CloseCode::Failed.wire_value().into(), b"identity");
         return;
@@ -892,12 +804,9 @@ async fn run_connection(
         cert,
         source,
     }));
-    // DesktopCore ignores this unless the certificate is trusted.
     let _ = tx.send(CoordinatorInput::Desktop(
         DesktopEvent::ConnectionAuthenticated { conn: conn_id },
     ));
-    // One total handshake budget: stream accept plus first frame must
-    // land within 5 s combined, not 5 s each.
     let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let Ok(Ok(streams)) = tokio::time::timeout_at(handshake_deadline, conn.accept_bi()).await
     else {
@@ -945,7 +854,6 @@ async fn run_connection(
             }
             record = out_rx.recv() => {
                 let Some(record) = record else {
-                    // Coordinator dropped out_tx for a graceful CloseCode::Ended.
                     let _ = control.send.finish();
                     let _ = tokio::time::timeout(
                         Duration::from_millis(250),
@@ -1025,8 +933,6 @@ pub(crate) mod test_support {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
-    // -- controllable fake runtime -------------------------------------
 
     pub(crate) struct Gate {
         open: tokio::sync::watch::Sender<bool>,
@@ -1317,8 +1223,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    // -- real QUIC harness ----------------------------------------------
-
     fn identity() -> (Vec<u8>, Vec<u8>) {
         let generated =
             rcgen::generate_simple_self_signed(vec!["omamic.local".to_string()]).expect("identity");
@@ -1605,8 +1509,6 @@ mod tests {
         assert_eq!(running.mic, Epoch::new(1), "A mic running");
     }
 
-    // -- tests ------------------------------------------------------------
-
     #[tokio::test]
     async fn s1_second_phone_control_plane_never_blocks_while_first_streams() {
         let (cert_a, key_a) = identity();
@@ -1623,7 +1525,6 @@ mod tests {
         let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
         acquire_and_start_a(&mut phone_a).await;
 
-        // While A streams, B's control plane answers immediately.
         let mut phone_b = TestPhone::connect(&harness, cert_b, key_b).await;
         let record = phone_b.call(ClientMessage::GetState {}).await;
         let _ = status_of(&record);
@@ -1646,7 +1547,6 @@ mod tests {
                 owner: DisplayName::new("Phone A").expect("name")
             }
         );
-        // CAS takeover with the observed generation succeeds.
         let record = phone_b
             .call(ClientMessage::Acquire {
                 expected_generation: Some(ownership.generation),
@@ -1673,11 +1573,7 @@ mod tests {
         )
         .await;
         let mut phone_a = TestPhone::connect(&harness, cert_a, key_a).await;
-        // A real phone opens with GetState (a bare open_bi sends no QUIC
-        // packet, so the server only sees the stream once it writes).
         let _ = phone_a.call(ClientMessage::GetState {}).await;
-        // Connect sequentially so B deterministically gets the higher
-        // connection id (accept tasks race otherwise).
         wait_until("first phone projected", || {
             harness.ui.connected_phone().as_deref() == Some("Phone A")
         })
@@ -1688,9 +1584,6 @@ mod tests {
             harness.ui.connected_phone().as_deref() == Some("Phone B")
         })
         .await;
-        // No wall-clock sleep: the UiState refresh callback is the
-        // deterministic signal that the coordinator projected A's
-        // disconnect (clear_connected_conn notifies refresh listeners).
         let refreshed = Arc::new(tokio::sync::Notify::new());
         let refreshes = Arc::new(AtomicU64::new(0));
         harness.ui.set_refresh_callback({
@@ -1751,13 +1644,7 @@ mod tests {
                 expected_generation: Some(generation),
             })
             .await;
-        // A is deposed immediately (Moved), but B's grant waits on the
-        // hardware release gate.
         phone_a.wait_closed(0x20).await;
-        // Deterministic gate, no negative sleep: the runtime records the
-        // hardware release for A being invoked, and an immediate poll
-        // proves B has not been granted yet (the grant waits on the
-        // closed release gate).
         wait_until("hardware release invoked for A", || {
             !runtime.snapshot().released.is_empty()
         })
@@ -1826,7 +1713,6 @@ mod tests {
         );
         harness.finish().await;
 
-        // A failed save must not advance the revision.
         let bad_dir = scratch("s4bad");
         let bad_path = bad_dir.join("missing").join("settings.json");
         let runtime2 = FakeRuntime::new(true, true);
@@ -1941,7 +1827,6 @@ mod tests {
             "forget queued"
         );
         phone_a.wait_closed(0x21).await;
-        // B now observes the lease free (poll through the handover).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let record = phone_b.call(ClientMessage::GetOwnership {}).await;
@@ -2005,9 +1890,6 @@ mod tests {
             runtime.clone(),
         )
         .await;
-        // More untrusted peers than MAX_CONNECTIONS (16): each must get
-        // Unauthorized, be closed cleanly, and free its slot so the next
-        // peer is answered rather than starved by leaked connections.
         for _ in 0..20 {
             let mut peer = TestPhone::connect(&harness, cert_bad.clone(), key_bad.clone()).await;
             let record = peer.call(ClientMessage::GetState {}).await;
@@ -2023,7 +1905,6 @@ mod tests {
             }
             peer.wait_closed(0).await;
         }
-        // A trusted phone still connects and acquires afterwards.
         let mut trusted_phone = TestPhone::connect(&harness, cert_trusted, key_trusted).await;
         let record = trusted_phone
             .call(ClientMessage::Acquire {
@@ -2261,8 +2142,6 @@ mod tests {
                 record: status_push(),
             }]);
         }
-        // One slot remains reserved for a terminal record; a normal record
-        // must not consume it and instead fails the stalled connection.
         state.dispatch(vec![DesktopEffect::Send {
             conn: conn_id,
             record: status_push(),

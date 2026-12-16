@@ -18,7 +18,6 @@ struct Sink {
     monitor: String,
 }
 
-/// Every sink except omamic's own, whose monitors carry the phone's audio.
 fn sinks(server: &Server) -> Result<Vec<Sink>> {
     server.wait(|context, answer| {
         let mut found = Vec::new();
@@ -55,8 +54,6 @@ pub fn outputs(server: &Server) -> Result<Vec<Endpoint>> {
 pub struct Capture {
     stream: Rc<RefCell<Stream>>,
     follows: bool,
-    /// Set while the default output is omamic's own microphone sink, which
-    /// would send the phone's voice back to its speaker.
     muted: Rc<Cell<bool>>,
     fault: Arc<AtomicBool>,
     gap: Arc<AtomicBool>,
@@ -197,7 +194,6 @@ impl Capture {
         Ok(consumer)
     }
 
-    /// Publishes the default output the server has moved this capture to.
     pub fn follow(&self, default: Option<String>) {
         if !self.follows {
             return;

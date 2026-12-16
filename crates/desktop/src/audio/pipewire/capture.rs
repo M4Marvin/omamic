@@ -24,9 +24,7 @@ const MAX_SINKS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureStreamPhase {
-    /// Newly created, never left Unconnected yet.
     Initial,
-    /// Reached Connecting, Paused, or Streaming at least once.
     Connected,
 }
 
@@ -39,7 +37,6 @@ pub(crate) enum CaptureStreamTransition {
     Error,
 }
 
-/// Returns `true` iff this state transition indicates an unexpected capture stream fault.
 pub(crate) fn classify_capture_state_change(
     phase: &mut CaptureStreamPhase,
     closing: bool,
@@ -60,7 +57,6 @@ pub(crate) fn classify_capture_state_change(
     }
 }
 
-/// omamic's own nodes carry the phone's audio, so capturing them echoes it.
 fn ours(name: &str) -> bool {
     name.starts_with("omamic.")
 }
@@ -75,8 +71,6 @@ enum Target {
     Sink(u32),
 }
 
-/// The capture the graph reports to: its output as it moves, and a fault
-/// when the sink it is pinned to goes away.
 struct Watched {
     target: Target,
     fault: Arc<AtomicBool>,
@@ -155,7 +149,6 @@ impl State {
 
 /// PipeWire's sinks and default output, kept current by registry events.
 pub struct Graph {
-    // The listener must be dropped before the registry it was registered on.
     _listener: pw::registry::Listener,
     _registry: pw::registry::RegistryRc,
     state: Rc<RefCell<State>>,
@@ -200,8 +193,6 @@ impl Graph {
                 }
             })
             .register();
-        // The first sync delivers the globals; the second, the default
-        // output that binding the metadata asked for.
         roundtrip(core, mainloop)?;
         roundtrip(core, mainloop)?;
         Ok(Self {
@@ -211,12 +202,10 @@ impl Graph {
         })
     }
 
-    /// Marked changed whenever an output appears or goes away.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.state.borrow().changed.subscribe()
     }
 
-    /// What a capture of `route` follows, and the output it starts on.
     fn target(&self, route: &Route) -> Result<(Target, Option<String>)> {
         let state = self.state.borrow();
         Ok(match route {
@@ -276,7 +265,6 @@ fn bind_default(
     Ok((listener, metadata))
 }
 
-/// Dispatches the loop until the server has answered everything sent so far.
 fn roundtrip(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> Result<()> {
     let seq = core.sync(0)?;
     let complete = Rc::new(std::cell::Cell::new(false));
@@ -290,7 +278,6 @@ fn roundtrip(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> R
         })
         .register();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    // Do not nest MainLoop::run/quit: quit would also stop the agent's loop.
     while !complete.get() {
         if std::time::Instant::now() >= deadline {
             return Err("PipeWire did not answer".into());
@@ -311,9 +298,6 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Installs the graph watch for this capture; call only after the
-    /// route reply has been accepted so a cancelled open never replaces
-    /// the active capture's watch.
     pub fn commit_watch(&mut self, graph: &Graph) {
         if let Some(watched) = self.pending_watch.take() {
             graph.state.borrow_mut().watched = Some(watched);

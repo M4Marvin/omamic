@@ -10,7 +10,8 @@ use windows::Win32::System::Com::{
 };
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 
 const MIC_CONSENT_SUBKEY: &str =
@@ -118,13 +119,10 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
             &mut bytes,
         )
     };
-    if sized != ERROR_SUCCESS || bytes == 0 || reg_type != RRF_RT_REG_SZ {
-        // Check REG_SZ / REG_EXPAND_SZ (1 or 2) if RRF_RT_REG_SZ differs from REG_SZ=1.
-        if sized != ERROR_SUCCESS || bytes == 0 || (reg_type != 1 && reg_type != 2) {
-            // SAFETY: `key` was opened above and is closed once.
-            unsafe { RegCloseKey(key) };
-            return None;
-        }
+    if sized != ERROR_SUCCESS || bytes == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        // SAFETY: `key` was opened above and is closed once.
+        unsafe { RegCloseKey(key) };
+        return None;
     }
 
     let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];

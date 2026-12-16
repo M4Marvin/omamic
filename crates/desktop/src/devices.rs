@@ -32,8 +32,6 @@ struct Device {
     last_seen: u64,
 }
 
-/// The short ID `omamic devices` prints for a phone: the first eight
-/// hex chars of its certificate fingerprint.
 fn phone_id(cert: &[u8]) -> String {
     omamic_core::session::fingerprint(cert).to_string()[..8].to_owned()
 }
@@ -48,7 +46,6 @@ impl From<&StateSavedPeer> for Device {
     }
 }
 
-/// Same matching rules as the legacy `find`, over the v3 trust store.
 fn find_state<'a>(
     trust: &'a TrustStore,
     query: &str,
@@ -127,17 +124,11 @@ pub fn forget_all() -> Result<()> {
     Ok(())
 }
 
-/// Whether a daemon would answer a devices request right now; the socket
-/// or pipe only exists while it runs.
 #[cfg(any(target_os = "linux", windows))]
 pub fn daemon_running() -> bool {
     connect().is_ok_and(|stream| stream.is_some())
 }
 
-/// Loads the offline trust store exclusively through DesktopStore:
-/// trust.json (v3, then v2 migration) wins, otherwise the phones
-/// nested in identity.json migrate read-only. Any failure other than
-/// NotFound propagates; there is no fail-open empty fallback.
 fn saved_at(dir: &std::path::Path) -> Result<TrustStore> {
     DesktopStore::open(dir.to_path_buf())
         .load_trust()
@@ -178,10 +169,6 @@ fn forget_all_saved_at(dir: &std::path::Path) -> Result<Vec<String>> {
     })
 }
 
-/// Only safe when no daemon answered: the daemon keeps the registry in memory.
-/// Loads through DesktopStore and saves back ONLY via write_trust, which
-/// writes trust.json and can never touch identity.json. Load and write
-/// errors propagate cleanly (fail closed) instead of being swallowed.
 fn change_saved_at<T>(
     directory: &std::path::Path,
     change: impl FnOnce(&mut TrustStore) -> Result<T>,
@@ -199,7 +186,6 @@ fn change_saved_at<T>(
     Ok(changed)
 }
 
-/// `None` when no daemon is listening.
 fn ask(request: &Request) -> Result<Option<Response>> {
     let Some(stream) = connect()? else {
         return Ok(None);
@@ -297,7 +283,6 @@ async fn serve_coordinator_at(
     coordinator: CoordinatorHandle,
 ) -> Result<()> {
     crate::platform::create_directory(path.parent().ok_or("socket directory")?)?;
-    // The agent lock is held, so a socket left here belongs to a dead daemon.
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)?;
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -317,8 +302,6 @@ async fn serve_coordinator_at(
     }
 }
 
-/// The account running this process. Its SID names the pipe, and a pipe it
-/// does not own belongs to someone squatting on that name.
 #[cfg(windows)]
 struct User {
     token: Vec<usize>,
@@ -342,7 +325,6 @@ impl User {
         let mut length = 0;
         // SAFETY: a null buffer of length 0 only queries the required length.
         unsafe { GetTokenInformation(handle, TokenUser, std::ptr::null_mut(), 0, &mut length) };
-        // usize elements keep the TOKEN_USER pointer field aligned.
         let mut token = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
         // SAFETY: `token` holds at least `length` writable bytes.
         let filled = unsafe {
@@ -442,9 +424,6 @@ fn connect() -> Result<Option<std::fs::File>> {
     Ok(Some(pipe))
 }
 
-/// Owned by the user, who alone may open it. Without an explicit owner the
-/// pipe takes the token's default owner, which for an elevated administrator
-/// is the Administrators group that every admin account shares.
 #[cfg(windows)]
 struct Descriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
 
@@ -667,7 +646,6 @@ mod tests {
                 let _ = serve_coordinator_at(socket, handle).await;
             }
         });
-        // The listener binds inside the spawned task; wait until it accepts.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if tokio::net::UnixStream::connect(&socket).await.is_ok() {
@@ -689,7 +667,6 @@ mod tests {
             }
             _ => panic!("expected Devices reply"),
         }
-        // Ambiguous name and unknown name are errors, not silent forgets.
         match ask_at(&socket, &Request::Forget("Phone".into())).await {
             Response::Error(error) => {
                 assert!(error.contains("several"), "ambiguous name: {error}")
@@ -702,7 +679,6 @@ mod tests {
             }
             _ => panic!("expected not-found error"),
         }
-        // Unique name and unique ID both forget exactly one phone.
         match ask_at(&socket, &Request::Forget("Tablet".into())).await {
             Response::Forgot(name) => assert_eq!(name, "Tablet"),
             _ => panic!("expected Forgot(Tablet)"),
@@ -737,23 +713,16 @@ mod tests {
     }
 
     #[test]
-    fn offline_trust_fallback_migrates_v2_and_forgets_by_name_or_id() {
+    fn offline_trust_store_round_trips_and_forgets_by_name_or_id() {
         let dir = scratch("offline");
-        let (cert_a, _) = identity();
-        let (cert_b, _) = identity();
-        let (cert_c, _) = identity();
-        let path = dir.join("trust.json");
-        let v2 = serde_json::json!({
-            "phones": [
-                {"certificate": cert_a, "name": "Phone", "last_seen": 5},
-                {"certificate": cert_b, "name": "Phone", "last_seen": 6},
-                {"certificate": cert_c, "name": "Tablet", "last_seen": 7},
-            ]
-        });
-        std::fs::write(&path, serde_json::to_vec(&v2).expect("v2 json")).expect("write v2 trust");
-        // DesktopStore migrates the legacy v2 shape into the v3 store.
+        let first = peer("Phone");
+        let second = peer("Phone");
+        let third = peer("Tablet");
+        let first_id = Device::from(&first).id;
+        let initial = TrustStore::from_persisted(vec![first, second, third]).expect("trust store");
         let store = DesktopStore::open(dir.clone());
-        let trust = store.load_trust().expect("v2 trust migrates to v3 store");
+        store.write_trust(&initial).expect("seed trust");
+        let trust = store.load_trust().expect("v3 trust loads");
         assert_eq!(trust.phones().len(), 3);
         let ambiguous = find_state(&trust, "Phone").expect_err("ambiguous name must fail");
         assert!(ambiguous.contains("several"), "{ambiguous}");
@@ -764,45 +733,37 @@ mod tests {
                 .as_str(),
             "Tablet"
         );
-        let first = trust.phones().first().expect("first phone");
-        let first_id = Device::from(first).id;
+        let first = trust.phones().first().expect("first phone").clone();
         assert_eq!(
             find_state(&trust, &first_id)
                 .expect("unique ID")
                 .certificate(),
             first.certificate()
         );
-        // Saving through DesktopStore persists the v3 store for the next load.
         let next = trust.forget(first.certificate());
         store.write_trust(&next).expect("v3 save");
-        let reloaded = store.load_trust().expect("v3 trust loads");
+        let reloaded = store.load_trust().expect("v3 trust reloads");
         assert_eq!(reloaded.phones().len(), 2);
         assert!(!reloaded.contains(first.certificate()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn offline_forget_preserves_legacy_identity_json_keypair_and_writes_trust_json() {
+    fn offline_forget_preserves_identity_json_keypair_and_writes_trust_json() {
         let dir = scratch("offline-identity");
-        let (cert_a, _) = identity();
-        let (cert_b, _) = identity();
-        let mut legacy = omamic_core::session::Trust::default();
-        legacy = legacy
-            .approve(&cert_a, "Kitchen", 5, None)
-            .expect("seed kitchen phone");
-        legacy = legacy
-            .approve(&cert_b, "Desk", 6, None)
-            .expect("seed desk phone");
+        let kitchen = peer("Kitchen");
+        let desk = peer("Desk");
         let identity = crate::identity::Identity {
-            registry_version: 1,
             certificate: vec![1],
             private_key: vec![2],
             bind: "127.0.0.1:47165".parse().expect("bind"),
-            trust: legacy,
         };
         let identity_path = dir.join("identity.json");
         crate::identity::save(&identity_path, &identity).expect("seed identity");
         let before = std::fs::read(&identity_path).expect("read identity");
+        let store = DesktopStore::open(dir.clone());
+        let initial = TrustStore::from_persisted(vec![kitchen, desk.clone()]).expect("trust store");
+        store.write_trust(&initial).expect("seed trust");
 
         let forgotten = forget_saved_at(&dir, "Kitchen").expect("offline forget by name");
         assert_eq!(forgotten, "Kitchen");
@@ -814,16 +775,10 @@ mod tests {
             serde_json::from_slice(&plain).expect("identity still parses as Identity");
         assert_eq!(parsed.certificate, vec![1], "keypair preserved");
         assert_eq!(parsed.private_key, vec![2], "keypair preserved");
-        assert!(parsed.trust.contains(&cert_b), "identity trust untouched");
-        assert!(parsed.trust.contains(&cert_a), "identity trust untouched");
 
-        let store = DesktopStore::open(dir.clone());
         let trust = store.load_trust().expect("trust.json loads");
         assert_eq!(trust.len(), 1, "only the remaining peer is persisted");
-        assert_eq!(
-            trust.phones()[0].certificate().as_bytes(),
-            cert_b.as_slice()
-        );
+        assert_eq!(trust.phones()[0].certificate(), desk.certificate());
         assert_eq!(trust.phones()[0].name().as_str(), "Desk");
         let _ = std::fs::remove_dir_all(&dir);
     }

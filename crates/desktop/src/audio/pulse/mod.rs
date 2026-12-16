@@ -50,15 +50,14 @@ impl CommandSender {
 #[derive(Clone)]
 pub(super) struct Server {
     pub(super) inner: Rc<RefCell<ServerInner>>,
+    pub(super) mainloop: Rc<RefCell<Mainloop>>,
 }
 
 pub(super) struct ServerInner {
     pub(super) context: Context,
-    pub(super) mainloop: Mainloop,
     pending: Rc<Cell<usize>>,
 }
 
-// The context must be freed before the mainloop it was created on.
 impl Drop for ServerInner {
     fn drop(&mut self) {
         self.context.disconnect();
@@ -66,7 +65,6 @@ impl Drop for ServerInner {
 }
 
 impl Server {
-    /// Never spawns a daemon; socket activation starts the session's server.
     fn connect() -> Result<Self> {
         let mut mainloop = Mainloop::new().ok_or("PulseAudio mainloop")?;
         let mut props = Proplist::new().ok_or("PulseAudio properties")?;
@@ -91,9 +89,9 @@ impl Server {
         Ok(Self {
             inner: Rc::new(RefCell::new(ServerInner {
                 context,
-                mainloop,
                 pending: Rc::default(),
             })),
+            mainloop: Rc::new(RefCell::new(mainloop)),
         })
     }
 
@@ -101,31 +99,22 @@ impl Server {
         self.inner.borrow().context.get_state() == ContextState::Ready
     }
 
-    // No libpulse callback may borrow ServerInner or drop a Server/Microphone/Capture
-    // owner while RefMut<ServerInner> is held across mainloop.dispatch().
-    fn settle_inner(inner: &mut ServerInner, done: impl Fn() -> bool) -> Result<()> {
+    fn settle(&self, done: impl Fn() -> bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done() {
-            if inner.context.get_state() != ContextState::Ready {
+            if self.inner.borrow().context.get_state() != ContextState::Ready {
                 return Err("PulseAudio connection lost".into());
             }
             if Instant::now() >= deadline {
                 return Err("PulseAudio request timeout".into());
             }
-            step(&mut inner.mainloop, Some(MicroSeconds(20_000)))?;
+            self.step(Some(MicroSeconds(20_000)))?;
         }
         Ok(())
     }
 
-    fn settle(&self, done: impl Fn() -> bool) -> Result<()> {
-        Self::settle_inner(&mut self.inner.borrow_mut(), done)
-    }
-
-    // Same borrow invariant as settle_inner: libpulse callbacks must not borrow
-    // ServerInner or drop Server/Microphone/Capture owners while dispatching.
     fn step(&self, timeout: Option<MicroSeconds>) -> Result<()> {
-        let mut inner = self.inner.borrow_mut();
-        step(&mut inner.mainloop, timeout)
+        step(&mut self.mainloop.borrow_mut(), timeout)
     }
 
     pub(super) fn wait<T: 'static>(
@@ -133,11 +122,8 @@ impl Server {
         request: impl FnOnce(&mut Context, Rc<RefCell<Option<T>>>),
     ) -> Result<T> {
         let answer = Rc::new(RefCell::new(None));
-        {
-            let mut inner = self.inner.borrow_mut();
-            request(&mut inner.context, answer.clone());
-            Self::settle_inner(&mut inner, || answer.borrow().is_some())?;
-        }
+        request(&mut self.inner.borrow_mut().context, answer.clone());
+        self.settle(|| answer.borrow().is_some())?;
         match answer.borrow_mut().take() {
             Some(value) => Ok(value),
             None => Err("PulseAudio response missing".into()),
@@ -174,7 +160,6 @@ impl Server {
         Ok(index)
     }
 
-    /// Queues the unload; `finish` waits for every queued one.
     pub(super) fn unload(&self, index: u32) {
         let inner = self.inner.borrow();
         let pending = inner.pending.clone();
@@ -189,7 +174,6 @@ impl Server {
         self.settle(|| pending.get() == 0)
     }
 
-    /// Removes the devices a previous omamic left behind when it was killed.
     fn remove_stale(&self) -> Result<()> {
         let stale = self.wait(|context, answer| {
             let mut found = Vec::new();
@@ -232,9 +216,6 @@ pub fn serves_audio() -> bool {
         .is_ok_and(|name| !name.to_ascii_lowercase().contains("pipewire"))
 }
 
-/// The virtual microphone: a null sink the phone's voice is played into and
-/// a remapped source of its monitor, which applications accept as a
-/// microphone where they reject monitors.
 trait ModuleServer {
     fn unload(&self, index: u32);
     fn finish(&self) -> Result<()>;
@@ -321,7 +302,6 @@ impl Microphone {
         Ok(Self { stream, modules })
     }
 
-    /// The playback stream that plays the phone's voice into the sink.
     fn feed(
         server: &Server,
         mut consumer: pcm::PcmConsumer,
@@ -553,9 +533,8 @@ fn serve(
     let server = Server::connect()?;
     let drained = stop_wake.clone();
     let _stop_event = server
-        .inner
-        .borrow_mut()
         .mainloop
+        .borrow_mut()
         .new_io_event(
             stop_wake.as_raw_fd(),
             pulse::mainloop::events::io::FlagSet::INPUT,
@@ -610,9 +589,8 @@ fn serve_connected(
     let (queue, commands) = mpsc::channel();
     let drained = commands_wake.clone();
     let _commands_event = server
-        .inner
-        .borrow_mut()
         .mainloop
+        .borrow_mut()
         .new_io_event(
             commands_wake.as_raw_fd(),
             pulse::mainloop::events::io::FlagSet::INPUT,
@@ -690,8 +668,6 @@ pub(crate) fn classify_default_sink_result<T, E>(
     }
 }
 
-/// Marks the returned flag on any server change and the receiver whenever a
-/// sink appears or goes away.
 fn subscribe(server: &Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiver<()>) {
     use pulse::context::subscribe::{Facility, InterestMaskSet, Operation};
     let changed = Rc::new(Cell::new(false));
@@ -714,7 +690,6 @@ fn subscribe(server: &Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiver<(
     (changed, outputs)
 }
 
-/// Runs the PulseAudio loop until omamic stops or the server fails.
 fn fatal_pending(fatal_error: &Mutex<Option<String>>) -> bool {
     fatal_error
         .lock()
@@ -792,7 +767,7 @@ fn handle(
                 ActiveAdmit::Stale => Some(false),
                 ActiveAdmit::Apply => Some(match capture.as_mut() {
                     Some(capture) => capture.set_active(server, active).is_ok(),
-                    None => super::active_without_capture_result(active),
+                    None => super::active_without_capture_result(),
                 }),
             };
             if let Some(applied) = applied {

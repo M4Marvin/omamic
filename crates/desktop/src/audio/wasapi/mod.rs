@@ -60,7 +60,6 @@ unsafe extern "system" fn shutdown(_: u32) -> i32 {
     1
 }
 
-/// An auto-reset event the audio loop sleeps on besides the device events.
 struct Signal(HANDLE);
 // SAFETY: an event may be set and waited on from any thread.
 unsafe impl Send for Signal {}
@@ -92,10 +91,8 @@ impl Drop for Signal {
     }
 }
 
-/// How the device thread hands work to the audio loop. Dropping it wakes the
-/// loop too, so the loop notices the device thread has stopped.
 struct Handoff {
-    ready: Option<mpsc::SyncSender<Ready>>,
+    ready: Option<mpsc::Sender<Ready>>,
     signal: Arc<Signal>,
 }
 impl Handoff {
@@ -112,8 +109,6 @@ impl Handoff {
 }
 impl Drop for Handoff {
     fn drop(&mut self) {
-        // Drop the sender FIRST so any consumer woken by `signal.set()` is causally
-        // guaranteed to observe `TryRecvError::Disconnected` after draining buffered items.
         drop(self.ready.take());
         self.signal.set();
     }
@@ -158,8 +153,6 @@ pub fn is_cable_id(id: &str) -> bool {
     adapter_service(parent) == Some("VBAudioVACMME".to_string())
 }
 
-/// Reads the driver service of an adapter device node. The property call
-/// rejects a null property type, so one is always supplied.
 fn adapter_service(node: u32) -> Option<String> {
     let mut property_type: DEVPROPTYPE = 0;
     let mut len = 0;
@@ -337,21 +330,11 @@ pub enum DeviceWork {
     Changed,
     PowerResume,
     Closed,
-    #[cfg(test)]
-    Command(CaptureCommand),
 }
 
-#[derive(Clone)]
-enum CommandSink {
-    Direct(mpsc::Sender<CaptureCommand>),
-    #[cfg(test)]
-    Compat(mpsc::Sender<DeviceWork>),
-}
-
-/// The network's handle on the audio thread.
 #[derive(Clone)]
 pub struct CommandSender {
-    sink: CommandSink,
+    commands: mpsc::Sender<CaptureCommand>,
     device: mpsc::Sender<DeviceWork>,
     signal: Option<Arc<Signal>>,
 }
@@ -363,37 +346,14 @@ impl CommandSender {
         signal: Arc<Signal>,
     ) -> Self {
         Self {
-            sink: CommandSink::Direct(commands),
+            commands,
             device,
             signal: Some(signal),
         }
     }
 
-    #[cfg(test)]
-    pub fn channel() -> (Self, mpsc::Receiver<DeviceWork>) {
-        let (device_tx, device_rx) = mpsc::channel();
-        (
-            Self {
-                sink: CommandSink::Compat(device_tx.clone()),
-                device: device_tx,
-                signal: None,
-            },
-            device_rx,
-        )
-    }
-
     pub fn send(&self, command: CaptureCommand) -> std::result::Result<(), CaptureCommand> {
-        let result = match &self.sink {
-            CommandSink::Direct(sender) => sender.send(command).map_err(|error| error.0),
-            #[cfg(test)]
-            CommandSink::Compat(sender) => match sender.send(DeviceWork::Command(command)) {
-                Ok(()) => Ok(()),
-                Err(error) => match error.0 {
-                    DeviceWork::Command(command) => Err(command),
-                    _ => Ok(()),
-                },
-            },
-        };
+        let result = self.commands.send(command).map_err(|error| error.0);
         if result.is_ok()
             && let Some(signal) = &self.signal
         {
@@ -428,9 +388,6 @@ struct PendingRoute {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Enumerates and opens devices, which can take far longer than an audio
-/// period, so the audio thread never does. This worker is stateless: route
-/// ownership, capture IDs and generations live only on the audio thread.
 fn serve_devices(
     work: mpsc::Receiver<DeviceWork>,
     notify: mpsc::Sender<DeviceWork>,
@@ -457,26 +414,13 @@ fn serve_devices(
     let removed = notify.clone();
     callbacks.set_device_removed_callback(move |_| drop(removed.send(DeviceWork::Changed)));
     callbacks.set_property_value_callback(move |_, _| drop(notify.send(DeviceWork::Changed)));
-    // Without notifications the thread must still follow devices, so the
-    // receive below falls back to a periodic poll.
     let mut registration = DeviceEnumerator::new()
         .and_then(|devices| devices.register_notification_callback(callbacks))
-        .inspect_err(|error| {
-            warning!(
-                "device notifications unavailable: {error}; falling back to periodic device poll"
-            )
-        })
+        .inspect_err(|error| warning!("device notifications unavailable: {error}"))
         .ok();
     loop {
-        let received = if registration.is_some() {
-            work.recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-        } else {
-            work.recv_timeout(Duration::from_secs(3))
-        };
-        let received = match received {
+        let received = match work.recv_timeout(Duration::from_secs(3)) {
             Ok(received) => received,
-            // Poll for device changes when notifications are unavailable.
             Err(mpsc::RecvTimeoutError::Timeout) => DeviceWork::Changed,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
@@ -533,8 +477,6 @@ fn serve_devices(
                     break;
                 }
             }
-            #[cfg(test)]
-            DeviceWork::Command(_) => {}
         }
     }
 }
@@ -549,13 +491,9 @@ pub struct WasapiBackend {
 impl WasapiBackend {
     pub fn new(
         claim: crate::server::Claim,
-        tone: bool,
         route: Option<Route>,
         trusted: Option<bool>,
     ) -> Result<Self> {
-        if tone {
-            return Err("The PipeWire tone fixture is Linux-only".into());
-        }
         // SAFETY: static handler only stores an atomic flag; no UI or allocation.
         unsafe {
             windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(shutdown), 1);
@@ -750,7 +688,7 @@ fn serve(
             return classify_serve_outcome(None, Ok(()), STOP.load(Ordering::Acquire), Some(error));
         }
     };
-    let (prepared, ready) = mpsc::sync_channel(4);
+    let (prepared, ready) = mpsc::channel();
     let prepared = Handoff {
         ready: Some(prepared),
         signal: stop_signal.clone(),
@@ -818,7 +756,7 @@ fn serve(
                         };
                         let ok = match activated {
                             Some(ok) => ok,
-                            None => active_without_capture_result(active),
+                            None => active_without_capture_result(),
                         };
                         if active && activated == Some(false) {
                             capture = None;
@@ -1106,7 +1044,7 @@ mod tests {
         let (work_tx, work_rx) = mpsc::channel::<DeviceWork>();
         let notify = work_tx.clone();
         let signal = Arc::new(Signal::new().unwrap());
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Ready>(4);
+        let (ready_tx, ready_rx) = mpsc::channel::<Ready>();
         let ready = Handoff {
             ready: Some(ready_tx),
             signal,

@@ -3,7 +3,6 @@ use omamic_core::pcm::PcmConsumer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// State the virtual microphone's render callback shares with its stream.
 #[derive(Default)]
 pub struct Control {
     pub format_ready: AtomicBool,
@@ -24,7 +23,6 @@ impl Control {
     }
 }
 
-/// Fills `bytes` with up to `requested` mono f32 frames and returns the bytes written.
 pub fn render(
     consumer: &mut PcmConsumer,
     control: &Control,

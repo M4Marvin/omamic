@@ -54,13 +54,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         cli::Command::Version => {
             println!("omamic {}", env!("CARGO_PKG_VERSION"));
         }
-        // Doctor owns its exit code: a failed check is a failed command.
         cli::Command::Doctor => return doctor::run(),
-        cli::Command::Run {
-            tone,
-            route,
-            trusted,
-        } => audio::run(tone, route, trusted)?,
+        cli::Command::Run { route, trusted } => audio::run(route, trusted)?,
     }
     Ok(std::process::ExitCode::SUCCESS)
 }

@@ -6,8 +6,6 @@ pub mod pipewire;
 #[cfg(target_os = "linux")]
 mod pulse;
 mod supervisor;
-#[cfg(all(feature = "test-tone", target_os = "linux"))]
-mod tone;
 pub mod voice;
 #[cfg(windows)]
 pub mod wasapi;
@@ -33,25 +31,24 @@ impl CommandSender {
 pub type CommandSender = wasapi::CommandSender;
 
 pub fn run(
-    tone: bool,
     route: Option<omamic_core::protocol::Route>,
     trusted: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let claim = crate::server::claim()?;
     #[cfg(target_os = "linux")]
     {
-        if !tone && pulse::serves_audio() {
+        if pulse::serves_audio() {
             crate::log::info!("using PulseAudio");
             let mut backend = pulse::PulseBackend::new(claim, route, trusted)?;
             return supervisor::run(&mut backend);
         }
         crate::log::info!("using PipeWire");
-        let mut backend = pipewire::PipeWireBackend::new(claim, tone, route, trusted)?;
+        let mut backend = pipewire::PipeWireBackend::new(claim, route, trusted)?;
         supervisor::run(&mut backend)
     }
     #[cfg(windows)]
     {
-        let mut backend = wasapi::WasapiBackend::new(claim, tone, route, trusted)?;
+        let mut backend = wasapi::WasapiBackend::new(claim, route, trusted)?;
         supervisor::run(&mut backend)
     }
 }
@@ -61,29 +58,20 @@ pub const PLATFORM: &str = "Linux";
 #[cfg(windows)]
 pub const PLATFORM: &str = "Windows";
 
-/// Pure truth rule for backend capture availability and `Active` replies:
-/// - A `CaptureRoute` exists ONLY when an actual capture stream is open (`has_capture == true`).
-/// - `Active(true)` and `Active(false)` both fail (`false`) when no capture stream is open,
-///   matching the existing PipeWire and PulseAudio behavior.
-pub(crate) fn active_without_capture_result(_active: bool) -> bool {
+pub(crate) const fn active_without_capture_result() -> bool {
     false
 }
 
-/// Frames a capture route may hold for the network loop.
 pub const CAPACITY: usize = 2048;
 
-/// One stereo frame of computer audio and when its buffer arrived.
 #[derive(Clone)]
 pub struct Captured {
     pub samples: [f32; 2],
     pub at: std::time::Instant,
-    /// Shared with the capture callback. Set when the ring overflows so the
-    /// network loop can discard a partial Opus frame instead of splicing it.
     pub gap: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Captured {
-    /// A non-finite sample would poison the encoder, so it becomes silence.
     pub fn new(
         samples: [f32; 2],
         at: std::time::Instant,
@@ -97,8 +85,6 @@ impl Captured {
     }
 }
 
-/// The frames of interleaved 32-bit little-endian float stereo, the one
-/// format every capture asks for.
 pub fn stereo(bytes: &[u8]) -> impl Iterator<Item = [f32; 2]> + '_ {
     let (samples, _) = bytes.as_chunks::<4>();
     samples
@@ -132,8 +118,7 @@ mod tests {
 
     #[test]
     fn active_without_capture_is_rejected_in_both_directions() {
-        assert!(!active_without_capture_result(true));
-        assert!(!active_without_capture_result(false));
+        assert!(!active_without_capture_result());
     }
 
     #[test]

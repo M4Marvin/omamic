@@ -1,8 +1,16 @@
-use super::common::Check;
+use super::common::{Check, Verdict};
 use omamic_core::protocol::PORT;
 use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::process::{Command, ExitCode, Output};
+
+fn rank(check: &Check) -> u8 {
+    match check.verdict {
+        Verdict::Pass => 0,
+        Verdict::Warn => 1,
+        Verdict::Fail => 2,
+    }
+}
 
 pub(super) fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     println!("omamic doctor (v{})", env!("CARGO_PKG_VERSION"));
@@ -57,7 +65,7 @@ fn service() -> Check {
         (false, false) => Check::fail(
             label,
             "not installed",
-            "follow https://m4marvin.github.io/omamic/install.html",
+            "follow https://omamic.m4marvin.com/install.html",
         ),
     }
 }
@@ -117,15 +125,12 @@ fn firewall() -> Check {
     if unit_active("nftables") {
         found.push(nft());
     }
-    found
-        .into_iter()
-        .max_by_key(|check| check.rank())
-        .unwrap_or_else(|| {
-            Check::pass(
-                "firewall",
-                format!("none of ufw, firewalld or nftables is active; UDP {PORT} is reachable"),
-            )
-        })
+    found.into_iter().max_by_key(rank).unwrap_or_else(|| {
+        Check::pass(
+            "firewall",
+            format!("none of ufw, firewalld or nftables is active; UDP {PORT} is reachable"),
+        )
+    })
 }
 
 /// Whether UFW `user.rules` text allows UDP `port`: some non-comment line
@@ -256,8 +261,6 @@ mod tests {
 
     #[test]
     fn ufw_rules_allow_port_matches_real_user_rules() {
-        // Real /etc/ufw/user.rules lines are iptables rules ending in
-        // ACCEPT, never the word "allow".
         let rules = "-A ufw-user-input -p udp --dport 47165 -j ACCEPT\n";
         assert!(ufw_rules_allow_port(rules, 47165));
         assert!(ufw_rules_allow_port(
@@ -265,12 +268,10 @@ mod tests {
             47165
         ));
         assert!(ufw_rules_allow_port("47165/udp ALLOW\n", 47165));
-        // A commented-out rule allows nothing.
         assert!(!ufw_rules_allow_port(
             "# -A ufw-user-input -p udp --dport 47165 -j ACCEPT\n",
             47165
         ));
-        // DROP, TCP, and a different port do not allow UDP 47165.
         assert!(!ufw_rules_allow_port(
             "-A ufw-user-input -p udp --dport 47165 -j DROP\n",
             47165

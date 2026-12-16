@@ -1,12 +1,7 @@
-use crate::log::warning;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// A serve that stayed healthy this long earns a fresh backoff.
 pub const RESET_AFTER: Duration = Duration::from_secs(30);
 
-/// Exponential reconnect delay with jitter, used by every audio backend so a
-/// dead sound server cannot be hammered in a tight loop.
 #[derive(Default)]
 pub struct Backoff {
     attempt: u32,
@@ -15,9 +10,6 @@ impl Backoff {
     pub fn reset(&mut self) {
         self.attempt = 0;
     }
-    /// Pure jittered delay for `attempt`: base 250ms doubling up to attempt
-    /// 5, minus a quarter, plus `jitter_sample` modulo a quarter of the base.
-    /// Saturates for attempts beyond 5, so any u32 attempt is safe.
     pub fn delay_for(attempt: u32, jitter_sample: u64) -> Duration {
         let base_ms = 250_u64 << attempt.min(5);
         let jitter = jitter_sample % (base_ms / 4 + 1);
@@ -29,23 +21,12 @@ impl Backoff {
         delay
     }
 }
-/// OS entropy for jitter. On failure (warned once) it falls back to a
-/// wall-clock mix so delays still spread instead of collapsing to zero.
 fn jitter_sample() -> u64 {
     let mut bytes = [0u8; 8];
-    match getrandom::fill(&mut bytes) {
-        Ok(()) => u64::from_ne_bytes(bytes),
-        Err(error) => {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                warning!("backoff jitter entropy unavailable ({error}); mixing wall clock");
-            }
-            let since_epoch = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            since_epoch.subsec_nanos() as u64
-                ^ since_epoch.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        }
+    if getrandom::fill(&mut bytes).is_ok() {
+        u64::from_ne_bytes(bytes)
+    } else {
+        0
     }
 }
 #[cfg(test)]
@@ -82,7 +63,6 @@ mod tests {
 
     #[test]
     fn delay_for_exact_values() {
-        // (attempt, minimum_ms, maximum_ms): base doubles 250..8000 then saturates.
         for (attempt, minimum, maximum) in [
             (0, 188, 250),
             (1, 375, 500),

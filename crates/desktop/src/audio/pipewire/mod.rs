@@ -75,7 +75,6 @@ impl LoopExit {
 }
 
 pub struct PipeWireBackend {
-    // Signals must be dropped before the loop they are registered on.
     _signals: (
         pw::loop_::SignalSource<'static>,
         pw::loop_::SignalSource<'static>,
@@ -83,7 +82,6 @@ pub struct PipeWireBackend {
     mainloop: pw::main_loop::MainLoopRc,
     stopped: Rc<Cell<bool>>,
     claim: crate::server::Claim,
-    tone: bool,
     route: Option<Route>,
     trusted: Option<bool>,
 }
@@ -91,7 +89,6 @@ pub struct PipeWireBackend {
 impl PipeWireBackend {
     pub fn new(
         claim: crate::server::Claim,
-        tone: bool,
         route: Option<Route>,
         trusted: Option<bool>,
     ) -> Result<Self> {
@@ -130,7 +127,6 @@ impl PipeWireBackend {
             mainloop,
             stopped,
             claim,
-            tone,
             route,
             trusted,
         })
@@ -150,7 +146,6 @@ impl AudioBackend for PipeWireBackend {
             &self.claim,
             &self.mainloop,
             &self.stopped,
-            self.tone,
             self.route.as_ref(),
             self.trusted,
         )
@@ -201,7 +196,6 @@ fn serve(
     claim: &crate::server::Claim,
     mainloop: &pw::main_loop::MainLoopRc,
     stopped: &Rc<Cell<bool>>,
-    tone: bool,
     route: Option<&Route>,
     trusted: Option<bool>,
 ) -> ServeOutcome {
@@ -297,9 +291,8 @@ fn serve(
     };
     let Started {
         network,
-        fixture: _fixture,
         on_streaming,
-    } = match start(claim, hardware, failed, tone) {
+    } = match start(claim, hardware, failed) {
         Ok(started) => started,
         Err(error) => return exit.classify(Ok(()), Some(error)),
     };
@@ -354,8 +347,6 @@ fn watch_core(
     let core_fault = exit.core_fault.clone();
     core.add_listener_local()
         .error(move |id, _, res, message| {
-            // Route replacement can leave queued commands for a node the
-            // server has already removed (ENOENT). That is not a lost core.
             if core_failure_requires_restart(id, res) {
                 error!("PipeWire core error {res}: {message}");
                 *core_fault.borrow_mut() = Some(format!("PipeWire core error {res}: {message}"));
@@ -365,44 +356,22 @@ fn watch_core(
         .register()
 }
 
-#[cfg(feature = "test-tone")]
-type Fixture = Option<super::tone::Fixture>;
-#[cfg(not(feature = "test-tone"))]
-type Fixture = ();
-
 struct Started {
     network: Option<crate::server::Network>,
-    fixture: Fixture,
-    /// Told whether the microphone streams.
     on_streaming: Box<dyn Fn(bool)>,
 }
 
-/// Starts serving phones, or with `tone` only the tone fixture.
 fn start(
     claim: &crate::server::Claim,
     hardware: AudioHardware,
     failed: impl FnOnce(String) + Send + 'static,
-    tone: bool,
 ) -> Result<Started> {
-    #[cfg(feature = "test-tone")]
-    if tone {
-        let fixture = super::tone::Fixture::new(hardware.rig.mic, true);
-        let control = fixture.control();
-        return Ok(Started {
-            network: None,
-            fixture: Some(fixture),
-            on_streaming: Box::new(move |on| control.set_streaming(on)),
-        });
-    }
-    let _ = tone;
     Ok(Started {
         network: Some(crate::server::start(claim, hardware, failed)?),
-        fixture: Fixture::default(),
         on_streaming: Box::new(|_| {}),
     })
 }
 
-/// Answers the network side's capture commands on the PipeWire thread.
 fn answer(
     core: pw::core::CoreRc,
     graph: Rc<capture::Graph>,
@@ -421,7 +390,7 @@ fn answer(
                     ActiveAdmit::Stale => false,
                     ActiveAdmit::Apply => match capture.borrow().as_ref() {
                         Some(capture) => capture.stream.set_active(active).is_ok(),
-                        None => super::active_without_capture_result(active),
+                        None => super::active_without_capture_result(),
                     },
                 };
                 let _ = reply.send(applied);
@@ -464,9 +433,7 @@ struct MicCallbacks {
     on_streaming: Box<dyn Fn(bool)>,
 }
 
-/// The virtual source recording apps see, fed from the phone's audio.
 struct Microphone<'c> {
-    // Listeners must be dropped before the stream they were registered on.
     _state: pw::stream::StreamListener<()>,
     _process: pw::stream::StreamListener<PcmConsumer>,
     stream: pw::stream::StreamBox<'c>,
@@ -523,8 +490,6 @@ impl<'c> Microphone<'c> {
         })
     }
 
-    /// Restarts omamic's PipeWire side when the source dies or the server
-    /// settles on another format; any pause resets the phone's audio.
     fn watch(
         stream: &pw::stream::StreamBox<'c>,
         control: &Arc<Control>,
@@ -576,8 +541,6 @@ impl<'c> Microphone<'c> {
         Ok(listener)
     }
 
-    /// Fills each buffer the server asks for with the phone's voice, on the
-    /// realtime thread.
     fn feed(
         stream: &pw::stream::StreamBox<'c>,
         control: Arc<Control>,
@@ -615,8 +578,6 @@ impl<'c> Microphone<'c> {
     }
 }
 
-/// The one format omamic streams: 32-bit float at the protocol rate, with one
-/// channel per entry of `positions`.
 fn format(positions: &[u32]) -> Result<Vec<u8>> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::F32LE);
@@ -638,7 +599,6 @@ fn format(positions: &[u32]) -> Result<Vec<u8>> {
     Ok(bytes.into_inner())
 }
 
-/// Whether the server settled on the format `format` offered.
 fn accepts(pod: &spa::pod::Pod, channels: u32) -> bool {
     let mut info = AudioInfoRaw::new();
     spa::param::format_utils::parse_format(pod).is_ok_and(|(kind, subtype)| {

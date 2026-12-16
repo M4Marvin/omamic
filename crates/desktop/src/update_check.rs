@@ -1,13 +1,18 @@
-// Only the Windows tray asks for updates; the parser stays cross-platform
-// so its tests run everywhere.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg(any(windows, test))]
 
 use serde::Deserialize;
+#[cfg(any(windows, test))]
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(windows, test))]
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(windows, test))]
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(windows)]
 const RELEASES_API_HOST: &str = "api.github.com";
+#[cfg(windows)]
 const RELEASES_API_PATH: &str = "/repos/M4Marvin/omamic/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/M4Marvin/omamic/releases/latest";
 
@@ -28,8 +33,6 @@ struct GitHubRelease {
     draft: bool,
 }
 
-/// Parses a `vX.Y.Z` or `X.Y.Z` stable version string. Pre-release tags (containing `-`)
-/// return `None` so pre-releases are never offered as stable updates.
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
     if trimmed.contains('-') {
@@ -45,7 +48,6 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Returns `true` when `candidate` is strictly newer than `current` (both stable `X.Y.Z`).
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     match (parse_semver(candidate), parse_semver(current)) {
         (Some(next), Some(curr)) => next > curr,
@@ -75,6 +77,7 @@ pub fn parse_release_json(body: &[u8], current_version: &str) -> Option<UpdateIn
     Some(UpdateInfo { version, url })
 }
 
+#[cfg(any(windows, test))]
 fn should_check_now(stamp_path: &Path, now_secs: u64) -> bool {
     let Ok(raw) = std::fs::read_to_string(stamp_path) else {
         return true;
@@ -85,10 +88,12 @@ fn should_check_now(stamp_path: &Path, now_secs: u64) -> bool {
     now_secs.saturating_sub(last_secs) >= CHECK_INTERVAL.as_secs()
 }
 
+#[cfg(any(windows, test))]
 fn record_check(stamp_path: &Path, now_secs: u64) {
     let _ = std::fs::write(stamp_path, now_secs.to_string());
 }
 
+#[cfg(windows)]
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -106,8 +111,6 @@ pub fn check_once_if_due(enabled: bool) -> Option<UpdateInfo> {
     if !should_check_now(&stamp, now) {
         return None;
     }
-    // Stamp only a completed check: an offline start must not suppress the
-    // next look for a whole day.
     let body = fetch_latest_release_winhttp()?;
     record_check(&stamp, now);
     parse_release_json(&body, env!("CARGO_PKG_VERSION"))
@@ -190,8 +193,6 @@ fn fetch_latest_release_winhttp() -> Option<Vec<u8>> {
     if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0 {
         return None;
     }
-    // Only a real 200 may stamp the rate limiter: a rate-limited or
-    // server-error response says nothing about a newer release.
     let mut status: u32 = 0;
     let mut status_size = std::mem::size_of::<u32>() as u32;
     // SAFETY: a plain u32 out value with the size passed in.

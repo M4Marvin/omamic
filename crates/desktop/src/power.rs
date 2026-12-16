@@ -21,7 +21,6 @@ trait Manager {
     fn prepare_for_sleep(&self, going_to_sleep: bool) -> zbus::Result<()>;
 }
 
-/// Pure mapping of the PrepareForSleep argument to a power event.
 fn power_event(going_to_sleep: bool) -> PowerEvent {
     if going_to_sleep {
         PowerEvent::Suspend
@@ -30,9 +29,6 @@ fn power_event(going_to_sleep: bool) -> PowerEvent {
     }
 }
 
-/// Drives one PrepareForSleep value stream into UiState power events.
-/// If the stream ends while suspended, a synthetic Resume is emitted
-/// so the coordinator can never wedge in the suspended state.
 async fn drive_power_stream<S>(mut stream: S, ui: &Arc<UiState>)
 where
     S: futures_lite::Stream<Item = bool> + Unpin,

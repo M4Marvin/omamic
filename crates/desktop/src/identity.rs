@@ -1,4 +1,4 @@
-use omamic_core::{protocol::PORT, session::Trust};
+use omamic_core::protocol::PORT;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -14,10 +14,8 @@ const MAX_STORED: usize = 2 * MAX_ENCODED;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
-    pub registry_version: u8,
     pub certificate: Vec<u8>,
     pub private_key: Vec<u8>,
-    pub trust: Trust,
     pub bind: std::net::SocketAddr,
 }
 pub fn directory() -> Result<PathBuf> {
@@ -36,8 +34,6 @@ impl std::fmt::Display for DurabilityUncertain {
 }
 impl std::error::Error for DurabilityUncertain {}
 
-/// Replaces the file in one same-directory rename, then syncs the directory,
-/// so the key and every pinned phone change together or not at all.
 pub fn save(path: &Path, identity: &Identity) -> Result<()> {
     save_with_sync(path, identity, crate::platform::sync_parent)
 }
@@ -56,8 +52,6 @@ fn save_with_sync(
     sync(parent).map_err(DurabilityUncertain)?;
     Ok(())
 }
-/// The lock held by the omamic that serves phones, or None while another
-/// process holds it.
 pub fn agent_lock(dir: &Path) -> Result<Option<fs::File>> {
     let lock = crate::platform::private_options()
         .read(true)
@@ -72,24 +66,6 @@ pub fn agent_lock(dir: &Path) -> Result<Option<fs::File>> {
     }
 }
 
-/// IPv4-only wildcard binds came from identities written before the
-/// dual-stack listener; move them to `[::]:<port>` once, durably, so phones
-/// advertising IPv6 endpoints can always reach the daemon.
-fn migrate_bind(identity: &mut Identity, path: &Path) {
-    if let std::net::SocketAddr::V4(v4) = identity.bind
-        && v4.ip().is_unspecified()
-    {
-        let migrated = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, v4.port()));
-        identity.bind = migrated;
-        match save(path, identity) {
-            Ok(()) => crate::log::info!("migrated bind address from {v4} to {migrated}"),
-            Err(error) => {
-                crate::log::warning!("failed to persist dual-stack bind migration: {error}")
-            }
-        }
-    }
-}
-
 pub fn load_or_create(path: &Path) -> Result<Identity> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -101,11 +77,7 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
             if plain.len() > MAX_ENCODED {
                 return Err("identity too large".into());
             }
-            let mut identity: Identity = serde_json::from_slice(&plain)?;
-            if identity.registry_version != 1 {
-                return Err("unsupported device registry version".into());
-            }
-            migrate_bind(&mut identity, path);
+            let identity: Identity = serde_json::from_slice(&plain)?;
             Ok(identity)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -113,10 +85,8 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
             crate::platform::create_directory(dir)?;
             let generated = rcgen::generate_simple_self_signed(vec!["omamic.local".into()])?;
             let identity = Identity {
-                registry_version: 1,
                 certificate: generated.cert.der().to_vec(),
                 private_key: generated.signing_key.serialize_der(),
-                trust: Trust::default(),
                 // Dual-stack: Android mDNS advertises IPv6 endpoints too.
                 bind: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, PORT)),
             };
@@ -133,58 +103,35 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[test]
-    fn an_ipv4_wildcard_identity_migrates_to_dual_stack_on_disk() {
-        let dir = std::env::temp_dir().join("omamic-migrate-bind");
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("identity.json");
-        let identity = Identity {
-            registry_version: 1,
-            certificate: vec![1],
-            private_key: vec![2],
-            bind: "0.0.0.0:47165".parse().unwrap(),
-            trust: Trust::default(),
-        };
-        save(&path, &identity).unwrap();
-
-        let loaded = load_or_create(&path).unwrap();
-        assert_eq!(loaded.bind, "[::]:47165".parse().unwrap());
-        // The migration is durable: the file says so too.
-        let stored = load_or_create(&path).unwrap();
-        assert_eq!(stored.bind, "[::]:47165".parse().unwrap());
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn pairing_commit_is_private_and_durable() {
+    fn identity_is_private_and_durable() {
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce).unwrap();
         let dir =
-            std::env::temp_dir().join(format!("omamic-trust-{:016x}", u64::from_ne_bytes(nonce)));
+            std::env::temp_dir().join(format!("omamic-list-{:016x}", u64::from_ne_bytes(nonce)));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("identity.json");
-        let mut identity = Identity {
-            registry_version: 1,
+        let identity = Identity {
             certificate: vec![1],
             private_key: vec![2],
             bind: "127.0.0.1:47165".parse().unwrap(),
-            trust: Trust::default(),
         };
-        save(&path, &identity).unwrap();
-        identity.trust = identity.trust.approve(&[3], "Phone", 0, None).unwrap();
         save(&path, &identity).unwrap();
         let reloaded: Identity =
             serde_json::from_slice(&crate::platform::unprotect(&fs::read(&path).unwrap()).unwrap())
                 .unwrap();
-        assert!(reloaded.trust.contains(&[3]));
+        assert_eq!(reloaded.certificate, vec![1]);
+        assert_eq!(reloaded.private_key, vec![2]);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        assert!(!reloaded.trust.contains(&[4]));
-        identity.trust = identity.trust.approve(&[5], "Phone", 0, None).unwrap();
-        let error = save_with_sync(&path, &identity, |_| {
+        let replacement = Identity {
+            certificate: vec![5],
+            ..identity
+        };
+        let error = save_with_sync(&path, &replacement, |_| {
             Err(std::io::Error::other("injected directory sync failure"))
         })
         .unwrap_err();
@@ -192,7 +139,7 @@ mod tests {
         let replaced: Identity =
             serde_json::from_slice(&crate::platform::unprotect(&fs::read(&path).unwrap()).unwrap())
                 .unwrap();
-        assert!(replaced.trust.contains(&[5]));
+        assert_eq!(replaced.certificate, vec![5]);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();

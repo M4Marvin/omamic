@@ -20,23 +20,16 @@ const _: () = assert!(
 );
 
 const LEVEL_RELEASE_FRAMES: u16 = (0.200 * 48000.0 / FRAME as f64) as u16;
-/// Below the voice, where handling, wind and room rumble live.
 pub(super) const HIGH_PASS_HZ: f64 = 80.0;
 const COMPRESSOR_THRESHOLD_DB: f32 = -10.0;
 const COMPRESSOR_RATIO: f32 = 2.5;
 const COMPRESSOR_KNEE_DB: f32 = 6.0;
-// One-pole time constants at 48 kHz: a 10 ms RMS window, then 5 ms attack
-// and 150 ms release on the gain.
 const COMPRESSOR_WINDOW: f32 = 1.0 / 480.0;
-const COMPRESSOR_ATTACK: f32 = 1.0 / 720.0; // 15 ms
+const COMPRESSOR_ATTACK: f32 = 1.0 / 720.0;
 const COMPRESSOR_RELEASE: f32 = 1.0 / 7200.0;
-const EXPANDER_FLOOR: f32 = 0.1259; // -18 dB
-const EXPANDER_HOLD_FRAMES: u8 = 12; // 120 ms
+const EXPANDER_FLOOR: f32 = 0.1259;
+const EXPANDER_HOLD_FRAMES: u8 = 12;
 
-/// Bounded RMS level adaptation, a compressor for what it is too slow to
-/// follow, and a sample-peak envelope limiter. Gain rises slowly on periodic
-/// voiced input; non-voiced noise cannot pump it, and the compressor only
-/// lowers loud passages.
 #[derive(Clone, Copy)]
 struct Level {
     automatic: bool,
@@ -63,7 +56,6 @@ impl Level {
         if self.automatic && speech {
             self.inactive_frames = 0;
             let target = (-16.0 - 20.0 * rms.log10()).clamp(0.0, 18.0);
-            // 3 dB/s increase, 12 dB/s decrease, at 100 blocks per second.
             self.gain_db += (target - self.gain_db).clamp(-0.12, 0.03);
         } else if self.automatic {
             self.inactive_frames = self.inactive_frames.saturating_add(1);
@@ -95,14 +87,13 @@ impl Level {
             };
             self.compressor += (target - self.compressor) * rate;
             let x = x * self.compressor;
-            let required = (0.891 / x.abs().max(0.891)).min(1.0); // -1 dBFS ceiling
+            let required = (0.891 / x.abs().max(0.891)).min(1.0);
             self.limiter = required.min(self.limiter + (1.0 - self.limiter) * 0.0002);
             *sample = x * self.limiter;
         }
     }
 }
 
-/// Downward gain for an RMS power, on a soft knee.
 fn compression(power: f32) -> f32 {
     let over = 10.0 * power.max(1e-12).log10() - COMPRESSOR_THRESHOLD_DB;
     let half = COMPRESSOR_KNEE_DB / 2.0;
@@ -118,10 +109,6 @@ fn compression(power: f32) -> f32 {
     10f32.powf(-reduction / 20.0)
 }
 
-/// VAD-driven downward expander: opens on voice activity, holds briefly so
-/// word tails survive, then settles at an -18 dB floor (natural room tone,
-/// no dead-air pumping). VAD is computed on the current frame, so the gain
-/// applies in place with zero lookahead latency.
 struct Expander {
     open: bool,
     gain: f32,
@@ -137,7 +124,6 @@ impl Default for Expander {
     }
 }
 impl Expander {
-    /// Returns whether speech is considered active after this frame.
     fn process(&mut self, samples: &mut [f32; FRAME], vad: f32, enabled: bool) -> bool {
         if !enabled {
             return true;
@@ -243,8 +229,6 @@ pub(super) struct Effects {
     eq: [Biquad; 3],
     level: Level,
     expander: Expander,
-    /// RNNoise used only for its voice-activity probability when the active
-    /// denoiser is not RNNoise itself.
     vad_state: Box<DenoiseState<'static>>,
     settings: VoiceSettings,
     eq_target: [Biquad; 3],
@@ -270,7 +254,7 @@ impl Effects {
     fn configure(&mut self, settings: VoiceSettings) {
         if settings.eq_db != self.settings.eq_db {
             self.eq_target = equalizer(settings.eq_db);
-            self.settling = 2400; // 50 ms coefficient ramp; retain delay state.
+            self.settling = 2400;
         }
         if settings.voice_chain.high_pass && self.hp_mix == 0.0 {
             self.high_pass.z = [0.0; 2];
@@ -418,7 +402,6 @@ impl Effects {
         Ok(())
     }
 }
-/// Full pipeline used only by the background denoiser thread.
 pub(super) struct Pipeline {
     effects: Effects,
     noise: suppression::Processor,
@@ -506,14 +489,12 @@ struct Job {
 struct Reply {
     generation: u64,
     seq: u64,
-    result: Result<([f32; FRAME], Level)>,
+    outcome: Option<Result<([f32; FRAME], Level)>>,
 }
 
-/// The pipeline on its own thread, and what it knows about the jobs so far.
 struct Voice {
     pipeline: Pipeline,
     generation: u64,
-    /// When replayed history warmed the pipeline; cleared by the first job.
     warmed_at: Option<Instant>,
 }
 
@@ -527,9 +508,6 @@ fn warm_voice(
     let _ = passthrough;
     #[cfg(test)]
     if passthrough {
-        // Test-only passthrough noise processor inside the real
-        // background thread: exact sample passthrough with no model
-        // cost, so wakeup behavior is exercised deterministically.
         let warmed_at = (!history.is_empty()).then(Instant::now);
         let mut pipeline = Pipeline {
             effects: Effects::try_new(settings),
@@ -573,27 +551,36 @@ impl Voice {
         })
     }
 
-    /// Processes the job's samples in place. History older than one frame
-    /// period no longer continues the stream, so it is dropped but the level
-    /// it reached is kept.
+    fn reset_for_generation(&mut self, generation: u64, settings: VoiceSettings) -> Result<()> {
+        if generation == self.generation {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            let delay = TEST_RESET_DELAY_MS.load(Ordering::Acquire);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        }
+        self.pipeline.reset(settings)?;
+        self.generation = generation;
+        Ok(())
+    }
+
     fn answer(&mut self, job: &mut Job) -> Result<Level> {
         let obsolete_history = self
             .warmed_at
             .take()
             .is_some_and(|at| job.at.saturating_duration_since(at) > Duration::from_millis(20));
         let mut started = job.at;
-        if job.generation != self.generation {
-            self.pipeline.reset(job.settings)?;
-            self.generation = job.generation;
-            started = Instant::now();
-        } else if obsolete_history {
+        if obsolete_history {
             let (gain_db, limiter) = (self.pipeline.level.gain_db, self.pipeline.level.limiter);
             self.pipeline.reset(job.settings)?;
             self.pipeline.level.gain_db = gain_db;
             self.pipeline.level.limiter = limiter;
             started = Instant::now();
         }
-        if started.elapsed() > Duration::from_millis(20) {
+        if started.elapsed() > FRAME_DEADLINE {
             return Err("Voice processing deadline missed".into());
         }
         self.pipeline.configure(job.settings);
@@ -604,17 +591,16 @@ impl Voice {
 
 const VOICE_RING: usize = 8;
 const RETRY_BASE: Duration = Duration::from_secs(2);
+const FRAME_DEADLINE: Duration = Duration::from_millis(20);
+
+#[cfg(test)]
+static TEST_RESET_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct Background {
     input: rtrb::Producer<Job>,
     output: rtrb::Consumer<Reply>,
     thread: Option<thread::JoinHandle<()>>,
-    /// Caller-to-thread wake (job pushed / stopping): the worker
-    /// thread's listener waits on this.
     job_wake: Wake,
-    /// Thread-to-caller wake (reply pushed): the caller's listener in
-    /// process_background waits on this. Never shared with job_wake,
-    /// so a reply wakeup can never be stolen by the job wait (H5).
     reply_wake: Wake,
     desired_generation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -638,13 +624,8 @@ pub struct Worker {
     history: VecDeque<[f32; FRAME]>,
     engine: Engine,
     generation: u64,
-    /// Generation last applied to the inline pipeline.
     applied_generation: u64,
-    /// Generation of the last background reply; drives the reset grace.
     last_reply_generation: u64,
-    /// Monotonic per-job sequence; a reply is only ever accepted for the
-    /// exact (generation, seq) that was submitted, so a timed-out frame's
-    /// late reply can never be misattributed to the next frame.
     next_seq: u64,
     disabled: bool,
     retry_at: Instant,
@@ -657,12 +638,9 @@ pub struct Worker {
     wake_listener: Option<WakeListener>,
 }
 impl Worker {
-    /// Call from spawn_blocking before acknowledging a new microphone epoch.
     pub fn try_new(settings: VoiceSettings) -> Result<Self> {
         Self::warm(settings, VecDeque::new(), None)
     }
-    /// Build a live dry-passthrough worker when a configured model is
-    /// unavailable; it reports Bypassed and retries with backoff.
     pub fn bypassed(settings: VoiceSettings) -> Result<Self> {
         Ok(Self {
             settings,
@@ -683,7 +661,6 @@ impl Worker {
             wake_listener: None,
         })
     }
-    /// Reconfigure non-suppression settings on the live worker in place.
     pub fn configure(&mut self, settings: VoiceSettings) -> Result<()> {
         if settings.suppression != self.settings.suppression {
             return Err("voice suppression change requires worker swap".into());
@@ -836,14 +813,41 @@ impl Worker {
                             if job.generation != thread_generation.load(Ordering::Acquire) {
                                 continue;
                             }
+                            if job.generation != voice.generation {
+                                if let Err(error) =
+                                    voice.reset_for_generation(job.generation, job.settings)
+                                {
+                                    let reply = Reply {
+                                        generation: job.generation,
+                                        seq: job.seq,
+                                        outcome: Some(Err(error)),
+                                    };
+                                    if output_tx.push(reply.clone()).is_err() {
+                                        let _ = reply;
+                                    } else {
+                                        thread_reply_wake.signal();
+                                    }
+                                    continue;
+                                }
+                                job.at = Instant::now();
+                                let ready = Reply {
+                                    generation: job.generation,
+                                    seq: job.seq,
+                                    outcome: None,
+                                };
+                                if output_tx.push(ready.clone()).is_err() {
+                                    let _ = ready;
+                                } else {
+                                    thread_reply_wake.signal();
+                                }
+                            }
                             let result = voice.answer(&mut job).map(|level| (job.samples, level));
                             let reply = Reply {
                                 generation: job.generation,
                                 seq: job.seq,
-                                result,
+                                outcome: Some(result),
                             };
                             if output_tx.push(reply.clone()).is_err() {
-                                // The reply ring is full; drop this stale result.
                                 let _ = reply;
                             } else {
                                 thread_reply_wake.signal();
@@ -896,9 +900,6 @@ impl Worker {
             wake_listener: None,
         })
     }
-    /// Test-only: a real background thread running the passthrough
-    /// pipeline (no model cost), exercising the actual job/reply wake
-    /// plumbing end to end.
     #[cfg(test)]
     fn new_background_for_test(settings: VoiceSettings) -> Result<Self> {
         Self::warm_background(settings, VecDeque::new(), None, VecDeque::new(), true)
@@ -967,9 +968,6 @@ impl Worker {
                 return Ok(());
             }
         }
-        // With every effect off and no transition ramp pending, keep the
-        // PCM on this task. No worker or lookahead is needed for an exact
-        // bypass.
         let bypassed = match &self.engine {
             Engine::Inline(pipeline) => pipeline.effects.bypassed(),
             Engine::Background(_) => !self.settings.enabled(),
@@ -1046,7 +1044,7 @@ impl Worker {
             pipeline.level.limiter = limiter;
             started = Instant::now();
         }
-        if started.elapsed() > Duration::from_millis(20) {
+        if started.elapsed() > FRAME_DEADLINE {
             return Err("Voice processing deadline missed".into());
         }
         pipeline.configure(settings);
@@ -1087,25 +1085,26 @@ impl Worker {
                 return Err("Voice worker overloaded or stopped".into());
             }
             background.job_wake.signal();
-            // Generation-change frames pay a one-shot model reset on the
-            // worker thread; the first reply of a new generation gets a
-            // grace allowance instead of counting reset time as inference.
-            let allowance = if generation != self.last_reply_generation {
-                Duration::from_millis(60)
-            } else {
-                Duration::from_millis(20)
-            };
-            let deadline = tokio::time::Instant::now() + allowance;
+            let mut deadline = (generation == self.last_reply_generation)
+                .then(|| tokio::time::Instant::now() + FRAME_DEADLINE);
             loop {
                 match background.output.pop() {
                     Ok(reply) if reply.generation == generation && reply.seq == expected_seq => {
-                        let (processed, level) = reply.result?;
-                        self.last_reply_generation = generation;
-                        break (processed, level);
+                        match reply.outcome {
+                            None => {
+                                deadline = Some(tokio::time::Instant::now() + FRAME_DEADLINE);
+                                continue;
+                            }
+                            Some(Ok((processed, level))) => {
+                                self.last_reply_generation = generation;
+                                break (processed, level);
+                            }
+                            Some(Err(error)) => {
+                                self.last_reply_generation = generation;
+                                return Err(error);
+                            }
+                        }
                     }
-                    // Stale reply from a timed-out frame or an old
-                    // generation: discard it instead of returning it
-                    // as this frame's processed audio.
                     Ok(reply) if reply.generation != generation || reply.seq < expected_seq => {
                         continue;
                     }
@@ -1114,29 +1113,40 @@ impl Worker {
                 if !background.alive() {
                     return Err("Voice worker stopped".into());
                 }
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let wait = self
                     .wake_listener
                     .as_mut()
                     .ok_or("missing voice wake listener")?
                     .wait();
-                match tokio::time::timeout(remaining, wait).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => return Err(error.to_string()),
-                    Err(_) => {
-                        // Final check: the reply may have landed right
-                        // at the deadline.
-                        match background.output.pop() {
-                            Ok(reply)
-                                if reply.generation == generation && reply.seq == expected_seq =>
-                            {
-                                let (processed, level) = reply.result?;
-                                self.last_reply_generation = generation;
-                                break (processed, level);
-                            }
-                            _ => return Err("Voice processing deadline missed".into()),
+                match deadline {
+                    Some(deadline) => {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(remaining, wait).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => return Err(error.to_string()),
+                            Err(_) => match background.output.pop() {
+                                Ok(reply)
+                                    if reply.generation == generation
+                                        && reply.seq == expected_seq =>
+                                {
+                                    match reply.outcome {
+                                        Some(Ok((processed, level))) => {
+                                            self.last_reply_generation = generation;
+                                            break (processed, level);
+                                        }
+                                        Some(Err(error)) => {
+                                            self.last_reply_generation = generation;
+                                            return Err(error);
+                                        }
+                                        None => continue,
+                                    }
+                                }
+                                _ => return Err("Voice processing deadline missed".into()),
+                            },
                         }
                     }
+                    None => wait.await.map_err(|error| error.to_string())?,
                 }
             }
         };
@@ -1161,9 +1171,6 @@ impl Worker {
     fn advance_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.publish_generation();
-        // Drain dead replies from the prior generation so they never
-        // sit in the reply ring (the seq check discards them anyway;
-        // draining keeps the small ring from filling with corpses).
         if let Engine::Background(background) = &mut self.engine {
             while background.output.pop().is_ok() {}
         }
@@ -1205,7 +1212,6 @@ mod tests {
         let mut frame = [0.1; FRAME];
         assert!(expander.process(&mut frame, 0.9, true));
         assert!(frame.iter().all(|sample| *sample > 0.05));
-        // Short pause: hold keeps it open.
         for _ in 0..EXPANDER_HOLD_FRAMES - 1 {
             let mut pause = [0.1; FRAME];
             expander.process(&mut pause, 0.0, true);
@@ -1214,13 +1220,11 @@ mod tests {
         let mut pause = [0.1; FRAME];
         expander.process(&mut pause, 0.0, true);
         assert!(!expander.open);
-        // Long pause: gain settles at the -18 dB floor, not silence.
         for _ in 0..100 {
             let mut pause = [0.1; FRAME];
             expander.process(&mut pause, 0.0, true);
         }
         assert!((expander.gain - EXPANDER_FLOOR).abs() < 0.01);
-        // Disabled: exact passthrough.
         let mut dry = [0.2; FRAME];
         assert!(expander.process(&mut dry, 0.0, false));
         assert_eq!(dry, [0.2; FRAME]);
@@ -1330,6 +1334,29 @@ mod tests {
             );
             previous = frame[FRAME - 1];
         }
+    }
+
+    #[tokio::test]
+    async fn slow_generation_reset_is_outside_frame_deadline() {
+        let settings = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                auto_leveling: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut worker = Worker::new_background_for_test(settings).unwrap();
+        let mut warm = [0.05; FRAME];
+        worker.process(&mut warm).await.unwrap();
+        TEST_RESET_DELAY_MS.store(120, Ordering::Release);
+        worker.reset().unwrap();
+        let started = Instant::now();
+        let mut frame = [0.05; FRAME];
+        let result = worker.process(&mut frame).await;
+        TEST_RESET_DELAY_MS.store(0, Ordering::Release);
+        result.expect("slow reset must not consume the frame deadline");
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        assert!(frame.iter().all(|sample| sample.is_finite()));
     }
 
     #[tokio::test]
@@ -1681,9 +1708,6 @@ mod tests {
 
     #[tokio::test]
     async fn stale_reply_from_timed_out_frame_is_discarded_not_shifted() {
-        // Distinct sentinels: frame 1's late reply carries 0.25, frame 2's
-        // own reply carries 0.75, and both inputs are dry 0.1. Frame 2
-        // must return exactly its own (generation, seq) reply.
         let settings = VoiceSettings {
             voice_chain: VoiceChainConfig {
                 auto_leveling: true,
@@ -1722,15 +1746,12 @@ mod tests {
             wake_listener: None,
         };
 
-        // Frame 1: no worker thread answers, so it misses its deadline
-        // and dry-bypasses with backoff, exactly like a timed-out frame.
         let mut frame1 = [0.1; FRAME];
         worker.process(&mut frame1).await.unwrap();
         assert_eq!(frame1, [0.1; FRAME], "frame 1 dry-bypasses");
         assert_eq!(worker.next_seq, 1);
         assert!(worker.disabled, "frame 1 timeout disables with backoff");
 
-        // Frame 1's reply lands late, ahead of frame 2's own reply.
         worker.disabled = false;
         worker.retry_at = Instant::now();
         let generation = worker.generation;
@@ -1738,14 +1759,14 @@ mod tests {
             .push(Reply {
                 generation,
                 seq: 1,
-                result: Ok(([0.25; FRAME], Level::new(true))),
+                outcome: Some(Ok(([0.25; FRAME], Level::new(true)))),
             })
             .expect("stale reply queued");
         output_tx
             .push(Reply {
                 generation,
                 seq: 2,
-                result: Ok(([0.75; FRAME], Level::new(true))),
+                outcome: Some(Ok(([0.75; FRAME], Level::new(true)))),
             })
             .expect("fresh reply queued");
 
@@ -1760,10 +1781,6 @@ mod tests {
 
     #[tokio::test]
     async fn background_worker_thread_signals_reply_wake_without_timeout() {
-        // Real background thread + split job/reply wakes (H5): every
-        // frame must complete via the reply wakeup, never by timeout
-        // (a stolen/shared wakeup would trip the 20 ms deadline, dry
-        // bypass, and disable the worker).
         let settings = VoiceSettings {
             suppression: Suppression::Rnnoise,
             voice_chain: VoiceChainConfig {
@@ -1785,9 +1802,6 @@ mod tests {
             assert_eq!(frame, [0.1f32; FRAME], "passthrough must not alter samples");
             assert!(!worker.disabled, "frame must not time out into bypass");
         }
-        // Correct wakeup routing completes every frame almost
-        // immediately; a stolen/missing reply wakeup would burn the
-        // full 20 ms deadline on every frame (final-pop rescue only).
         assert!(
             started.elapsed() < Duration::from_millis(300),
             "20 passthrough frames took {:?}; reply wakeup is not firing",

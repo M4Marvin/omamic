@@ -20,7 +20,6 @@ pub fn outputs() -> Result<Vec<Endpoint>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     Ok((0..devices.get_nbr_devices()?)
         .filter_map(|i| devices.get_device_at_index(i).ok())
-        // Mirroring CABLE Input would re-enter the virtual mic and howl.
         .filter(|device| !super::is_cable(device))
         .filter_map(|device| {
             Endpoint::new(
@@ -34,8 +33,6 @@ pub fn outputs() -> Result<Vec<Endpoint>> {
 pub fn select(route: &Route) -> Result<Device> {
     let enumerator = DeviceEnumerator::new()?;
     let device = match route {
-        // Activating an endpoint that is not attached can leave it invalid
-        // after it comes back.
         Route::Mirror { name: Some(id) } => match enumerator.get_device(id)? {
             device if device.get_state()? == DeviceState::Active => device,
             _ => return Err("the chosen output is not connected".into()),

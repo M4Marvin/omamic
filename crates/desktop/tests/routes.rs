@@ -1,4 +1,3 @@
-//! Real agent + private sound server, no hardware or global routing changes.
 #![cfg(target_os = "linux")]
 use omamic_core::transport::{self, Control};
 use omamic_state::{
@@ -130,7 +129,6 @@ async fn enroll(connection: &quinn::Connection, fixture: &mut Fixture) {
         other => panic!("expected PairFinal Committed, got {other:?}"),
     }
 }
-/// Echoes the daemon's stderr and reports each approval question it asks.
 fn watch_prompts(
     mut stderr: std::process::ChildStderr,
 ) -> tokio::sync::mpsc::UnboundedReceiver<()> {
@@ -187,11 +185,9 @@ enum Sound<'a> {
     Pulse { script: &'a str },
 }
 
-/// omamic confined to a test's private sound server, with its state under `state`.
 fn omamic(runtime: &std::path::Path, state: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_omamic"));
     command
-        // Keep the private fixture from advertising on the user's LAN.
         .env("OMAMIC_DISABLE_DISCOVERY", "1")
         .env("PATH", runtime)
         .env("XDG_STATE_HOME", state)
@@ -277,24 +273,23 @@ async fn serve_sound(directory: &std::path::Path, sound: Sound<'_>) -> Vec<Child
     }
 }
 
-/// Writes a fresh desktop identity bound to `address` and returns its
-/// certificate.
 fn write_identity(state: &std::path::Path, address: std::net::SocketAddr) -> Vec<u8> {
     use std::os::unix::fs::PermissionsExt;
     let desktop = rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
     let cert = desktop.cert.der().to_vec();
     fs::create_dir(state).unwrap();
     fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
-    let identity = serde_json::json!({"registry_version":1,
-        "certificate":cert, "private_key":desktop.signing_key.serialize_der(),
-        "bind":address, "trust":{"phones":[]}});
+    let identity = serde_json::json!({
+        "certificate": cert,
+        "private_key": desktop.signing_key.serialize_der(),
+        "bind": address,
+    });
     let path = state.join("identity.json");
     fs::write(&path, identity.to_string()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     cert
 }
 
-/// A phone endpoint with its own new identity that trusts `desktop`.
 fn phone_endpoint(desktop: &[u8]) -> quinn::Endpoint {
     let phone = rcgen::generate_simple_self_signed(vec!["omamic.local".into()]).unwrap();
     let mut endpoint = transport::client_endpoint_v3("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -308,7 +303,6 @@ fn phone_endpoint(desktop: &[u8]) -> quinn::Endpoint {
     );
     endpoint
 }
-/// Starts a private sound server and the agent, and pairs one phone with it.
 async fn start(name: &str, sound: Sound<'_>) -> Agent {
     let mut nonce = [0; 8];
     getrandom::fill(&mut nonce).unwrap();
@@ -390,7 +384,6 @@ fn acquire(expected_generation: Option<u64>) -> ClientMessage {
 fn stop(stream: Stream) -> ClientMessage {
     ClientMessage::Stop { stream }
 }
-/// The status the agent answers with.
 async fn status(
     control: &mut Control,
     id: u32,
@@ -402,14 +395,12 @@ async fn status(
     }
 }
 
-/// The code the agent refuses with.
 async fn refused(control: &mut Control, id: u32, message: ClientMessage) -> Code {
     match rpc(control, id, message).await {
         ServerReply::Error { code } => code,
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
-/// The (generation, owner, owned) the agent answers with.
 async fn ownership(
     control: &mut Control,
     id: u32,
@@ -433,7 +424,6 @@ async fn routes(control: &mut Control, id: u32) -> DesktopRoutes {
         other => panic!("expected the routes, got {other:?}"),
     }
 }
-/// Waits for the agent to push routes that resolve to the given output.
 async fn followed(control: &mut Control, resolved: Option<&str>) -> DesktopRoutes {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -451,7 +441,6 @@ async fn followed(control: &mut Control, resolved: Option<&str>) -> DesktopRoute
         }
     }
 }
-/// A sound-server tool aimed at the test's private server.
 fn tool(directory: &std::path::Path, program: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -462,7 +451,6 @@ fn tool(directory: &std::path::Path, program: &str) -> Command {
     command
 }
 
-/// Runs a tool against the private server and returns what it printed.
 fn run(directory: &std::path::Path, program: &str, args: &[&str]) -> String {
     let output = tool(directory, program).args(args).output().unwrap();
     assert!(output.status.success(), "{program} {args:?}: {output:?}");
@@ -492,7 +480,6 @@ async fn connect(
     (connection, control)
 }
 
-/// Writes 0.25 to both channels of a stereo player until it closes.
 fn play_tone(player: &mut Child) {
     let mut tone = player.stdin.take().unwrap();
     std::thread::spawn(move || {
@@ -528,7 +515,6 @@ fn private_routes() -> Sound<'static> {
     }
 }
 
-/// A phone that owns the agent's audio.
 async fn owner(agent: &Agent) -> (quinn::Connection, Control) {
     let (connection, mut control) = connect(&agent.endpoint, agent.address).await;
     status(&mut control, 1, ClientMessage::GetState {}).await;
@@ -771,7 +757,6 @@ async fn a_second_phone_takes_over_only_with_the_current_generation() {
     .await;
 
     let other_endpoint = phone_endpoint(&cert);
-    // Avoid fixture bursts hitting the production handshake admission limit.
     tokio::time::sleep(Duration::from_secs(1)).await;
     enroll(&dial(&other_endpoint, address).await, &mut fixture).await;
     let (other, mut other_control) = connect(&other_endpoint, address).await;
@@ -836,11 +821,10 @@ async fn a_second_phone_takes_over_only_with_the_current_generation() {
     let _ = tokio::time::timeout(Duration::from_secs(3), other.closed())
         .await
         .unwrap();
-    // Trust lives in trust.json now; identity.json keeps only the
-    // desktop keypair/bind (its legacy nested trust stays empty).
     let identity: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("identity.json")).unwrap()).unwrap();
-    assert_eq!(identity["trust"]["phones"].as_array().unwrap().len(), 0);
+    assert!(identity.get("trust").is_none());
+    assert!(identity.get("certificate").is_some());
     let trust_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let trust: serde_json::Value =
@@ -920,8 +904,6 @@ async fn longest_pause(connection: &quinn::Connection, window: Duration) -> Dura
     longest
 }
 
-/// Waits for the agent to follow `resolved` and returns the longest pause
-/// between captured packets around that change.
 async fn longest_gap(
     connection: &quinn::Connection,
     control: &mut Control,
@@ -1060,7 +1042,6 @@ async fn the_default_output_is_followed_without_reopening_the_capture() {
     connection.close(0u8.into(), b"test complete");
 }
 
-/// omamic left these behind when it was killed; it must replace them.
 const PULSE: &str = r#"
 load-module module-native-protocol-unix
 load-module module-null-sink sink_name=test.a sink_properties='device.description="Output A" device.class=sound'
@@ -1071,7 +1052,6 @@ load-module module-remap-source source_name=omamic.microphone master=omamic.micr
 set-default-sink test.a
 "#;
 
-/// How many `kind` objects named `name` the private PulseAudio lists.
 fn pulse_named(directory: &std::path::Path, kind: &str, name: &str) -> usize {
     run(directory, "pactl", &["list", "short", kind])
         .lines()
@@ -1210,9 +1190,6 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
     play_tone(&mut player);
     let mut fixture = agent.fixture;
     fixture.children.push(player);
-    // A null sink sleeps through its first default-latency block (about two
-    // seconds after the server starts) before it renders at the latency the
-    // capture asks for, so the steady flow is measured from the first packet.
     tokio::time::timeout(Duration::from_secs(3), connection.read_datagram())
         .await
         .expect("no computer audio")
@@ -1424,8 +1401,6 @@ async fn sigterm_while_streaming_mic_shuts_down_cleanly() {
             }
         })
     };
-    // The stream must be demonstrably active (Start acknowledged above,
-    // datagrams actually flowing) before SIGTERM is sent.
     let activated = Instant::now();
     while sent_ok.load(std::sync::atomic::Ordering::Acquire) < 10 {
         assert!(

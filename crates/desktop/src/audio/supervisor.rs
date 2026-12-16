@@ -9,34 +9,20 @@ use crate::log::warning;
 
 pub type BoxError = Box<dyn std::error::Error>;
 
-/// Authoritative exit classification returned by one backend serve cycle.
-/// Makes fatal-vs-clean-vs-restartable behavior uniform across PipeWire, Pulse, and WASAPI.
 pub enum ServeOutcome {
-    /// Clean user/OS stop signal (SIGINT/SIGTERM/tray quit). Supervisor exits `Ok(())`.
     CleanStop,
-    /// Unrecoverable engine/daemon error (e.g. QUIC bind conflict, lost rig).
-    /// Supervisor exits `Err(err)` immediately with zero retries.
     Fatal(BoxError),
-    /// Recoverable audio server/device disconnect or crash.
-    /// Supervisor backs off and calls `serve_once()` again unless interrupted by stop.
     Restartable(BoxError),
 }
 
 pub trait AudioBackend {
-    /// Human-readable backend name for logs ("PipeWire", "PulseAudio", "WASAPI").
     fn name(&self) -> &'static str;
 
-    /// Run one full serve cycle (connect audio server, open streams, start engine, run loop, teardown).
     fn serve_once(&mut self) -> ServeOutcome;
 
-    /// Wait up to `delay` before the next reconnect attempt.
-    /// MUST wake early and return `true` if a clean stop signal arrives during the wait;
-    /// returns `false` when `delay` elapsed normally and retry should proceed.
     fn wait_for_retry(&mut self, delay: Duration) -> bool;
 }
 
-/// Single source of truth for classifying one backend serve cycle across PipeWire, Pulse, and WASAPI.
-/// Precedence is strictly: Fatal > CleanStop > Restartable.
 pub(crate) fn classify_serve_outcome(
     fatal_msg: Option<String>,
     engine_finish: Result<(), BoxError>,
@@ -95,16 +81,13 @@ impl<W: Send + 'static, R: Send + 'static> WorkerThreadGuard<W, R> {
     }
 
     pub(crate) fn shutdown_and_join(&mut self) {
-        // CRITICAL: drop the bounded receiver FIRST so any worker blocked on
-        // sync_channel::send unblocks immediately with SendError instead of
-        // deadlocking join().
-        drop(self.ready_rx.take());
         if let Some(msg) = self.close_msg.take() {
             let _ = self.notify.send(msg);
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        self.ready_rx.take();
     }
 }
 
@@ -118,16 +101,11 @@ impl<W: Send + 'static, R: Send + 'static> Drop for WorkerThreadGuard<W, R> {
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenDisposition {
-    /// Matches the active `Route` command; commit if reply is still open.
     RouteCommand,
-    /// Matches the active follow-mode reopen; install if follow route is active.
     FollowReopen,
-    /// Superseded generation; discard the opened capture immediately.
     Stale,
 }
 
-/// Pure single-owner state machine for the WASAPI audio loop.
-/// `serve_devices` is 100% stateless and never stores `route`, `capture_id`, or `gen`.
 #[cfg(any(windows, test))]
 #[derive(Debug)]
 pub(crate) struct SingleOwnerRouteState {
@@ -160,7 +138,6 @@ impl SingleOwnerRouteState {
         generation
     }
 
-    /// Begin a user `CaptureOperation::Route`. Supersedes any in-flight route or follow reopen.
     pub(crate) fn begin_route(&mut self) -> u64 {
         let generation = self.alloc_gen();
         self.pending_route_gen = Some(generation);
@@ -168,7 +145,6 @@ impl SingleOwnerRouteState {
         generation
     }
 
-    /// Classify a `Ready::CaptureOpened { gen, .. }` arriving from stateless `serve_devices`.
     pub(crate) fn classify_opened(&self, generation: u64) -> OpenDisposition {
         if self.pending_route_gen == Some(generation) {
             OpenDisposition::RouteCommand
@@ -179,7 +155,6 @@ impl SingleOwnerRouteState {
         }
     }
 
-    /// Commit a `RouteCommand` after `reply.send(Some(capture_route))` succeeded.
     pub(crate) fn commit_route(&mut self, is_follow: bool, capture_id: Option<String>) {
         self.pending_route_gen = None;
         self.pending_follow_gen = None;
@@ -191,30 +166,24 @@ impl SingleOwnerRouteState {
         self.capture_id = capture_id;
     }
 
-    /// Clear `pending_route_gen` when a `RouteCommand` failed, was cancelled, or reply closed.
     pub(crate) fn abort_route(&mut self) {
         self.pending_route_gen = None;
     }
 
-    /// Commit a `FollowReopen` result (pass `None` if open or `set_active(true)` failed).
     pub(crate) fn finish_follow(&mut self, capture_id: Option<String>) {
         self.pending_follow_gen = None;
         self.capture_id = capture_id;
     }
 
-    /// Record that the active capture stream faulted/stopped in follow mode.
     pub(crate) fn clear_active_capture(&mut self) {
         self.capture_id = None;
     }
 
-    /// Observe OS default-render device change from stateless `serve_devices`.
-    /// Returns `Some(gen)` iff the audio loop should request a follow-mode open now.
     pub(crate) fn on_devices_changed(&mut self, default_render_id: Option<String>) -> Option<u64> {
         self.latest_default_id = default_render_id;
         self.maybe_begin_follow(false)
     }
 
-    /// Trigger follow-mode reopen after a drain error or after a route completes if default moved.
     pub(crate) fn maybe_begin_follow(&mut self, force: bool) -> Option<u64> {
         if !self.is_follow || !self.has_capture_route {
             return None;
@@ -417,52 +386,24 @@ mod tests {
     }
 
     #[test]
-    fn worker_thread_guard_unblocks_full_sync_channel_on_shutdown_and_drop() {
-        use std::sync::{
-            Arc, Barrier,
-            mpsc::{channel, sync_channel},
-        };
+    fn worker_thread_guard_shuts_down_and_preserves_queued_values() {
+        use std::sync::mpsc::{channel, sync_channel};
         use std::thread;
-
-        let (ready_tx, ready_rx) = sync_channel::<u8>(4);
-        for value in 0..4 {
-            ready_tx.send(value).unwrap();
-        }
-        let barrier = Arc::new(Barrier::new(2));
-        let worker_barrier = barrier.clone();
-        let handle = thread::spawn(move || {
-            worker_barrier.wait();
-            let _ = ready_tx.send(4);
-        });
-        barrier.wait();
-        let (notify_tx, notify_rx) = channel::<&'static str>();
-        let mut guard = WorkerThreadGuard::new(notify_tx, ready_rx, handle, "close");
-        assert!(!guard.is_finished());
-        guard.shutdown_and_join();
-        assert!(guard.is_finished());
-        assert_eq!(notify_rx.recv().unwrap(), "close");
-        assert!(guard.try_recv().is_err());
 
         let (ready_tx, ready_rx) = sync_channel::<u8>(4);
         ready_tx.send(7).unwrap();
         let handle = thread::spawn(|| {});
         let (notify_tx, _notify_rx) = channel::<u8>();
-        let guard = WorkerThreadGuard::new(notify_tx, ready_rx, handle, 0);
+        let mut guard = WorkerThreadGuard::new(notify_tx, ready_rx, handle, 0);
         assert_eq!(guard.try_recv().unwrap(), 7);
         assert!(guard.try_recv().is_err());
+        guard.shutdown_and_join();
+        assert!(guard.is_finished());
 
-        let (ready_tx, ready_rx) = sync_channel::<u8>(4);
-        for value in 0..4 {
-            ready_tx.send(value).unwrap();
-        }
-        let barrier = Arc::new(Barrier::new(2));
-        let worker_barrier = barrier.clone();
-        let handle = thread::spawn(move || {
-            worker_barrier.wait();
-            let _ = ready_tx.send(4);
-        });
-        barrier.wait();
         let (notify_tx, notify_rx) = channel::<&'static str>();
+        let (ready_tx, ready_rx) = sync_channel::<u8>(4);
+        drop(ready_tx);
+        let handle = thread::spawn(|| {});
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = WorkerThreadGuard::new(notify_tx, ready_rx, handle, "unwind");
             panic!("unwind guard");

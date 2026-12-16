@@ -1,11 +1,3 @@
-//! Single-writer persistence actor: every settings/trust write runs
-//! strictly FIFO, one at a time, on a blocking thread, so concurrent
-//! saves can never race or clobber fields the caller did not touch
-//! (every save carries the full PersistedSettings/TrustStore value).
-//!
-//! All on-disk paths live behind DesktopStore: callers never pass a
-//! raw file path to a trust/settings writer, so overwriting
-//! identity.json with a trust store is impossible at compile time.
 use crate::coordinator::CoordinatorInput;
 use crate::log::warning;
 use omamic_state::desktop::DesktopEvent;
@@ -16,12 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const SETTINGS_LIMIT: usize = 16 * 1024;
 const TRUST_LIMIT: usize = 64 * 1024;
-/// identity.rs stores at most 32 KiB encoded (64 KiB once protected).
-const IDENTITY_LIMIT: usize = 64 * 1024;
 
-/// Startup settings plus the trust-derived paired-empty projection,
-/// computed by server::load_startup_settings (the store itself only
-/// returns the persisted settings value).
 #[derive(Clone)]
 pub struct LoadedSettings {
     pub settings: PersistedSettings,
@@ -29,15 +16,9 @@ pub struct LoadedSettings {
     pub trust: Result<TrustStore, String>,
 }
 
-/// Why a persist failed. The split is the durability contract shared by
-/// trust and settings: WriteFailed means the on-disk state is
-/// unchanged; SyncUncertain means the atomic rename already landed
-/// but the directory sync failed, so durability is uncertain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersistError {
-    /// Failed before atomic rename; on-disk state is unchanged.
     WriteFailed(String),
-    /// Atomic rename succeeded but dirsync/fsync failed; durability is uncertain.
     SyncUncertain(String),
 }
 
@@ -57,9 +38,6 @@ impl std::fmt::Display for PersistError {
 
 impl std::error::Error for PersistError {}
 
-/// Owns every on-disk path of the desktop state directory. The fields
-/// and path helpers are private: trust/settings callers cannot name a
-/// file at all, let alone identity.json.
 #[derive(Clone, Debug)]
 pub struct DesktopStore {
     dir: PathBuf,
@@ -82,9 +60,6 @@ impl DesktopStore {
         self.dir.join("settings.json")
     }
 
-    /// Loads settings, migrating legacy v2 JSON when the v3 shape does not
-    /// parse. Absent or unreadable settings fall back to defaults (a corrupt
-    /// file is quarantined beside the original first).
     pub fn load_settings(&self) -> PersistedSettings {
         let path = self.settings_path();
         let bytes = match crate::platform::read_limited(&path, SETTINGS_LIMIT) {
@@ -101,69 +76,29 @@ impl DesktopStore {
                 return PersistedSettings::default();
             }
         };
-        if let Ok(settings) = serde_json::from_slice::<PersistedSettings>(&bytes) {
-            return settings;
-        }
-        match PersistedSettings::from_v2_json(&bytes) {
+        match serde_json::from_slice::<PersistedSettings>(&bytes) {
             Ok(settings) => settings,
             Err(error) => {
-                warning!("settings are not valid v2 or v3 JSON ({error}); quarantining");
+                warning!("settings are not valid v3 JSON ({error}); quarantining");
                 quarantine(&path);
                 PersistedSettings::default()
             }
         }
     }
 
-    /// Loads the trust store. trust.json wins: v3 shape first, then
-    /// legacy v2 migration; any error other than NotFound fails
-    /// closed with Err, never an empty store. When trust.json is
-    /// absent, the phones nested under identity.json's trust field
-    /// are migrated (read-only; identity.json is never written here);
-    /// no files at all means an empty store.
     pub fn load_trust(&self) -> Result<TrustStore, String> {
         match crate::platform::read_limited(&self.trust_path(), TRUST_LIMIT) {
-            Ok(bytes) => {
-                if let Ok(trust) = serde_json::from_slice::<TrustStore>(&bytes) {
-                    return Ok(trust);
-                }
-                TrustStore::from_v2_json(&bytes)
-                    .map_err(|error| format!("invalid trust file: {error}"))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.migrate_legacy_identity()
-            }
+            Ok(bytes) => serde_json::from_slice::<TrustStore>(&bytes)
+                .map_err(|error| format!("invalid trust file: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TrustStore::default()),
             Err(error) => Err(format!("unable to read trust file: {error}")),
         }
     }
 
-    /// Loads (or creates) the desktop identity through the private
-    /// identity path: the only sanctioned way to reach identity.json
-    /// outside the store itself.
     pub fn load_or_create_identity(
         &self,
     ) -> std::result::Result<crate::identity::Identity, Box<dyn std::error::Error>> {
         crate::identity::load_or_create(&self.identity_path())
-    }
-
-    fn migrate_legacy_identity(&self) -> Result<TrustStore, String> {
-        let stored = match crate::platform::read_limited(&self.identity_path(), IDENTITY_LIMIT) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(TrustStore::default());
-            }
-            Err(error) => return Err(format!("unable to read identity file: {error}")),
-        };
-        let plain = crate::platform::unprotect(&stored)
-            .map_err(|error| format!("unable to unprotect identity file: {error}"))?;
-        let value: serde_json::Value = serde_json::from_slice(&plain)
-            .map_err(|error| format!("invalid identity file: {error}"))?;
-        let trust = value
-            .get("trust")
-            .ok_or_else(|| "identity file has no nested trust field".to_string())?;
-        let bytes = serde_json::to_vec(trust)
-            .map_err(|error| format!("invalid nested legacy trust: {error}"))?;
-        TrustStore::from_v2_json(&bytes)
-            .map_err(|error| format!("invalid legacy trust file: {error}"))
     }
 
     pub fn write_trust(&self, trust: &TrustStore) -> Result<(), PersistError> {
@@ -216,10 +151,6 @@ enum PersistKind {
     Settings,
 }
 
-/// Reports one persist outcome. SyncUncertain reports Err FIRST
-/// and only then StorageDurabilityUncertain: the file was replaced,
-/// so the core must fail closed rather than trust the save, and it must
-/// never see Ok for a rename whose durability is unknown.
 fn emit_result(
     events: &mpsc::UnboundedSender<CoordinatorInput>,
     kind: PersistKind,
@@ -244,7 +175,6 @@ fn emit_result(
     }
 }
 
-/// Cloneable handle to the single writer task.
 #[derive(Clone)]
 pub struct PersistenceHandle {
     tx: mpsc::UnboundedSender<PersistCommand>,
@@ -325,9 +255,6 @@ impl PersistenceHandle {
         }
     }
 
-    /// Resolves after every previously queued write has completed.
-    /// Send, timeout, and dropped-acknowledgement failures are returned
-    /// so callers can log them instead of assuming durability.
     pub async fn flush(&self) -> Result<(), String> {
         let (done, rx) = oneshot::channel();
         self.tx
@@ -363,31 +290,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
-    }
-
-    fn parse_identity(bytes: &[u8]) -> crate::identity::Identity {
-        let plain = crate::platform::unprotect(bytes).expect("unprotect identity");
-        serde_json::from_slice(&plain).expect("identity parses")
-    }
-
-    #[test]
-    fn settings_load_migrates_legacy_v2_json_preserving_fields() {
-        let dir = scratch("v2");
-        let path = dir.join("settings.json");
-        std::fs::write(
-            &path,
-            br#"{"revision":7,"route":{"Mirror":{"name":null}},"label":null,"voice":{"suppression":"rnnoise","level":"balanced","voice_chain":{"high_pass":true,"voice_gate_expander":false,"auto_leveling":true},"eq_db":[1,-2,3]},"trusted":true,"check_updates":false}"#,
-        )
-        .expect("write v2 settings");
-        let loaded = DesktopStore::open(dir.clone()).load_settings();
-        assert_eq!(loaded.revision, Revision(7));
-        assert!(loaded.saved_trusted);
-        assert!(!loaded.check_updates, "check_updates preserved");
-        assert_eq!(loaded.voice.suppression, Suppression::Rnnoise);
-        assert_eq!(loaded.voice.eq_db[0].get(), 1);
-        assert_eq!(loaded.voice.eq_db[1].get(), -2);
-        assert!(!loaded.voice.voice_chain.voice_gate_expander);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -431,7 +333,6 @@ mod tests {
         handle.save_settings(OpId(2), second.clone());
         handle.flush().await.expect("flush completes");
 
-        // Acknowledgements arrive in FIFO order, both successful.
         for expected_op in [OpId(1), OpId(2)] {
             let event = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv())
                 .await
@@ -448,50 +349,6 @@ mod tests {
         let loaded = store.load_settings();
         assert_eq!(loaded, second, "last write wins, whole value preserved");
         assert!(!loaded.check_updates);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn desktop_store_migrates_legacy_nested_identity_without_modifying_identity_json() {
-        let dir = scratch("migrate");
-        let mut trust = omamic_core::session::Trust::default();
-        trust = trust.approve(&[3], "Phone", 0, None).expect("seed phone");
-        let identity = crate::identity::Identity {
-            registry_version: 1,
-            certificate: vec![1],
-            private_key: vec![2],
-            bind: "127.0.0.1:47165".parse().expect("bind"),
-            trust,
-        };
-        let identity_path = dir.join("identity.json");
-        crate::identity::save(&identity_path, &identity).expect("seed identity");
-        let before = std::fs::read(&identity_path).expect("read identity");
-
-        let store = DesktopStore::open(dir.clone());
-        let migrated = store.load_trust().expect("legacy nested trust migrates");
-        assert_eq!(migrated.len(), 1);
-        let phone = migrated
-            .phones()
-            .first()
-            .expect("migrated phone")
-            .certificate()
-            .clone();
-        assert_eq!(phone.as_bytes(), &[3]);
-        store.write_trust(&migrated).expect("write trust");
-
-        let after = std::fs::read(&identity_path).expect("re-read identity");
-        assert_eq!(
-            after, before,
-            "identity.json must be untouched byte-for-byte"
-        );
-        let parsed = parse_identity(&after);
-        assert_eq!(parsed.certificate, vec![1]);
-        assert_eq!(parsed.private_key, vec![2]);
-        assert!(parsed.trust.contains(&[3]), "identity keypair/trust intact");
-        let trust_bytes = std::fs::read(dir.join("trust.json")).expect("trust.json written");
-        let stored: TrustStore =
-            serde_json::from_slice(&trust_bytes).expect("trust.json parses as TrustStore");
-        assert!(stored.contains(&phone));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -522,7 +379,6 @@ mod tests {
             OpId(2),
             Err(PersistError::SyncUncertain("dirsync failed".into())),
         );
-        // Trust: Err first, then StorageDurabilityUncertain. Never Ok.
         match events_rx.recv().await.expect("trust persisted event") {
             CoordinatorInput::Desktop(DesktopEvent::TrustPersisted { op, result }) => {
                 assert_eq!(op, OpId(1));
@@ -534,7 +390,6 @@ mod tests {
             CoordinatorInput::Desktop(DesktopEvent::StorageDurabilityUncertain) => {}
             _other => panic!("expected StorageDurabilityUncertain second"),
         }
-        // Settings: same fail-closed ordering (sibling parity).
         match events_rx.recv().await.expect("settings persisted event") {
             CoordinatorInput::Desktop(DesktopEvent::SettingsPersisted { op, result }) => {
                 assert_eq!(op, OpId(2));

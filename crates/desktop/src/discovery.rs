@@ -21,7 +21,6 @@ fn service_info(name: &str, id: &str, port: u16) -> omamic_core::transport::Resu
 }
 
 impl Publisher {
-    /// Blocking constructor for setup before the async runtime starts.
     pub fn try_new(name: &str, id: &str, port: u16) -> omamic_core::transport::Result<Self> {
         if std::env::var_os("OMAMIC_DISABLE_DISCOVERY").is_some() {
             return Ok(Self(None));
@@ -35,8 +34,6 @@ impl Publisher {
         Ok(Self(Some(daemon)))
     }
 
-    /// Creates and registers the mDNS service on the blocking pool. Async
-    /// callers must use this instead of try_new on a current-thread runtime.
     pub async fn start(name: &str, id: &str, port: u16) -> omamic_core::transport::Result<Self> {
         let name = name.to_owned();
         let id = id.to_owned();

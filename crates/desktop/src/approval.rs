@@ -7,7 +7,6 @@ pub struct Request<'a> {
     pub name: &'a str,
     pub address: IpAddr,
     pub code: &'a str,
-    /// Name and last-seen time of the phone that allowing this forgets.
     pub replaces: Option<(&'a str, u64)>,
 }
 
@@ -43,7 +42,6 @@ fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// How a pairing prompt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Allowed,
@@ -51,8 +49,6 @@ pub enum Answer {
     Unanswered,
 }
 
-/// `None` when no prompt can be shown. The prompt is withdrawn, unanswered,
-/// once `abandoned` completes or the approval window ends.
 #[cfg(target_os = "linux")]
 pub async fn approve(request: &Request<'_>, abandoned: impl Future<Output = ()>) -> Option<Answer> {
     let mut abandoned = std::pin::pin!(abandoned);
@@ -73,8 +69,6 @@ mod terminal {
     use std::sync::OnceLock;
     use tokio::sync::{Mutex, mpsc};
 
-    /// One thread owns stdin for the life of the process: a reader per prompt
-    /// would outlive an expired prompt and swallow the next answer.
     fn lines() -> &'static Mutex<mpsc::Receiver<String>> {
         static LINES: OnceLock<Mutex<mpsc::Receiver<String>>> = OnceLock::new();
         LINES.get_or_init(|| {
@@ -122,11 +116,8 @@ mod notification {
     use std::pin::Pin;
     use zbus::Variant;
 
-    /// The NotificationClosed reason for a notification the user dismissed.
     const DISMISSED_BY_USER: u32 = 2;
 
-    /// `Err` only when no server can show buttons; dismissing the
-    /// notification is a refusal.
     pub async fn ask(
         request: &Request<'_>,
         abandoned: Pin<&mut impl Future<Output = ()>>,
@@ -148,10 +139,7 @@ mod notification {
         } else {
             request.details()
         };
-        // One stream keeps bus order: servers send ActionInvoked and then
-        // NotificationClosed, and separate streams could see the close first.
         let mut signals = proxy.receive_all_signals().await?;
-        // Critical urgency keeps the notification on screen until answered.
         let hints = HashMap::from([("urgency", Variant::U8(2))]);
         let id: u32 = proxy
             .call(
@@ -177,8 +165,6 @@ mod notification {
         Ok(Answer::Unanswered)
     }
 
-    /// The person's answer to notification `id`. Signals that cannot be
-    /// decoded come from the bus, not from omamic, and are skipped.
     async fn answer(
         signals: &mut (impl futures_lite::Stream<Item = zbus::Message> + Unpin),
         id: u32,
@@ -257,7 +243,6 @@ mod toast {
     const APP_ID: PCWSTR = w!("omamic");
     const ACTIVATOR: GUID = GUID::from_u128(0xBFD99F34_90AE_4D6D_A33A_6EB4D6FCC2A4);
 
-    /// One slot: `Hub::begin_pairing` lets only one prompt be open at a time.
     static PENDING: Mutex<Option<(u64, mpsc::Sender<Result<Answer>>)>> = Mutex::new(None);
 
     fn settle(id: u64, answer: Result<Answer>) {
@@ -284,8 +269,6 @@ mod toast {
         }
     }
 
-    /// The notification center drops the toast by itself once the request
-    /// expires, even if omamic is gone by then.
     fn expiry() -> Result<IReference<DateTime>> {
         const UNIX_EPOCH_SINCE_1601: i64 = 116_444_736_000_000_000;
         let deadline = std::time::SystemTime::now() + APPROVAL_WINDOW;

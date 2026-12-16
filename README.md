@@ -24,8 +24,9 @@ in. One device, one connection.
   processing.
 - **Both directions:** your voice goes to the computer; the computer's audio
   comes back to the phone (listen-back).
-- **Local-only:** encrypted QUIC/TLS over Wi-Fi or USB. No cloud, no accounts,
-  no telemetry.
+- **Local-only:** encrypted QUIC/TLS over Wi-Fi or USB. No cloud audio, no
+  accounts, no telemetry. On Windows the tray checks GitHub Releases daily for
+  updates; turn it off in Settings.
 - **Native PipeWire mic:** shows up as **omamic Microphone** — works directly
   with dictation tools, browsers, and Discord.
 - **Phone is the UI:** the computer runs a tiny background service called

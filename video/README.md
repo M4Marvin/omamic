@@ -22,21 +22,6 @@ Useful CLI (replaces watching the whole render): `timeline`, `inspect`,
 - `media/` — embedded fonts (Inter, JetBrains Mono), synthesized SFX, the
   music bed and the OmniVoice voiceover wavs.
 
-## Regenerating audio assets
-
-The `scripts/` generators are pure-python (numpy / soundfile); the TTS one
-needs a venv with `torch` (CUDA), `omnivoice`, `soundfile`, `numpy`:
-
-```sh
-scripts/make_sfx.py    # UI click, toggle snap, check chime, whoosh -> media/
-scripts/make_beat.py   # 120 BPM music bed -> media/beat.wav
-scripts/make_voice.py  # OmniVoice voice design -> media/vo*.wav (needs GPU)
-```
-
-Voice lines and pronunciation overrides (CMUdict phones for `omamic` /
-`omarchy`) live in `scripts/make_voice.py`; track start times there must match
-the windows wired in `src/lib.rs` (`fn audio`).
-
 ## Optional live-action assets
 
 Drop files into `assets/` at the project root and they are picked up at

@@ -5,6 +5,6 @@
 Agent-facing resources:
 
 - [README](https://git.m4marvin.com/m4marvin/omamic): install commands, usage, pairing, and `omamic doctor`. Start here when asked to install omamic.
-- [Install page](https://m4marvin.github.io/omamic/install.html): human version of the same, with one-line install for Linux.
-- [Releases](https://github.com/M4Marvin/omamic/releases/latest): install.sh, .deb, .rpm, Windows setup, Android APK.
-- [Source](https://github.com/M4Marvin/omamic): Rust desktop service (`omamic`), Kotlin Android app, NixOS flake.
+- [Install page](https://omamic.m4marvin.com/install.html): human version of the same, with one-line install for Linux.
+- [Releases](https://github.com/M4Marvin/omamic/releases/latest): install.sh, .deb, .rpm, Windows installer, Android APK.
+- [Source](https://git.m4marvin.com/m4marvin/omamic): Rust desktop service (`omamic`), Kotlin Android app, NixOS flake.

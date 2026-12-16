@@ -39,16 +39,8 @@ default — the network between them is all the infrastructure there is.
 
 ## The no list
 
-- No accounts, no cloud, no telemetry. Everything stays on your network.
+- No accounts, no cloud audio, no telemetry. Everything stays on your network.
 - No server component. The phone and the computer talk directly.
 - No settings that require understanding audio engineering to use.
 - No feature a physical device wouldn't have. Capability follows the metaphor.
 - No friction at install time. Every step added to setup is a user lost.
-
-## How omamic docs work
-
-Docs state what the app is now, not what it might become. A doc that drifts
-from reality gets deleted, not patched — stale documentation is worse than no
-documentation. Plans and audits live in branches and issues, not in `docs/`.
-What belongs here: `vision.md` (this file) and user-facing guides that ship
-with the app.

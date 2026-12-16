@@ -24,8 +24,9 @@ sale y del que entra. Un dispositivo, una conexión.
   físico trae su propio procesamiento.
 - **Ambas direcciones:** tu voz va a la computadora; el audio de la computadora
   vuelve al teléfono (escucha en retorno).
-- **Solo local:** QUIC/TLS cifrado por Wi-Fi o USB. Sin nube, sin cuentas, sin
-  telemetría.
+- **Solo local:** QUIC/TLS cifrado por Wi-Fi o USB. Sin nube para el audio, sin
+  cuentas, sin telemetría. En Windows la bandeja consulta GitHub Releases una vez
+  al día para buscar actualizaciones; se desactiva en Ajustes.
 - **Micrófono nativo en PipeWire:** aparece como **omamic Microphone** y
   funciona directo con herramientas de dictado, navegadores y Discord.
 - **El teléfono es la interfaz:** la computadora corre un pequeño servicio en
@@ -60,11 +61,7 @@ sudo pacman -Sy omamic-bin
 systemctl --user enable --now omamic
 ```
 
-En cualquier otro lado:
-
-```sh
-curl -fsSL https://github.com/M4Marvin/omamic/releases/latest/download/install.sh | sh
-```
+En cualquier otro lado, usa el script de instalación o los paquetes de la página de releases descritos en el [README](README.md#linux).
 
 El script instala omamic en `~/.local` y lo arranca cuando inicias sesión. No
 necesita root.
@@ -126,8 +123,8 @@ Cargo. Usa `mise exec -- cargo ...`, o `mise activate` en tu shell para que el
 `cargo` normal pase por el cache.
 
 ```sh
-packaging/fetch-model.sh target/model    # modelo DeepFilterNet, para tests
-export OMAMIC_DATA_DIR=$PWD/target/model   # nix develop lo fija por ti
+packaging/fetch-model.sh target/model
+export OMAMIC_DATA_DIR=$PWD/target/model
 cargo build --release -p omamic
 cargo test -p omamic-core -p omamic
 ```
@@ -136,8 +133,8 @@ La app de Android vive en `android/`. Necesita JDK 17, el SDK y NDK de
 Android, y `cargo-ndk`. `nix develop .#android` los prepara.
 
 ```sh
-android/gradlew -p android :app:assembleFossDebug   # sin anuncios ni librerías propietarias
-android/gradlew -p android :app:assemblePlayDebug   # versión Google Play, muestra anuncios de prueba de Google
+android/gradlew -p android :app:assembleFossDebug
+android/gradlew -p android :app:assemblePlayDebug
 ```
 
 ## Soporte

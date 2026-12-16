@@ -1,6 +1,6 @@
 omamic convierte tu teléfono en micrófono y altavoz de tu computadora. El audio viaja por tu propio Wi-Fi o por cable USB.
 
-También necesitas omamic en la computadora. Funciona en Linux (PipeWire o PulseAudio) y en Windows, y se descarga en https://m4marvin.github.io/omamic/es/
+También necesitas omamic en la computadora. Funciona en Linux (PipeWire o PulseAudio) y en Windows, y se descarga en https://omamic.m4marvin.com/
 
 <b>Micrófono</b>
 El teléfono aparece en la computadora como un micrófono normal, así que puedes elegirlo en llamadas, grabaciones y juegos.

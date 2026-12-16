@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: 2026-11-07
+Last updated: 2026-12-16
 
 omamic streams audio between your Android phone and your own computer over your local network. This policy covers the Android app and the `omamic` desktop service.
 
@@ -9,7 +9,7 @@ omamic streams audio between your Android phone and your own computer over your 
 - **Audio.** When you turn on microphone mode, the app captures audio from your phone's microphone and sends it to the computer you paired, and only to that computer. In listening mode it receives audio from that computer. Audio travels over your local network or USB tethering, encrypted with TLS, and is never sent to the developer or anyone else. omamic does not record or store audio.
 - **Pairing.** The phone and the computer each create a private key and certificate on the device. The app stores the paired computer's name, address and certificate fingerprint on your phone. The computer stores the phone's name and certificate. None of this leaves the two devices.
 - **Settings.** Audio settings are stored on your phone and are excluded from cloud backups.
-- **No accounts, analytics or crash reporting.** omamic has no user accounts, and its own code does not collect analytics or send crash reports.
+- **No accounts, analytics or crash reporting.** omamic has no user accounts, and its own code does not collect analytics or send crash reports. On Windows, the tray checks the GitHub Releases API once a day for updates; this setting can be turned off in Settings.
 
 ## Ads in the Google Play version
 
@@ -29,8 +29,9 @@ If you are in the European Economic Area, the United Kingdom, Switzerland or ano
 ## Permissions
 
 - **Microphone**: used only in microphone mode, to send your voice to your paired computer.
-- **Nearby devices / local network**: finds your computers on the local network.
+- **Nearby devices / local network / network state / Wi-Fi multicast**: finds your computers on the local network.
 - **Notifications**: shows that a session is running and lets you stop it.
+- **Foreground service (microphone and media playback) and wake lock**: keeps an active audio session running while the app is in the background.
 - **Internet**: connects to your computer over the network. In the Google Play version, the ads SDK also uses it to load ads.
 
 ## Children

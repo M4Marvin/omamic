@@ -14,7 +14,7 @@ body:
     attributes:
       label: omamic versions
       description: App version, and the output of `omamic --version` on the computer.
-      placeholder: "App 0.1.0, omamic 0.1.0"
+      placeholder: "App 0.7.0, omamic 0.7.0"
     validations:
       required: true
   - type: input

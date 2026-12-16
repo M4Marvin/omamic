@@ -1,6 +1,6 @@
 omamic turns your phone into a microphone and a speaker for your computer. Audio travels over your own Wi-Fi or a USB cable.
 
-You also need omamic on the computer. It runs on Linux (PipeWire or PulseAudio) and on Windows, and you can get it at https://m4marvin.github.io/omamic/
+You also need omamic on the computer. It runs on Linux (PipeWire or PulseAudio) and on Windows, and you can get it at https://omamic.m4marvin.com/
 
 <b>Microphone</b>
 The phone shows up on the computer as a normal microphone, so you can pick it in calls, recordings and games.

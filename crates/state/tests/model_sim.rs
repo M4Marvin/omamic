@@ -141,7 +141,9 @@ enum Action {
     MicAvailability {
         available: bool,
     },
-    VoiceRuntimeToggle,
+    VoiceRuntime {
+        scenario: u8,
+    },
     CaptureFault,
     MicStreamFailed,
     PlaybackStreamFailed,
@@ -191,6 +193,8 @@ struct Sim {
     worker_trace: Vec<String>,
     event_trace: Vec<String>,
     live_worker: Option<(OpId, VoiceSettings)>,
+    last_worker_op: Option<OpId>,
+    shadow_voice_runtime: VoiceRuntime,
     pending_persists: BTreeMap<OpId, PersistedSettings>,
     acked_persists: BTreeMap<OpId, PersistedSettings>,
     mic_worker_ops: BTreeSet<OpId>,
@@ -330,6 +334,8 @@ impl Sim {
             worker_trace: Vec::new(),
             event_trace: Vec::new(),
             live_worker: None,
+            last_worker_op: None,
+            shadow_voice_runtime: VoiceRuntime::Off,
             pending_persists: BTreeMap::new(),
             acked_persists: BTreeMap::new(),
             mic_worker_ops: BTreeSet::new(),
@@ -449,6 +455,13 @@ impl Sim {
         for effect in effects {
             match effect {
                 DesktopEffect::Send { conn, record } => {
+                    if let ServerRecord::Push {
+                        message: ServerPush::DesktopRoutes(routes),
+                    } = &record
+                        && let Some(runtime) = routes.voice_runtime
+                    {
+                        self.shadow_voice_runtime = runtime;
+                    }
                     let owned_by_self = match &record {
                         ServerRecord::Reply {
                             message: ServerReply::Ownership(ownership),
@@ -548,6 +561,7 @@ impl Sim {
                     // effect itself promotes this worker. Failure and
                     // retire effects clear it again.
                     self.live_worker = Some((op, voice));
+                    self.last_worker_op = Some(op);
                     if self.fault_next_worker_failed {
                         self.fault_next_worker_failed = false;
                         self.queue
@@ -569,6 +583,16 @@ impl Sim {
                         self.queue
                             .push_back(Delivery::ToDesktop(DesktopEvent::MicWorkerReady { op }));
                     }
+                }
+                DesktopEffect::ConfigureVoiceWorker { op, voice } => {
+                    assert_eq!(
+                        self.live_worker.map(|(live_op, _)| live_op),
+                        Some(op),
+                        "ConfigureVoiceWorker for non-live worker: {:?}",
+                        op
+                    );
+                    self.workers.insert(op, Some(voice));
+                    self.live_worker = Some((op, voice));
                 }
                 DesktopEffect::GenerateServerNonce { op } => {
                     self.pair_counter += 1;
@@ -618,9 +642,10 @@ impl Sim {
                         }
                         self.mic_worker_ops.insert(op);
                         self.live_worker = Some((op, voice));
+                        self.last_worker_op = Some(op);
                     }
                 }
-                DesktopEffect::StartMicStream { op, epoch } => {
+                DesktopEffect::StartMicStream { op, epoch, .. } => {
                     assert!(
                         self.pending_mic.is_none(),
                         "duplicate StartMicStream while a mic ack is pending: {:?}",
@@ -1540,15 +1565,90 @@ impl Sim {
                         .handle(now, wall, DesktopEvent::MicAvailabilityChanged(available));
                 self.process_desktop_effects(fx);
             }
-            Action::VoiceRuntimeToggle => {
-                let now = self.now();
-                let wall = self.wall();
-                let fx = self.desktop.handle(
-                    now,
-                    wall,
-                    DesktopEvent::VoiceRuntimeChanged(VoiceRuntime::Active),
-                );
-                self.process_desktop_effects(fx);
+            Action::VoiceRuntime { scenario } => {
+                if scenario == 6 {
+                    let session_op = self.hw_owner_session;
+                    let worker_op = self.last_worker_op;
+                    if let Some(phone) = self
+                        .desktop
+                        .snapshot()
+                        .lease_owner
+                        .and_then(|conn| self.conn_phone.get(&conn).copied())
+                    {
+                        self.act(Action::UserStop { phone });
+                        self.deliver_all();
+                    }
+                    if let Some(session_op) = session_op {
+                        let now = self.now();
+                        let wall = self.wall();
+                        let fx = self.desktop.handle(
+                            now,
+                            wall,
+                            DesktopEvent::VoiceRuntimeChanged {
+                                session_op,
+                                worker_op,
+                                runtime: VoiceRuntime::Active,
+                            },
+                        );
+                        self.process_desktop_effects(fx);
+                    }
+                    assert_eq!(
+                        self.shadow_voice_runtime,
+                        VoiceRuntime::Off,
+                        "delayed Active after StopMic must leave voice_runtime Off"
+                    );
+                } else {
+                    let before_shadow = self.shadow_voice_runtime;
+                    let session_op = match scenario {
+                        5 => self
+                            .hw_owner_session
+                            .map(|op| OpId(op.0.wrapping_add(1000)))
+                            .unwrap_or(OpId(1000)),
+                        _ => self.hw_owner_session.unwrap_or(OpId(0)),
+                    };
+                    let live_worker = self.live_worker.map(|(op, _)| op);
+                    let worker_op = match scenario {
+                        4 => live_worker.map(|op| OpId(op.0.wrapping_add(1000))),
+                        _ => live_worker,
+                    };
+                    let runtime = match scenario {
+                        0 => VoiceRuntime::Active,
+                        1 => VoiceRuntime::Bypassed,
+                        2 => VoiceRuntime::Recovering,
+                        3 => VoiceRuntime::Off,
+                        4 => VoiceRuntime::Active,
+                        5 => VoiceRuntime::Bypassed,
+                        _ => VoiceRuntime::Active,
+                    };
+                    let positive_eligible = scenario == 0
+                        && self.hw_owner_session == Some(session_op)
+                        && live_worker.is_some()
+                        && (self.sim_mic_running.is_some() || self.pending_mic.is_some());
+                    let now = self.now();
+                    let wall = self.wall();
+                    let fx = self.desktop.handle(
+                        now,
+                        wall,
+                        DesktopEvent::VoiceRuntimeChanged {
+                            session_op,
+                            worker_op,
+                            runtime,
+                        },
+                    );
+                    self.process_desktop_effects(fx);
+                    if positive_eligible {
+                        assert_eq!(
+                            self.shadow_voice_runtime,
+                            VoiceRuntime::Active,
+                            "valid current-worker Active must be advertised"
+                        );
+                    } else if scenario == 4 || scenario == 5 {
+                        assert_eq!(
+                            self.shadow_voice_runtime, before_shadow,
+                            "stale session/worker runtime update must not change voice_runtime"
+                        );
+                    }
+                }
             }
             Action::CaptureFault => {
                 let now = self.now();
@@ -1677,6 +1777,14 @@ impl Sim {
             self.sim_playback_running, snapshot.running.playback,
             "sim playback stream diverged from DesktopCore snapshot"
         );
+        if self.shadow_voice_runtime != VoiceRuntime::Off {
+            assert!(
+                snapshot.lease_owner.is_some()
+                    && (snapshot.running.mic.is_some() || self.pending_mic.is_some()),
+                "advertised voice_runtime {:?} without owned lease or active mic",
+                self.shadow_voice_runtime
+            );
+        }
         assert!(
             snapshot.generation.0 >= self.last_generation,
             "generation went backwards: {} < {}",
@@ -2680,7 +2788,9 @@ enum FuzzAction {
     MicAvail {
         available: bool,
     },
-    VoiceRuntime,
+    VoiceRuntime {
+        scenario: u8,
+    },
     CaptureFault,
     MicStreamFail,
     PlaybackStreamFail,
@@ -2746,7 +2856,7 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
         phone_index().prop_map(|phone| FuzzAction::Rtt { phone }),
         Just(FuzzAction::Outputs),
         any::<bool>().prop_map(|available| FuzzAction::MicAvail { available }),
-        Just(FuzzAction::VoiceRuntime),
+        (0u8..7).prop_map(|scenario| FuzzAction::VoiceRuntime { scenario }),
         Just(FuzzAction::CaptureFault),
         Just(FuzzAction::MicStreamFail),
         Just(FuzzAction::PlaybackStreamFail),
@@ -2855,7 +2965,7 @@ fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
         FuzzAction::Rtt { phone } => sim.act(Action::RttUpdate { phone }),
         FuzzAction::Outputs => sim.act(Action::OutputsChanged),
         FuzzAction::MicAvail { available } => sim.act(Action::MicAvailability { available }),
-        FuzzAction::VoiceRuntime => sim.act(Action::VoiceRuntimeToggle),
+        FuzzAction::VoiceRuntime { scenario } => sim.act(Action::VoiceRuntime { scenario }),
         FuzzAction::CaptureFault => sim.act(Action::CaptureFault),
         FuzzAction::MicStreamFail => sim.act(Action::MicStreamFailed),
         FuzzAction::PlaybackStreamFail => sim.act(Action::PlaybackStreamFailed),
@@ -3603,7 +3713,9 @@ fn rng_fuzz_action(sim: &mut Sim) -> FuzzAction {
         96 => FuzzAction::MicAvail {
             available: sim.rng_next().is_multiple_of(2),
         },
-        97 => FuzzAction::VoiceRuntime,
+        97 => FuzzAction::VoiceRuntime {
+            scenario: (sim.rng_next() % 7) as u8,
+        },
         98 => FuzzAction::CaptureFault,
         99 => FuzzAction::PowerSuspend,
         100 => FuzzAction::PowerResume,
@@ -5036,7 +5148,7 @@ fn rejected_start_never_emits_start_mic_stream() {
     let stream_op = fx
         .iter()
         .find_map(|effect| match effect {
-            DesktopEffect::StartMicStream { op, epoch } if *epoch == epoch1 => Some(*op),
+            DesktopEffect::StartMicStream { op, epoch, .. } if *epoch == epoch1 => Some(*op),
             _ => None,
         })
         .expect("worker-ready must emit StartMicStream");

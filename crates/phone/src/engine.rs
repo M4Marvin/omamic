@@ -1852,7 +1852,7 @@ mod tests {
                     self.lease_conn = self.core.snapshot().lease_owner;
                     *lock_unpoisoned(&self.lease_conn_shared) = self.lease_conn;
                 }
-                DesktopEffect::StartMicStream { op, epoch } => {
+                DesktopEffect::StartMicStream { op, epoch, .. } => {
                     self.mic_epoch = Some(epoch);
                     *lock_unpoisoned(&self.mic_epoch_shared) = Some(epoch.get().get());
                     self.queue
@@ -1881,6 +1881,7 @@ mod tests {
                 }
                 DesktopEffect::RetireVoiceWorker { .. }
                 | DesktopEffect::SwapVoiceWorker { .. }
+                | DesktopEffect::ConfigureVoiceWorker { .. }
                 | DesktopEffect::CancelHumanApproval { .. }
                 | DesktopEffect::ResumeNetworkAndAudio => {}
             }

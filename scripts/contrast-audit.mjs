@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Release-gate 3: WCAG contrast audit for the Catppuccin Mocha token pairs
-// the omamic design actually puts on screen. Run: node scripts/contrast-audit.mjs
 const lum = (hex) => {
   const [r, g, b] = [0, 2, 4].map((i) => {
     const c = parseInt(hex.slice(i + 1, i + 3), 16) / 255;

@@ -532,7 +532,7 @@ impl Pump {
                     stream: Stream::Playback,
                     epoch: epoch.get(),
                 };
-                // Opus allocates native encoder state off the async runtime.
+
                 match tokio::task::spawn_blocking(move || Encoder::try_new(config)).await {
                     Ok(Ok(new_enc)) => {
                         if reply.is_closed() || self.capture.is_none() {

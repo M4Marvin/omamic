@@ -1,10 +1,3 @@
-//! Strict canonical pairing URI (v3). Exactly one spelling is accepted:
-//! `https://omamic.m4marvin.com/pair#v=3&ip=…&port=…&fp=…&name=…[&t=…]` with
-//! parameters in that order, lowercase hex, canonical percent-encoding, and
-//! no leading `+`, no empty pairs, no unknown or duplicate keys. The
-//! `omamic://pair#` alias and `?` form are rejected, so both round-trip
-//! identities hold exactly: `parse(format(x)) == Ok(x)` and, for every
-//! accepted `s`, `format(parse(s)) == s`.
 use crate::types::{DisplayName, Fingerprint};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 

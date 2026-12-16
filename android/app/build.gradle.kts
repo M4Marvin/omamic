@@ -32,8 +32,8 @@ android {
         targetSdk = 37
         versionCode = 7
         versionName = "0.7.0"
-        // Lint cannot evaluate nativeAbis, which includes x86_64.
-        //noinspection ChromeOsAbiSupport
+
+
         ndk { abiFilters += nativeAbis.keys }
         externalNativeBuild {
             cmake {
@@ -57,7 +57,7 @@ android {
     flavorDimensions += "store"
     productFlavors {
         create("foss") { dimension = "store" }
-        // The Mobile Ads SDK requires API 24.
+
         create("play") {
             dimension = "store"
             minSdk = maxOf(minimumAndroidApi, 24)
@@ -143,17 +143,17 @@ abstract class BuildRust : DefaultTask() {
         val target = targetDirectory.get().asFile
         val windows = System.getProperty("os.name").lowercase().contains("windows")
         val exe = if (windows) ".exe" else ""
-        // opusic-sys builds Opus with the cmake crate. Prefer the SDK's CMake
-        // and Ninja so a separate host installation is not required. The Nix
-        // shell overrides Ninja because the SDK's bundled binary cannot run
-        // there.
+
+
+
+
         val sdkCmakeBin = sdkDirectory.get().asFile.resolve("cmake/${cmakeVersion.get()}/bin")
         val ninjaBin = cmakeMakeProgram.orNull?.let { File(it).parentFile }
         val sdkCmake = sdkCmakeBin.resolve("cmake$exe")
-        // The release APK is reproducible, so source paths of the checkout and
-        // of crates in the Cargo home must not depend on where they live.
-        // TOML literal strings (single quotes) survive Windows argument
-        // quoting and keep backslashes, which double quotes do not.
+
+
+
+
         val prefixes = listOf(repository.get().asFile.absolutePath to ".", cargoHome.get() to "/cargo")
         val rustFlags = prefixes.joinToString(", ") { (from, to) ->
             "'--remap-path-prefix=$from=$to'"
@@ -263,8 +263,8 @@ abstract class GenerateBindings : DefaultTask() {
     }
 }
 
-// Bindings come from the same archive the variant links, so the Kotlin side
-// always matches the native library it loads.
+
+
 fun registerBindingsTask(name: String, rustTask: TaskProvider<BuildRust>) =
     tasks.register<GenerateBindings>(name) {
         library.from(rustTask.flatMap { it.outputDirectory.file("${nativeAbis.keys.first()}/libomamic_phone.a") })
@@ -296,7 +296,7 @@ abstract class BuildHostLibrary : DefaultTask() {
     }
 }
 
-// JVM tests call the real bridge through JNA, against a host build of the library.
+
 val hostLibrary = tasks.register<BuildHostLibrary>("buildHostLibrary") {
     rustInputs.from(fileTree("../../crates/phone"), fileTree("../../crates/core"), fileTree("../../crates/state"),
         file("../../Cargo.toml"), file("../../Cargo.lock"), file("../../rust-toolchain.toml"))
@@ -314,8 +314,8 @@ tasks.withType<Test>().configureEach {
     dependsOn(hostLibrary)
     systemProperty("jna.library.path",
         layout.buildDirectory.dir("rust-host-library/debug").get().asFile.absolutePath)
-    // Maven Central answers CI runners with HTTP 429 for Robolectric's
-    // android-all jars; Google's mirror of Central serves the same files.
+
+
     systemProperty("robolectric.dependency.repo.id", "google-maven-central")
     systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
 }
@@ -375,9 +375,9 @@ androidComponents.onVariants { variant ->
     }
 }
 
-// AGP names the CMake profiles Debug and RelWithDebInfo (Release is accepted as
-// a fallback for configurations that do not use debug symbols). The Rust
-// archive must exist before CMake configures, and changes must relink.
+
+
+
 listOf("Debug" to rustDebug, "RelWithDebInfo" to rustRelease, "Release" to rustRelease)
     .forEach { (profile, rustTask) ->
         tasks.matching {

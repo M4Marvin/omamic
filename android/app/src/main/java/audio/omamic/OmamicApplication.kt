@@ -5,21 +5,12 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 
-/**
- * The application owns the process-scoped [SessionController]: one engine, one state flow and one
- * service link for the whole process, independent of how many Activities come and go.
- */
 internal class OmamicApplication : Application() {
     val controller: SessionController by lazy { SessionController(this) }
 
-    /** Test-only controller injection; production always uses [controller]. */
     internal var testController: SessionController? = null
 }
 
-/**
- * The controller for this process. A real install uses [OmamicApplication]; JVM and Robolectric
- * tests construct plain Applications and get one isolated controller per test Application instead.
- */
 internal fun Application.sessionController(): SessionController {
     val omamic = this as? OmamicApplication
     return omamic?.testController ?: omamic?.controller ?: TestControllerCache.getOrCreate(this)

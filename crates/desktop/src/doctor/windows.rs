@@ -75,8 +75,6 @@ pub(crate) fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     })
 }
 
-/// Evaluates the Windows Microphone Privacy ConsentStore registry `Value` entries
-/// for `microphone` and `microphone\NonPackaged`.
 pub fn evaluate_mic_privacy(main: Option<&str>, non_packaged: Option<&str>) -> Check {
     let label = "microphone privacy";
     let denied = |value: Option<&str>| value.is_some_and(|v| v.trim().eq_ignore_ascii_case("Deny"));
@@ -161,9 +159,6 @@ fn service() -> Check {
     }
 }
 
-/// The executable a Run-key command starts, quoted or bare, with `.exe`
-/// matched case-insensitively and the classic environment variables an
-/// installer may have left inside the path expanded.
 fn executable_of(command: &str) -> Option<String> {
     let command = command.trim();
     let raw = match command.strip_prefix('"') {

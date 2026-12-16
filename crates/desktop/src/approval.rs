@@ -416,8 +416,6 @@ mod toast {
         }
     }
 
-    /// COM, registry and WinRT objects stay on this blocking thread for their
-    /// whole lifetime. The async side only waits for the answer or cancellation.
     fn ask_blocking(
         question: String,
         details: String,

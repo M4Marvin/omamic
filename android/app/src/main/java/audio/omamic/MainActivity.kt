@@ -22,7 +22,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Ads.start(this)
-        // Edge to edge: the base colour reaches under both system bars.
+
         enableEdgeToEdge()
         val vm = ViewModelProvider(this)[SessionViewModel::class.java]
         if (savedInstanceState == null) {
@@ -32,8 +32,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            // Whether onboarding still owes the local-network ask; it flips as soon
-            // as the permission exists, so the answer itself moves the screens on.
             var onboarding by remember {
                 mutableStateOf(PermissionGate.needsLocalNetwork(this@MainActivity))
             }

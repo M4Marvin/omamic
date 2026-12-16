@@ -35,7 +35,7 @@ class PairingUriTest {
                 "https://evil.example/pair#v=3&ip=192.168.1.1&port=47165&fp=$validFp&name=PC"
             )
         )
-        // The superseded v2 wire version and legacy scheme are rejected, not silently accepted.
+
         assertNull(
             PairingUriParser.parse(
                 "https://omamic.m4marvin.com/pair#v=2&ip=192.168.1.1&port=47165&fp=$validFp&name=PC"

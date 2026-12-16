@@ -1,8 +1,8 @@
 #!/bin/sh
-# Download the models omamic loads at runtime and verify their hashes.
-# The single source of truth is packaging/models.json (also read by
-# `omamic doctor`); Nix keeps its own SRI copy of the hash in flake.nix.
-# Usage: packaging/fetch-model.sh DIR
+
+
+
+
 set -eu
 dir=${1:?usage: fetch-model.sh DIR}
 manifest="$(dirname "$0")/models.json"
@@ -27,7 +27,7 @@ for name, spec in sorted(models.items()):
                         out.write(chunk)
                 last_error = None
                 break
-            except Exception as error:  # retry transient network failures
+            except Exception as error:
                 last_error = error
         if last_error is not None:
             raise SystemExit(f"{name}: download failed: {last_error}")

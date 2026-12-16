@@ -1303,6 +1303,13 @@ impl DesktopCore {
                 rtt_ms: 0,
             },
         );
+        let routes = self.routes_snapshot();
+        fx.push(DesktopEffect::Send {
+            conn,
+            record: ServerRecord::Push {
+                message: ServerPush::DesktopRoutes(routes),
+            },
+        });
         if self.pending_touch.is_none()
             && let Some(next) = self.trust.touch(&cert, wall)
         {
@@ -2958,15 +2965,6 @@ impl DesktopCore {
             self.err(fx, conn, req, Code::Busy);
             return;
         }
-        if matches!(
-            session.playback,
-            PlaybackSessionState::Running { .. }
-                | PlaybackSessionState::Reopening { .. }
-                | PlaybackSessionState::Starting { .. }
-        ) {
-            self.err(fx, conn, req, Code::RouteConflict);
-            return;
-        }
         if expected != self.revision() {
             self.err(fx, conn, req, Code::RevisionConflict);
             return;
@@ -3072,16 +3070,11 @@ impl DesktopCore {
                 }
             },
             Snapshot::RollingBack { req } => {
-                let changed = if let LeaseState::Owned(session) = &mut self.lease {
+                if let LeaseState::Owned(session) = &mut self.lease {
                     session.settings_op = None;
-                    session.abort_playback(fx, Some(Code::RouteConflict))
-                } else {
-                    false
-                };
-                if changed {
-                    self.push_status(fx);
                 }
                 self.err(fx, conn, req, Code::RouteConflict);
+                self.push_routes(fx);
                 if result.is_err() {
                     self.storage_failed(fx);
                 }
@@ -3236,13 +3229,16 @@ impl DesktopCore {
         let LeaseState::Owned(session) = &mut self.lease else {
             return;
         };
-        let prev_playback = std::mem::replace(&mut session.playback, PlaybackSessionState::Stopped);
-        if let PlaybackSessionState::Reopening {
-            pending_start: Some((pending_req, _)),
-            ..
-        } = prev_playback
-        {
-            session.reply_error(fx, pending_req, Code::RouteConflict);
+        if matches!(session.playback, PlaybackSessionState::Reopening { .. }) {
+            let prev_playback =
+                std::mem::replace(&mut session.playback, PlaybackSessionState::Stopped);
+            if let PlaybackSessionState::Reopening {
+                pending_start: Some((pending_req, _)),
+                ..
+            } = prev_playback
+            {
+                session.reply_error(fx, pending_req, Code::RouteConflict);
+            }
         }
         session.settings_op = Some(PendingSettingsOp::RollingBackRoute {
             op: rollback_op,
@@ -3347,6 +3343,69 @@ mod tests {
             vec![conn_a, conn_b],
             "every connected phone is pushed"
         );
+    }
+
+    #[test]
+    fn authenticated_phone_receives_initial_desktop_routes_with_unavailable_mic() {
+        let desktop_cert = cert(&[9]);
+        let phone_cert = cert(&[1]);
+        let mut trust = TrustStore::new();
+        trust = trust
+            .approve(
+                &phone_cert,
+                &DisplayName::new("Phone A").expect("name"),
+                UnixSecs(0),
+                None,
+            )
+            .expect("approve");
+        let config = DesktopConfig {
+            desktop_cert,
+            trusted_mode: false,
+            mic_available: false,
+            voice_runtime: VoiceRuntime::Off,
+            platform: PlatformText::new("Linux").expect("platform"),
+            name: EndpointText::new("Test PC").expect("name"),
+            endpoints: EndpointList::new(Vec::new()).expect("endpoints"),
+            suppression_algorithms: SuppressionList::new(vec![Suppression::None])
+                .expect("suppression list"),
+            persisted: PersistedSettings::default(),
+        };
+        let mut core = DesktopCore::new(config, trust);
+        let conn = ConnId(1);
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::ConnectionOpened {
+                conn,
+                cert: phone_cert,
+                source: PeerSourceId(1),
+            },
+        );
+        assert!(fx.is_empty());
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::ConnectionAuthenticated { conn },
+        );
+        let routes = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::Send {
+                    conn: target,
+                    record:
+                        ServerRecord::Push {
+                            message: ServerPush::DesktopRoutes(routes),
+                        },
+                } if *target == conn => Some(routes.clone()),
+                _ => None,
+            })
+            .expect("initial DesktopRoutes push on authentication");
+        assert_eq!(routes.mic_available, Some(false));
+        assert_eq!(
+            routes.effective,
+            Some(crate::types::Route::Mirror { name: None })
+        );
+        assert_eq!(routes.revision, Revision(0));
     }
 
     #[test]
@@ -4592,6 +4651,193 @@ mod tests {
             }
         )));
         assert_eq!(core.snapshot().running.playback, None);
+    }
+
+    #[test]
+    fn apply_route_failure_during_running_playback_preserves_running_stream() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        start_playback_running(&mut core, conn, 200, epoch);
+        let fx = wire(
+            &mut core,
+            conn,
+            201,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let apply_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: apply_op,
+                result: Ok(()),
+            },
+        );
+        assert!(fx.iter().any(
+            |effect| matches!(effect, DesktopEffect::OpenRoute { op, .. } if *op == apply_op)
+        ));
+        let mut stopped = fx
+            .iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::RouteOpened {
+                op: apply_op,
+                result: Err(Code::RouteConflict),
+            },
+        );
+        stopped |= fx
+            .iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream));
+        let rollback_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("rollback persist");
+        assert_eq!(core.snapshot().running.playback, Some(epoch));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: rollback_op,
+                result: Ok(()),
+            },
+        );
+        stopped |= fx
+            .iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream));
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(201), Code::RouteConflict)]
+        );
+        assert!(!stopped, "route rollback must not stop running playback");
+        assert_eq!(core.snapshot().running.playback, Some(epoch));
+        assert!(matches!(
+            &core.lease,
+            LeaseState::Owned(session)
+                if matches!(session.playback, PlaybackSessionState::Running { .. })
+        ));
+        assert_eq!(core.snapshot().revision, Revision(0));
+        assert!(fx.iter().any(|effect| matches!(
+            effect,
+            DesktopEffect::Send {
+                record: ServerRecord::Push {
+                    message: ServerPush::DesktopRoutes(_)
+                },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn apply_route_failure_during_starting_playback_preserves_starting_stream_and_reply() {
+        let epoch = Epoch::new(1).expect("epoch");
+        let (mut core, conn, _) = test_core(true);
+        let fx = wire(
+            &mut core,
+            conn,
+            210,
+            ClientMessage::Start {
+                stream: Stream::Playback,
+                epoch,
+            },
+        );
+        let start_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::StartPlaybackStream { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("start playback stream");
+        let fx = wire(
+            &mut core,
+            conn,
+            211,
+            ClientMessage::ApplyRoute {
+                expected_revision: Revision(0),
+                route: crate::types::Route::Mirror { name: None },
+            },
+        );
+        let apply_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("persist route");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: apply_op,
+                result: Ok(()),
+            },
+        );
+        let mut stopped = fx
+            .iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::RouteOpened {
+                op: apply_op,
+                result: Err(Code::RouteConflict),
+            },
+        );
+        stopped |= fx
+            .iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream));
+        let rollback_op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::PersistSettings { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("rollback persist");
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::SettingsPersisted {
+                op: rollback_op,
+                result: Ok(()),
+            },
+        );
+        stopped |= fx
+            .iter()
+            .any(|effect| matches!(effect, DesktopEffect::StopPlaybackStream));
+        assert_eq!(
+            error_replies(&fx),
+            vec![(test_req(211), Code::RouteConflict)]
+        );
+        assert!(!stopped, "route rollback must not stop starting playback");
+        assert_eq!(core.snapshot().running.playback, None);
+        assert!(matches!(
+            &core.lease,
+            LeaseState::Owned(session)
+                if matches!(session.playback, PlaybackSessionState::Starting { .. })
+        ));
+        let fx = core.handle(
+            MonoMs(0),
+            UnixSecs(0),
+            DesktopEvent::PlaybackStreamStarted {
+                op: start_op,
+                result: Ok(()),
+            },
+        );
+        assert!(status_replies(&fx).contains(&test_req(210)));
+        assert_eq!(core.snapshot().running.playback, Some(epoch));
     }
 
     #[test]

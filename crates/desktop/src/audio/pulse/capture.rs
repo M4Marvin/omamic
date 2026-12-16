@@ -57,7 +57,7 @@ pub struct Capture {
     muted: Rc<Cell<bool>>,
     fault: Arc<AtomicBool>,
     gap: Arc<AtomicBool>,
-    resolved: tokio::sync::watch::Sender<Option<String>>,
+    resolved: Option<tokio::sync::watch::Sender<Option<String>>>,
     closed: bool,
 }
 
@@ -93,7 +93,7 @@ impl Capture {
             muted: Rc::default(),
             fault: Arc::default(),
             gap: Arc::new(AtomicBool::new(false)),
-            resolved,
+            resolved: Some(resolved),
             closed: false,
         };
         let opened = capture.connect(server, &device, wake).and_then(|samples| {
@@ -107,7 +107,7 @@ impl Capture {
                 let route = CaptureRoute {
                     samples,
                     fault: capture.fault.clone(),
-                    resolved: capture.resolved.subscribe(),
+                    resolved: capture.subscribe(),
                 };
                 Ok((capture, route))
             }
@@ -201,11 +201,13 @@ impl Capture {
         let own = default.as_deref() == Some(MIC_SINK);
         self.muted.set(own);
         let default = default.filter(|_| !own);
-        self.resolved.send_if_modified(|current| {
-            let changed = *current != default;
-            *current = default;
-            changed
-        });
+        if let Some(resolved) = &self.resolved {
+            resolved.send_if_modified(|current| {
+                let changed = *current != default;
+                *current = default;
+                changed
+            });
+        }
     }
 
     pub fn set_active(&mut self, server: &Server, active: bool) -> Result<()> {
@@ -226,7 +228,17 @@ impl Capture {
         }
     }
 
-    pub fn close(mut self) {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.resolved.as_ref().map_or_else(
+            || tokio::sync::watch::channel(None).1,
+            |sender| sender.subscribe(),
+        )
+    }
+
+    fn disconnect_stream(&mut self) {
+        if self.closed {
+            return;
+        }
         let mut stream = self.stream.borrow_mut();
         stream.set_read_callback(None);
         stream.set_state_callback(None);
@@ -234,15 +246,22 @@ impl Capture {
         drop(stream);
         self.closed = true;
     }
+
+    pub fn close(mut self) {
+        self.disconnect_stream();
+    }
+
+    pub(crate) fn close_into_watch(mut self) -> tokio::sync::watch::Sender<Option<String>> {
+        self.disconnect_stream();
+        match self.resolved.take() {
+            Some(resolved) => resolved,
+            None => tokio::sync::watch::channel(None).0,
+        }
+    }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if !self.closed {
-            let mut stream = self.stream.borrow_mut();
-            stream.set_read_callback(None);
-            stream.set_state_callback(None);
-            let _ = stream.disconnect();
-        }
+        self.disconnect_stream();
     }
 }

@@ -17,10 +17,6 @@ endif()
 add_library(omamic_phone SHARED oboe_adapter.cpp)
 target_compile_options(omamic_phone PRIVATE -Wall -Wextra -Werror)
 
-# The Rust archive contains the UniFFI exports JNA looks up and calls the C++
-# adapter's symbols. Keep the whole archive so those exports cannot be dropped,
-# then let --gc-sections remove the unused Rust standard-library and codegen
-# sections.
 target_link_libraries(omamic_phone PRIVATE
     "-Wl,--whole-archive"
     "${OMAMIC_RUST_STATICLIB}"
@@ -33,6 +29,4 @@ target_link_options(omamic_phone PRIVATE
     "-Wl,-z,max-page-size=16384,-z,common-page-size=16384"
 )
 
-# The release library is reproducible. Its DWARF holds the builder's SDK, NDK
-# and Gradle paths and would change the build ID, though it is never shipped.
 target_link_options(omamic_phone PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>")

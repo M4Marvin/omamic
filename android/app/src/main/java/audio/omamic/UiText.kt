@@ -7,7 +7,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.res.stringResource
 import audio.omamic.native.Failure
 
-/** Text kept as a resource until it is shown, so it follows the current language. */
 @Immutable
 internal data class UiText(@param:StringRes val id: Int, val args: List<Any> = emptyList()) {
     @Composable fun resolve(): String = stringResource(id, *args.toTypedArray())

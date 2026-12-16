@@ -25,11 +25,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 
-/**
- * The precision slider: a thin 4 dp track, a small solid thumb, a 48 dp touch target. `bipolar`
- * fills from the centre outwards with a gentle snap at zero, for gains that mean ±. `level` draws
- * the live input under the value, for the threshold meter.
- */
 @Composable
 internal fun OmamicSlider(
     value: Float,
@@ -48,7 +43,7 @@ internal fun OmamicSlider(
     val haptics = LocalHapticFeedback.current
     val range = valueRange.endInclusive - valueRange.start
     val insetPx = with(androidx.compose.ui.platform.LocalDensity.current) { 8.dp.toPx() }
-    // The last sent value, so the zero detent can feel the crossing.
+
     val last = remember(valueRange, bipolar) { mutableFloatStateOf(value) }
     fun update(x: Float, width: Float) {
         val fraction = ((x - insetPx) / (width - insetPx * 2)).coerceIn(0f, 1f)
@@ -116,9 +111,9 @@ internal fun OmamicSlider(
             fun xOf(v: Float) =
                 inset + ((v - valueRange.start) / range).coerceIn(0f, 1f) * trackWidth
             val valueX = xOf(value)
-            // The resting track, rounded ends.
+
             drawLine(omamic.border, start, end, 4.dp.toPx(), cap = StrokeCap.Round)
-            // The live level, under the value: open past it, closed before it.
+
             if (level != null) {
                 val levelX = xOf(level())
                 val reached = level() >= value
@@ -132,7 +127,7 @@ internal fun OmamicSlider(
                         cap = StrokeCap.Round,
                     )
             }
-            // The active fill, from the edge or from the centre outwards.
+
             val activeFrom = if (bipolar) xOf(0f) else inset
             if (abs(valueX - activeFrom) > 1f)
                 drawLine(
@@ -142,12 +137,11 @@ internal fun OmamicSlider(
                     4.dp.toPx(),
                     cap = StrokeCap.Round,
                 )
-            // The thumb: a solid 16 dp circle with a base-coloured edge.
+
             val radius = 8.dp.toPx()
             drawCircle(colors.background, radius = radius, center = Offset(valueX, y))
             drawCircle(colors.onSurface, radius = radius - 2.dp.toPx(), center = Offset(valueX, y))
-            // The detent tick, drawn over the thumb so it survives the thumb resting
-            // on it: the 0 dB centre, or the 100% no-boost mark.
+
             if (bipolar || center != null) {
                 val detentX = if (bipolar) xOf(0f) else xOf(center ?: 0f)
                 drawLine(

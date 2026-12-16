@@ -15,12 +15,39 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QR_TTL_MS: u64 = 300_000;
+
+fn log_desktop_event(event: &DesktopEvent) {
+    use crate::log::debug;
+    match event {
+        DesktopEvent::MicStreamStarted { op, result } => {
+            debug!("mic stream started op={op:?} result={result:?}");
+        }
+        DesktopEvent::PlaybackStreamStarted { op, result } => {
+            debug!("playback stream started op={op:?} result={result:?}");
+        }
+        DesktopEvent::VoiceRuntimeChanged {
+            session_op,
+            worker_op,
+            runtime,
+        } => {
+            debug!(
+                "voice runtime changed session={session_op:?} worker={worker_op:?} runtime={runtime:?}"
+            );
+        }
+        DesktopEvent::RouteOpened { op, result } => match result {
+            Ok(()) => debug!("route opened op={op:?} result=ok"),
+            Err(code) => warning!("route open failed op={op:?} code={code:?}"),
+        },
+        _ => {}
+    }
+}
 
 pub enum CoordinatorInput {
     Desktop(DesktopEvent),
@@ -205,12 +232,31 @@ impl CoordinatorHandle {
     }
 }
 
+#[cfg(test)]
 pub fn spawn(
     config: DesktopConfig,
     trust: TrustStore,
     ui: Arc<UiState>,
     make_persistence: impl FnOnce(mpsc::UnboundedSender<CoordinatorInput>) -> PersistenceHandle,
     runtime: Arc<dyn CoordinatorRuntime>,
+) -> (CoordinatorHandle, JoinHandle<()>) {
+    spawn_with_shutdown(
+        config,
+        trust,
+        ui,
+        make_persistence,
+        runtime,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn spawn_with_shutdown(
+    config: DesktopConfig,
+    trust: TrustStore,
+    ui: Arc<UiState>,
+    make_persistence: impl FnOnce(mpsc::UnboundedSender<CoordinatorInput>) -> PersistenceHandle,
+    runtime: Arc<dyn CoordinatorRuntime>,
+    shutting_down: Arc<AtomicBool>,
 ) -> (CoordinatorHandle, JoinHandle<()>) {
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let persistence = make_persistence(input_tx.clone());
@@ -233,6 +279,7 @@ pub fn spawn(
             runtime,
             input_tx,
             connections: BTreeMap::new(),
+            closing_connections: BTreeMap::new(),
             next_conn: 1,
             synced_names: BTreeMap::new(),
             active_session: None,
@@ -240,6 +287,7 @@ pub fn spawn(
             desktop_fingerprint,
             desktop_name,
             origin: tokio::time::Instant::now(),
+            shutting_down,
         },
         input_rx,
         ui_rx,
@@ -251,7 +299,7 @@ pub fn spawn(
 struct ConnHandle {
     quinn: quinn::Connection,
     remote_addr: std::net::SocketAddr,
-    out_tx: mpsc::Sender<ServerRecord>,
+    out_tx: Option<mpsc::Sender<ServerRecord>>,
     preempt_tx: Option<oneshot::Sender<CloseCode>>,
     task: JoinHandle<()>,
 }
@@ -278,11 +326,13 @@ struct State {
     runtime: Arc<dyn CoordinatorRuntime>,
     input_tx: mpsc::UnboundedSender<CoordinatorInput>,
     connections: BTreeMap<ConnId, ConnHandle>,
+    closing_connections: BTreeMap<ConnId, ConnHandle>,
     next_conn: u64,
     synced_names: BTreeMap<ConnId, String>,
     active_session: Option<OpId>,
     workers: BTreeSet<OpId>,
     origin: tokio::time::Instant,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl State {
@@ -299,6 +349,7 @@ impl State {
     }
 
     fn step(&mut self, event: DesktopEvent) {
+        log_desktop_event(&event);
         let effects = self.core.handle(self.now(), self.wall(), event);
         self.dispatch(effects);
         self.sync_ui();
@@ -340,9 +391,12 @@ impl State {
             match effect {
                 DesktopEffect::Send { conn, record } => {
                     let terminal = is_terminal_record(&record);
-                    let stalled = match self.connections.get(&conn) {
-                        Some(handle) if !terminal && handle.out_tx.capacity() <= 1 => true,
-                        Some(handle) => handle.out_tx.try_send(record).is_err(),
+                    let stalled = match self.connections.get_mut(&conn) {
+                        Some(handle) => match handle.out_tx.as_ref() {
+                            Some(out_tx) if !terminal && out_tx.capacity() <= 1 => true,
+                            Some(out_tx) => out_tx.try_send(record).is_err(),
+                            None => false,
+                        },
                         None => false,
                     };
                     if stalled {
@@ -359,11 +413,14 @@ impl State {
                     }
                 }
                 DesktopEffect::CloseConnection { conn, code } => {
-                    if let Some(mut handle) = self.connections.remove(&conn) {
+                    if let Some(handle) = self.connections.remove(&conn) {
                         if code == CloseCode::Ended {
-                            drop(handle.out_tx);
-                            let _ = handle.preempt_tx.take();
+                            let mut handle = handle;
+                            handle.out_tx.take();
+                            handle.preempt_tx.take();
+                            self.closing_connections.insert(conn, handle);
                         } else {
+                            let mut handle = handle;
                             if let Some(tx) = handle.preempt_tx.take() {
                                 let _ = tx.send(code);
                             }
@@ -416,6 +473,7 @@ impl State {
                     self.persistence.save_settings(op, settings);
                 }
                 DesktopEffect::OpenRoute { op, route } => {
+                    crate::log::debug!("open route op={op:?} route={route:?}");
                     self.runtime.open_route(&self.input_tx, op, route);
                 }
                 DesktopEffect::SpawnVoiceWorker { op, voice, epoch } => {
@@ -424,10 +482,12 @@ impl State {
                         .spawn_voice_worker(&self.input_tx, op, voice, epoch);
                 }
                 DesktopEffect::PrepareVoiceWorker { op, voice } => {
+                    crate::log::debug!("prepare voice worker op={op:?} voice={voice:?}");
                     self.workers.insert(op);
                     self.runtime.prepare_voice_worker(&self.input_tx, op, voice);
                 }
                 DesktopEffect::ConfigureVoiceWorker { op, voice } => {
+                    crate::log::debug!("configure voice worker op={op:?} voice={voice:?}");
                     self.runtime.configure_voice_worker(op, voice);
                 }
                 DesktopEffect::GenerateServerNonce { op } => match self.runtime.generate_nonce() {
@@ -450,10 +510,12 @@ impl State {
                         .force_reset_audio_hardware(&self.input_tx, session_op);
                 }
                 DesktopEffect::RetireVoiceWorker { op } => {
+                    crate::log::debug!("retire voice worker op={op:?}");
                     self.workers.remove(&op);
                     self.runtime.retire_voice_worker(op);
                 }
                 DesktopEffect::SwapVoiceWorker { op } => {
+                    crate::log::debug!("swap voice worker op={op:?}");
                     self.workers.insert(op);
                     self.runtime.swap_voice_worker(op);
                 }
@@ -559,6 +621,16 @@ impl State {
     }
 
     fn handle_input(&mut self, input: CoordinatorInput) {
+        if self.shutting_down.load(Ordering::Acquire)
+            && matches!(
+                &input,
+                CoordinatorInput::MicAvailabilityChanged(_)
+                    | CoordinatorInput::NewConnection { .. }
+                    | CoordinatorInput::OutputsChanged { .. }
+            )
+        {
+            return;
+        }
         match input {
             CoordinatorInput::Desktop(event) => {
                 if let DesktopEvent::MicWorkerFailed { op } = &event {
@@ -566,6 +638,11 @@ impl State {
                 }
                 if let DesktopEvent::Disconnected { conn } = event
                     && let Some(handle) = self.connections.remove(&conn)
+                {
+                    handle.task.abort();
+                }
+                if let DesktopEvent::Disconnected { conn } = event
+                    && let Some(handle) = self.closing_connections.remove(&conn)
                 {
                     handle.task.abort();
                 }
@@ -597,7 +674,7 @@ impl State {
                     ConnHandle {
                         quinn: conn,
                         remote_addr,
-                        out_tx,
+                        out_tx: Some(out_tx),
                         preempt_tx: Some(preempt_tx),
                         task,
                     },
@@ -683,6 +760,18 @@ impl State {
 
     async fn teardown(&mut self) {
         self.runtime.escalate_in_flight_release_for_shutdown();
+        for (_, handle) in std::mem::take(&mut self.connections) {
+            handle
+                .quinn
+                .close(CloseCode::Ended.wire_value().into(), b"shutdown");
+            handle.task.abort();
+        }
+        for (_, handle) in std::mem::take(&mut self.closing_connections) {
+            handle
+                .quinn
+                .close(CloseCode::Ended.wire_value().into(), b"shutdown");
+            handle.task.abort();
+        }
         if let Some(session_op) = self.active_session.take() {
             self.runtime
                 .release_session_hardware(&self.input_tx, session_op, true);
@@ -702,12 +791,6 @@ impl State {
         }
         if let Err(error) = self.persistence.flush().await {
             warning!("persistence flush failed during shutdown: {error}");
-        }
-        for (_, handle) in std::mem::take(&mut self.connections) {
-            handle
-                .quinn
-                .close(CloseCode::Ended.wire_value().into(), b"shutdown");
-            handle.task.abort();
         }
     }
 }
@@ -973,10 +1056,12 @@ pub(crate) mod test_support {
         pub(crate) refreshes: usize,
         pub(crate) resumes: usize,
         pub(crate) escalated: usize,
+        pub(crate) events: Vec<String>,
     }
 
     pub(crate) struct FakeRuntime {
         pub(crate) records: Arc<Mutex<Records>>,
+        connections: Arc<Mutex<Vec<(String, quinn::Connection)>>>,
         pub(crate) mic_gate: Arc<Gate>,
         pub(crate) release_gate: Arc<Gate>,
         pub(crate) release_entered: Arc<tokio::sync::Notify>,
@@ -987,6 +1072,7 @@ pub(crate) mod test_support {
         pub(crate) fn new(mic_open: bool, release_open: bool) -> Arc<Self> {
             Arc::new(Self {
                 records: Arc::new(Mutex::new(Records::default())),
+                connections: Arc::new(Mutex::new(Vec::new())),
                 mic_gate: Arc::new(Gate::new(mic_open)),
                 release_gate: Arc::new(Gate::new(release_open)),
                 release_entered: Arc::new(tokio::sync::Notify::new()),
@@ -1008,7 +1094,11 @@ pub(crate) mod test_support {
                 refreshes: records.refreshes,
                 resumes: records.resumes,
                 escalated: records.escalated,
+                events: records.events.clone(),
             }
+        }
+        pub(crate) fn watch_connection(&self, name: &str, conn: quinn::Connection) {
+            lock(&self.connections).push((name.to_string(), conn));
         }
     }
 
@@ -1129,7 +1219,17 @@ pub(crate) mod test_support {
             session_op: OpId,
             force: bool,
         ) {
-            lock(&self.records).released.push(session_op);
+            let closed: Vec<String> = lock(&self.connections)
+                .iter()
+                .filter(|(_, conn)| conn.close_reason().is_some())
+                .map(|(name, _)| format!("ConnClosed({name})"))
+                .collect();
+            {
+                let mut records = lock(&self.records);
+                records.released.push(session_op);
+                records.events.extend(closed);
+                records.events.push("ReleaseHardware".into());
+            }
             if force {
                 let _ = tx.send(CoordinatorInput::Desktop(
                     DesktopEvent::AudioHardwareReleased { session_op },
@@ -1200,7 +1300,9 @@ pub(crate) mod test_support {
         }
 
         fn escalate_in_flight_release_for_shutdown(&self) {
-            lock(&self.records).escalated += 1;
+            let mut records = lock(&self.records);
+            records.escalated += 1;
+            records.events.push("EscalateShutdown".into());
         }
     }
 }
@@ -1260,6 +1362,7 @@ mod tests {
         task: Option<JoinHandle<()>>,
         accept_task: Option<JoinHandle<()>>,
         ui: Arc<UiState>,
+        shutting_down: Arc<AtomicBool>,
         server_addr: SocketAddr,
         desktop_cert: Vec<u8>,
         dir: PathBuf,
@@ -1312,12 +1415,14 @@ mod tests {
             persisted,
         };
         let dyn_runtime: Arc<dyn CoordinatorRuntime> = runtime;
-        let (handle, task) = spawn(
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (handle, task) = spawn_with_shutdown(
             config,
             trust,
             ui.clone(),
             |tx| PersistenceHandle::spawn(DesktopStore::open(dir.clone()), tx),
             dyn_runtime,
+            shutting_down.clone(),
         );
         let accept_handle = handle.clone();
         let accept_task = tokio::spawn(async move {
@@ -1335,6 +1440,7 @@ mod tests {
             task: Some(task),
             accept_task: Some(accept_task),
             ui,
+            shutting_down,
             server_addr,
             desktop_cert,
             dir,
@@ -2000,6 +2106,10 @@ mod tests {
     }
 
     fn dispatch_state() -> State {
+        dispatch_state_with(FakeRuntime::new(true, true))
+    }
+
+    fn dispatch_state_with(runtime: Arc<dyn CoordinatorRuntime>) -> State {
         let (desktop_cert, _) = identity();
         let desktop_cert = CertDer::new(desktop_cert).expect("desktop cert");
         let desktop_fingerprint = desktop_cert.fingerprint();
@@ -2018,7 +2128,6 @@ mod tests {
         let (input_tx, _input_rx) = mpsc::unbounded_channel();
         let dir = scratch("state-dispatch");
         let persistence = PersistenceHandle::spawn(DesktopStore::open(dir), input_tx.clone());
-        let runtime: Arc<dyn CoordinatorRuntime> = FakeRuntime::new(true, true);
         State {
             core: DesktopCore::new(config, TrustStore::new()),
             desktop_fingerprint,
@@ -2028,11 +2137,13 @@ mod tests {
             runtime,
             input_tx,
             connections: BTreeMap::new(),
+            closing_connections: BTreeMap::new(),
             next_conn: 1,
             synced_names: BTreeMap::new(),
             active_session: None,
             workers: BTreeSet::new(),
             origin: tokio::time::Instant::now(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2055,6 +2166,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn teardown_escalates_then_closes_connections_then_releases_hardware() {
+        let runtime = FakeRuntime::new(true, true);
+        let mut state = dispatch_state_with(runtime.clone());
+        let (active_conn, _active_server, _active_client_ep, active_client) =
+            local_connection().await;
+        let (closing_conn, _closing_server, _closing_client_ep, closing_client) =
+            local_connection().await;
+        runtime.watch_connection("active", active_conn.clone());
+        runtime.watch_connection("closing", closing_conn.clone());
+        let (out_tx, _out_rx) = mpsc::channel::<ServerRecord>(33);
+        let (preempt_tx, _preempt_rx) = oneshot::channel::<CloseCode>();
+        state.connections.insert(
+            ConnId(1),
+            ConnHandle {
+                quinn: active_conn,
+                remote_addr: "127.0.0.1:1".parse().expect("addr"),
+                out_tx: Some(out_tx),
+                preempt_tx: Some(preempt_tx),
+                task: tokio::spawn(std::future::pending::<()>()),
+            },
+        );
+        state.closing_connections.insert(
+            ConnId(2),
+            ConnHandle {
+                quinn: closing_conn,
+                remote_addr: "127.0.0.1:2".parse().expect("addr"),
+                out_tx: None,
+                preempt_tx: None,
+                task: tokio::spawn(std::future::pending::<()>()),
+            },
+        );
+        state.active_session = Some(OpId(9));
+        state.teardown().await;
+        assert_eq!(
+            runtime.snapshot().events,
+            vec![
+                "EscalateShutdown",
+                "ConnClosed(active)",
+                "ConnClosed(closing)",
+                "ReleaseHardware"
+            ]
+        );
+        assert!(state.connections.is_empty());
+        assert!(state.closing_connections.is_empty());
+        let active_error = tokio::time::timeout(Duration::from_secs(5), active_client.closed())
+            .await
+            .expect("active peer closed");
+        assert!(
+            matches!(
+                active_error,
+                quinn::ConnectionError::ApplicationClosed(ref closed)
+                    if closed.error_code.into_inner()
+                        == u64::from(CloseCode::Ended.wire_value())
+            ),
+            "active connection must close with CloseCode::Ended (0): {active_error:?}"
+        );
+        let closing_error = tokio::time::timeout(Duration::from_secs(5), closing_client.closed())
+            .await
+            .expect("closing peer closed");
+        assert!(
+            matches!(
+                closing_error,
+                quinn::ConnectionError::ApplicationClosed(ref closed)
+                    if closed.error_code.into_inner()
+                        == u64::from(CloseCode::Ended.wire_value())
+            ),
+            "closing connection must close with CloseCode::Ended (0): {closing_error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mic_availability_false_queued_during_shutdown_is_dropped_before_push_routes() {
+        let (cert_a, key_a) = identity();
+        let runtime = FakeRuntime::new(true, true);
+        let dir = scratch("shutdown-mic");
+        let mut harness = spawn_harness(
+            vec![trusted(&cert_a, "Phone A")],
+            PersistedSettings::default(),
+            dir.join("settings.json"),
+            runtime,
+        )
+        .await;
+        let mut phone = TestPhone::connect(&harness, cert_a, key_a).await;
+        let record = phone.call(ClientMessage::GetState {}).await;
+        let _ = status_of(&record);
+        harness.shutting_down.store(true, Ordering::Release);
+        harness
+            .handle
+            .input_tx
+            .send(CoordinatorInput::MicAvailabilityChanged(false))
+            .expect("enqueue mic unavailable");
+        let id = phone.send_msg(ClientMessage::GetState {}).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut false_routes = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "reply in time");
+            let record = phone.recv(remaining).await.expect("server record");
+            match record {
+                ServerRecord::Reply { id: rid, .. } if rid.get().get() == id => break,
+                ServerRecord::Push {
+                    message: ServerPush::DesktopRoutes(routes),
+                } if routes.mic_available == Some(false) => false_routes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            false_routes, 0,
+            "shutdown must drop a queued mic unavailable before pushing routes"
+        );
+        harness.handle.shutdown();
+        let task = harness.task.take().expect("coordinator task");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("coordinator exits cleanly")
+            .expect("coordinator task");
+        phone.wait_closed(CloseCode::Ended.wire_value()).await;
+        assert_eq!(
+            phone.close_code(),
+            Some(CloseCode::Ended.wire_value()),
+            "peer must close with CloseCode::Ended (0)"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn graceful_ended_close_flushes_final_record_even_when_32_records_queued() {
         let mut state = dispatch_state();
         let (conn, _server_ep, _client_ep, _client_conn) = local_connection().await;
@@ -2072,7 +2309,7 @@ mod tests {
             ConnHandle {
                 quinn: conn,
                 remote_addr: "127.0.0.1:1".parse().expect("addr"),
-                out_tx,
+                out_tx: Some(out_tx),
                 preempt_tx: Some(preempt_tx),
                 task,
             },
@@ -2092,6 +2329,7 @@ mod tests {
             code: CloseCode::Ended,
         }]);
         assert!(state.connections.is_empty());
+        assert!(state.closing_connections.contains_key(&conn_id));
         let mut drained = Vec::new();
         while let Some(record) = out_rx.recv().await {
             drained.push(record);
@@ -2131,7 +2369,7 @@ mod tests {
             ConnHandle {
                 quinn: conn,
                 remote_addr: "127.0.0.1:1".parse().expect("addr"),
-                out_tx,
+                out_tx: Some(out_tx),
                 preempt_tx: Some(preempt_tx),
                 task,
             },
@@ -2176,7 +2414,7 @@ mod tests {
             ConnHandle {
                 quinn: conn,
                 remote_addr: "127.0.0.1:1".parse().expect("addr"),
-                out_tx,
+                out_tx: Some(out_tx),
                 preempt_tx: Some(preempt_tx),
                 task,
             },

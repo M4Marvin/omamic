@@ -35,8 +35,7 @@ const CMD_UPDATE: usize = 1004;
 const CMD_QUIT: usize = 1005;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-/// Set before the quit is posted, so a restart race can never leave a tray
-/// thread running for a `TrayHandle` that is already gone.
+
 static TRAY_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn wide(s: &str) -> Vec<u16> {
@@ -63,7 +62,7 @@ pub fn format_tooltip(ui: &UiState) -> String {
 struct TrayState {
     ui: Arc<UiState>,
     on_quit: Box<dyn Fn() + Send>,
-    /// Broadcast by Explorer when it restarts; the icon must be re-added.
+
     taskbar_created: u32,
 }
 
@@ -181,8 +180,7 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
     }
 
     TRAY_HWND.store(hwnd as isize, Ordering::Release);
-    // The handle could be dropped while `CreateWindowExW` ran: exit before
-    // the message loop so a startup race can never hang `TrayHandle::drop`.
+
     if TRAY_QUIT_REQUESTED.load(Ordering::Acquire) {
         pairing_window::close_if_open();
         // SAFETY: no message loop was entered, so nothing else owns `hwnd`.
@@ -473,8 +471,6 @@ unsafe extern "system" fn wnd_proc(
             1
         }
         WM_TRAY_QUIT => {
-            // The pairing window belongs to this thread too: tear it down on
-            // it, before the thread's message loop is gone.
             pairing_window::close_if_open();
             // SAFETY: destroys the tray window on shutdown.
             unsafe { DestroyWindow(hwnd) };
@@ -518,7 +514,6 @@ unsafe extern "system" fn wnd_proc(
                 // SAFETY: `ptr` is valid until `WM_DESTROY`.
                 let state = unsafe { &*ptr };
                 if msg != 0 && msg == state.taskbar_created {
-                    // Explorer restarted and forgot every icon: add ours back.
                     add_or_update_tray(hwnd, &state.ui, true);
                     return 0;
                 }

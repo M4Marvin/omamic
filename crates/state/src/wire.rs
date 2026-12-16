@@ -198,10 +198,6 @@ pub enum ServerRecord {
     Push { message: ServerPush },
 }
 
-// Strict payload decoding: serde's `deny_unknown_fields` is not available on
-// enum variants, so each message enum deserializes through a shadow whose
-// payloads are `deny_unknown_fields` structs. Unknown fields anywhere in a
-// payload are therefore rejected, while serialization stays derived.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyPayload {}

@@ -257,11 +257,13 @@ pub struct Network {
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<transport::Result<()>>>,
     backend_closed: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl Network {
     pub fn finish(mut self) -> Result<()> {
         self.backend_closed.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -276,6 +278,7 @@ impl Network {
 impl Drop for Network {
     fn drop(&mut self) {
         self.backend_closed.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -1665,11 +1668,13 @@ pub fn start(
         .build()?;
     let (stop, stopped) = oneshot::channel();
     let backend_closed = hardware.backend_closed.clone();
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let listen_shutdown = shutting_down.clone();
     let thread = std::thread::Builder::new()
         .name("omamic-engine".into())
         .spawn(move || {
             let mut failure = FailureCallback::new(failed);
-            let result = runtime.block_on(listen(store, hardware, stopped));
+            let result = runtime.block_on(listen(store, hardware, stopped, listen_shutdown));
             runtime.shutdown_timeout(Duration::from_secs(5));
             match &result {
                 Ok(()) => failure.disarm(),
@@ -1681,6 +1686,7 @@ pub fn start(
         stop: Some(stop),
         thread: Some(thread),
         backend_closed,
+        shutting_down,
     })
 }
 
@@ -1764,6 +1770,7 @@ async fn listen(
     store: DesktopStore,
     hardware: AudioHardware,
     mut stop: oneshot::Receiver<()>,
+    shutting_down: Arc<AtomicBool>,
 ) -> transport::Result<()> {
     crate::platform::raise_thread_priority().await;
     let identity: Identity = store
@@ -1855,12 +1862,13 @@ async fn listen(
         persisted,
     };
     let store_for_persistence = store.clone();
-    let (coordinator_handle, coordinator_task) = crate::coordinator::spawn(
+    let (coordinator_handle, coordinator_task) = crate::coordinator::spawn_with_shutdown(
         config,
         trust,
         ui.clone(),
         move |tx| PersistenceHandle::spawn(store_for_persistence.clone(), tx),
         runtime.clone(),
+        shutting_down.clone(),
     );
     let devices_task = tokio::spawn({
         let handle = coordinator_handle.clone();
@@ -1880,14 +1888,21 @@ async fn listen(
         let mut resolved_watch = watcher_runtime.resolved_watch();
         let mut resolved_signal = watcher_runtime.resolved_tx.subscribe();
         let handle = coordinator_handle.clone();
+        let shutting_down = shutting_down.clone();
         async move {
             let mut endpoints =
                 EndpointList::new(Vec::new()).expect("empty endpoint list is valid");
             let mut first = true;
             loop {
+                if shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
                 if first {
                     first = false;
                     if let Some(listed) = inventory_list(&watcher_runtime).await {
+                        if shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
                         endpoints = listed;
                         handle.on_outputs_changed(
                             endpoints.clone(),
@@ -1903,6 +1918,9 @@ async fn listen(
                         }
                         resolved_watch = watcher_runtime.resolved_watch();
                         if let Some(listed) = inventory_list(&watcher_runtime).await {
+                            if shutting_down.load(Ordering::Acquire) {
+                                break;
+                            }
                             endpoints = listed;
                             handle.on_outputs_changed(
                                 endpoints.clone(),
@@ -1915,6 +1933,9 @@ async fn listen(
                             break;
                         }
                         resolved_watch = watcher_runtime.resolved_watch();
+                        if shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
                         handle.on_outputs_changed(
                             endpoints.clone(),
                             current_resolved(&resolved_watch),
@@ -1922,6 +1943,9 @@ async fn listen(
                     }
                     changed = resolved_changed(&mut resolved_watch) => {
                         if changed.is_ok() {
+                            if shutting_down.load(Ordering::Acquire) {
+                                break;
+                            }
                             handle.on_outputs_changed(
                                 endpoints.clone(),
                                 current_resolved(&resolved_watch),
@@ -1935,16 +1959,25 @@ async fn listen(
     let mic_task = tokio::spawn({
         let mic_available = hardware.mic_available.clone();
         let handle = coordinator_handle.clone();
+        let shutting_down = shutting_down.clone();
         async move {
             let mut last = mic_available.load(Ordering::Acquire);
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                if shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
                 ticker.tick().await;
+                if shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
                 let now = mic_available.load(Ordering::Acquire);
                 if now != last {
                     last = now;
-                    handle.on_mic_availability_changed(now);
+                    if !handle.on_mic_availability_changed(now) {
+                        break;
+                    }
                 }
             }
         }
@@ -2041,8 +2074,13 @@ async fn listen(
                     break Err("QUIC endpoint closed".into());
                 };
                 let handle = coordinator_handle.clone();
+                let shutting_down = shutting_down.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
+                        if shutting_down.load(Ordering::Acquire) {
+                            conn.close(close::ENDED, b"shutdown");
+                            return;
+                        }
                         let source = peer_source(&conn);
                         handle.accept_connection(conn, source);
                     }
@@ -2051,6 +2089,16 @@ async fn listen(
         }
     };
 
+    shutting_down.store(true, Ordering::Release);
+    drop(publisher);
+    outputs_task.abort();
+    mic_task.abort();
+    #[cfg(target_os = "linux")]
+    {
+        logind_task.abort();
+        let _ = logind_task.await;
+    }
+    devices_task.abort();
     coordinator_handle.shutdown();
     let mut coordinator_task = coordinator_task;
     if tokio::time::timeout(Duration::from_secs(7), &mut coordinator_task)
@@ -2059,17 +2107,8 @@ async fn listen(
     {
         coordinator_task.abort();
     }
-    devices_task.abort();
-    #[cfg(target_os = "linux")]
-    {
-        logind_task.abort();
-        let _ = logind_task.await;
-    }
-    outputs_task.abort();
-    mic_task.abort();
     endpoint.close(close::ENDED, b"shutdown");
     let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.wait_idle()).await;
-    drop(publisher);
     result
 }
 
@@ -2084,7 +2123,7 @@ mod tests {
     use omamic_state::sas;
     use omamic_state::types::{DeviceId, DisplayName, Epoch, Stream};
     use omamic_state::wire::{
-        ClientMessage, ClientRecord, PairFinalOutcome, ServerRecord, ServerReply,
+        ClientMessage, ClientRecord, PairFinalOutcome, ServerPush, ServerRecord, ServerReply,
     };
     use std::net::SocketAddr;
     use std::sync::atomic::AtomicBool as TestAtomicBool;
@@ -2180,6 +2219,7 @@ mod tests {
         ui: Arc<UiState>,
         desktop_cert: Vec<u8>,
         reset: Arc<TestAtomicBool>,
+        mic_available: Arc<AtomicBool>,
         backend_closed: Arc<AtomicBool>,
         demand_tx: rtrb::Producer<Demand>,
         wake: Wake,
@@ -2212,6 +2252,7 @@ mod tests {
         let ui = UiState::new(true);
         let loaded = load_startup_settings(&claim);
         let backend_closed = Arc::new(AtomicBool::new(false));
+        let mic_available = Arc::new(AtomicBool::new(true));
         let hardware = AudioHardware {
             rig: SessionAudioRig {
                 mic: mic_producer,
@@ -2220,7 +2261,7 @@ mod tests {
                 reset: reset.clone(),
                 capture: None,
             },
-            mic_available: Arc::new(AtomicBool::new(true)),
+            mic_available: mic_available.clone(),
             route: StateRoute::Mirror { name: None },
             label: None,
             outputs: outputs_rx,
@@ -2238,6 +2279,7 @@ mod tests {
             ui,
             desktop_cert,
             reset,
+            mic_available,
             backend_closed,
             demand_tx,
             wake,
@@ -2515,6 +2557,14 @@ mod tests {
         .await;
 
         let network = server.network;
+        let mic_available = server.mic_available.clone();
+        let shutting_down = network.shutting_down.clone();
+        let trigger = std::thread::spawn(move || {
+            while !shutting_down.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            mic_available.store(false, Ordering::Release);
+        });
         tokio::time::timeout(
             Duration::from_secs(10),
             tokio::task::spawn_blocking(move || network.finish().map_err(|e| e.to_string())),
@@ -2527,17 +2577,29 @@ mod tests {
             server.reset.load(Ordering::Acquire),
             "shutdown must set the rig reset flag"
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if phone.close_code().is_some() {
-                break;
+        trigger.join().expect("mic teardown trigger");
+        assert!(
+            !server.mic_available.load(Ordering::Acquire),
+            "shutdown must have simulated the virtual mic closing"
+        );
+        tokio::time::timeout(Duration::from_secs(5), phone.conn.closed())
+            .await
+            .expect("phone connection must close on shutdown");
+        assert_eq!(phone.close_code(), Some(0));
+        let mut false_mic_pushes = 0usize;
+        while let Some(record) = phone.recv(Duration::from_millis(50)).await {
+            if let ServerRecord::Push {
+                message: ServerPush::DesktopRoutes(routes),
+            } = &record
+                && routes.mic_available == Some(false)
+            {
+                false_mic_pushes += 1;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "phone connection must close on shutdown"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert_eq!(
+            false_mic_pushes, 0,
+            "clean shutdown must not push mic unavailable"
+        );
         let _ = std::fs::remove_dir_all(&server.dir);
     }
 

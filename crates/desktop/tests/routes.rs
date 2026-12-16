@@ -1,4 +1,8 @@
 #![cfg(target_os = "linux")]
+use omamic_core::media::codec::{Decoder, payload_parts};
+use omamic_core::protocol::{
+    Config as CoreConfig, FRAME, Header, MAX_DATAGRAM, Stream as CoreStream,
+};
 use omamic_core::transport::{self, Control};
 use omamic_state::{
     sas,
@@ -490,6 +494,39 @@ fn play_tone(player: &mut Child) {
     });
 }
 
+fn play_tone_at(player: &mut Child, amplitude: f32, frequency: f32) {
+    let mut tone = player.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let step = std::f32::consts::TAU * frequency / 48_000.0;
+        let mut phase = 0.0f32;
+        let mut frame = Vec::with_capacity(480 * 8);
+        loop {
+            frame.clear();
+            for _ in 0..480 {
+                let sample = amplitude * phase.sin();
+                phase += step;
+                if phase >= std::f32::consts::TAU {
+                    phase -= std::f32::consts::TAU;
+                }
+                frame.extend_from_slice(&sample.to_ne_bytes());
+                frame.extend_from_slice(&sample.to_ne_bytes());
+            }
+            if tone.write_all(&frame).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+fn decoded_playback_rms(decoder: &mut Decoder, config: CoreConfig, packet: &[u8]) -> Option<f32> {
+    let (header, payload) = Header::parse(packet, config, MAX_DATAGRAM).ok()?;
+    let (primary, _) = payload_parts(payload, header.redundant).ok()?;
+    let mut pcm = [0.0f32; FRAME * 2];
+    decoder.decode(primary, &mut pcm).ok()?;
+    let energy = pcm.iter().map(|sample| sample * sample).sum::<f32>();
+    Some((energy / pcm.len() as f32).sqrt())
+}
+
 const ROUTES: &str = r#"
 context.properties = { core.daemon = true core.name = pipewire-0 }
 context.spa-libs = { support.* = support/libspa-support audio.convert.* = audioconvert/libspa-audioconvert }
@@ -618,7 +655,7 @@ async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
             playback: Some(listening)
         }
     );
-    let busy = refused(&mut control, 12, apply(2, chosen("test.output"))).await;
+    let busy = refused(&mut control, 12, apply(2, chosen("missing.output"))).await;
     assert_eq!(busy, Code::RouteConflict);
     let stopped = status(&mut control, 13, stop(Stream::Playback)).await;
     assert_eq!(
@@ -1040,6 +1077,154 @@ async fn the_default_output_is_followed_without_reopening_the_capture() {
         "agent exited while following the default output"
     );
     connection.close(0u8.into(), b"test complete");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire and wireplumber executables; run in nix develop"]
+async fn explicit_output_switch_while_playing_commits_and_keeps_audio() {
+    if !tool_available("pipewire") || !tool_available("wireplumber") {
+        eprintln!("SKIP: requires pipewire and wireplumber executables; run in nix develop");
+        return;
+    }
+    let session = Sound::PipeWire {
+        config: SESSION,
+        wireplumber: true,
+    };
+    let agent = start("explicit-active", session).await;
+    let directory = agent.directory.clone();
+    let (connection, mut control) = owner(&agent).await;
+    let desktop = routes(&mut control, 3).await;
+    assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
+    assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
+    let listening = playback(1);
+    let started = status(
+        &mut control,
+        4,
+        ClientMessage::Start {
+            stream: Stream::Playback,
+            epoch: listening,
+        },
+    )
+    .await;
+    assert_eq!(started.1.playback, Some(listening));
+    let mut player = tool(&directory, "pw-cat")
+        .args(["-p", "--raw", "--format", "f32"])
+        .args(["-P", "{ node.linger = true }", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    play_tone_at(&mut player, 0.15, 220.0);
+    let mut target_player = tool(&directory, "pw-cat")
+        .args(["--target", "test.b", "-p", "--raw", "--format", "f32"])
+        .args(["-P", "{ node.linger = true }", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    play_tone_at(&mut target_player, 0.5, 880.0);
+    let mut fixture = agent.fixture;
+    fixture.children.push(player);
+    fixture.children.push(target_player);
+    let config = CoreConfig {
+        stream: CoreStream::Playback,
+        epoch: listening.get(),
+    };
+    let mut decoder = Decoder::try_new(config).expect("playback decoder");
+    let baseline_deadline = Instant::now() + Duration::from_secs(5);
+    let baseline = loop {
+        let remaining = baseline_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "test.a playback never produced a non-silent signal"
+        );
+        let first = tokio::time::timeout(remaining, connection.read_datagram())
+            .await
+            .expect("first playback datagram within 5s")
+            .unwrap();
+        if let Some(rms) = decoded_playback_rms(&mut decoder, config, &first)
+            && rms > 0.05
+        {
+            break rms;
+        }
+    };
+    assert!(
+        baseline < 0.15,
+        "expected the non-silent test.a signal before switching, got RMS {baseline}"
+    );
+    let target = chosen("test.b");
+    let applied = status(&mut control, 5, apply(0, target.clone())).await;
+    assert_eq!(
+        applied,
+        (
+            Revision(1),
+            RunningStreams {
+                mic: None,
+                playback: Some(listening)
+            }
+        )
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let record = tokio::time::timeout_at(deadline, read_record(&mut control))
+            .await
+            .expect("explicit route push");
+        if let ServerRecord::Push {
+            message: ServerPush::DesktopRoutes(routes),
+        } = record
+            && routes.effective == Some(target.clone())
+            && routes.resolved.as_deref() == Some("test.b")
+        {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut switched = false;
+    for _ in 0..20 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "playback audio did not switch to the test.b signal"
+        );
+        let datagram = tokio::time::timeout(remaining, connection.read_datagram())
+            .await
+            .expect("playback datagram after explicit route switch")
+            .unwrap();
+        if decoded_playback_rms(&mut decoder, config, &datagram).is_some_and(|rms| rms > 0.15) {
+            switched = true;
+            break;
+        }
+    }
+    assert!(
+        switched,
+        "playback audio did not carry the test.b signal after switching"
+    );
+    let rejected = refused(&mut control, 6, apply(1, chosen("missing.sink"))).await;
+    assert_eq!(rejected, Code::RouteConflict);
+    let (_, running) = status(&mut control, 7, ClientMessage::GetState {}).await;
+    assert_eq!(
+        running,
+        RunningStreams {
+            mic: None,
+            playback: Some(listening),
+        },
+        "rejected route switch must keep playback running"
+    );
+    let mut still_b = false;
+    for _ in 0..5 {
+        let datagram = tokio::time::timeout(Duration::from_secs(3), connection.read_datagram())
+            .await
+            .expect("playback datagram after rejected route switch")
+            .unwrap();
+        if decoded_playback_rms(&mut decoder, config, &datagram).is_some_and(|rms| rms > 0.15) {
+            still_b = true;
+        }
+    }
+    assert!(
+        still_b,
+        "playback must still carry the test.b signal after a rejected route switch"
+    );
+    let after = routes(&mut control, 8).await;
+    assert_eq!(after.effective, Some(target));
+    assert_eq!(after.revision, Revision(1));
 }
 
 const PULSE: &str = r#"

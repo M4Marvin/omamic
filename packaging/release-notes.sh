@@ -1,6 +1,6 @@
 #!/bin/sh
-# Prints Markdown release notes for TAG from Conventional Commit subjects
-# since the previous tag. Usage: packaging/release-notes.sh v1.2.3
+
+
 set -eu
 
 tag="$1"

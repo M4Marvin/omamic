@@ -96,10 +96,8 @@ internal fun DevicesApp(
     val selected = ui.saved.firstOrNull { it.fingerprint == ui.selected }
     val wifi = rememberLocalNetworkAvailable().value
     val onUsb = ui.selectedOnUsb || ui.link == Link.USB
-    val noWifi =
-        !wifi &&
-            !onUsb // Before the local-network permission, nothing else exists yet: the onboarding
-    // screen is the app, and the system dialog only comes when it is asked for.
+    val noWifi = !wifi && !onUsb
+
     if (onboarding) {
         Onboarding(
             denied = ui.messageKind == NoteKind.LOCAL_NETWORK_NEEDED,
@@ -112,11 +110,7 @@ internal fun DevicesApp(
     val showToast: (String) -> Unit = { text ->
         scope.launch { snackbar.showSnackbar(text, duration = SnackbarDuration.Short) }
     }
-    // The session failure, once per view: banners render inline, toasts snackbar,
-    // dialogs wait for a decision. Quiet hides everything but while connected.
-    // A refusal the computer explained per direction is more specific than
-    // its generic verdict; prefer it for the banner. The listening direction
-    // speaks for itself in its card.
+
     val failure =
         (ui.session.directionErrors[0]?.takeIf { it.kind != FailureKind.HIDDEN }
                 ?: ui.session.error)
@@ -129,8 +123,7 @@ internal fun DevicesApp(
         if (sessionFailure != null && failure?.kind == FailureKind.DIALOG)
             dialogFailure = sessionFailure
     }
-    // The pairing confirmation is a moment, not furniture: it arrives as a
-    // short snackbar and leaves on its own.
+
     val pairingNote = ui.message?.takeIf { ui.messageKind == NoteKind.PAIRED_WITH }
     val pairingText = pairingNote?.resolve()
     LaunchedEffect(pairingText) {
@@ -159,7 +152,6 @@ internal fun DevicesApp(
             FailureAction.TAKE_OVER ->
                 start(
                     ui.settings.copy(
-                        // Take over whichever direction this phone was driving.
                         mic = !ui.settings.playback,
                         playback = ui.settings.playback,
                         muted = false,
@@ -175,8 +167,7 @@ internal fun DevicesApp(
         }
     }
     val scrolls = Screen.entries.associateWith { rememberScrollState() }
-    // The paired home is four locked vertical zones; it never scrolls, so expanding
-    // Listen can never displace the mic controls.
+
     val locked = screen == Screen.Home && selected != null && ui.pairingName == null
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -297,8 +288,7 @@ internal fun DevicesApp(
                                     pairAgain = pair,
                                     wifiSettings = { openWifiSettings(context) },
                                 )
-                                // The hero sits evenly between the device card and
-                                // Listen: no dead void at the bottom, no drift.
+
                                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                                     MicHero(
                                         ui.settings,
@@ -381,7 +371,6 @@ internal fun DevicesApp(
     }
 }
 
-/** Wi-Fi settings, for the No Wi-Fi card's way out. */
 internal fun openWifiSettings(context: android.content.Context) {
     context.startActivity(
         android.content
@@ -390,7 +379,6 @@ internal fun openWifiSettings(context: android.content.Context) {
     )
 }
 
-/** The word on a failure's action button, or null when it has none. */
 @Composable
 private fun actionLabel(action: FailureAction): String? =
     when (action) {

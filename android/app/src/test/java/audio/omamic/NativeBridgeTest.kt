@@ -23,7 +23,6 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Calls the real Rust v3 library, built for this machine, through the generated bindings. */
 class NativeBridgeTest {
     private class MemoryStorage : RegistryStorage {
         val saved = mutableListOf<ByteArray>()

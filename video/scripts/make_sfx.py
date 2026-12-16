@@ -37,7 +37,7 @@ def toggle():
     out = []
     for i in range(n):
         t = i / SR
-        f = 1500.0 - 400.0 * t / 0.09  # quick downward snap
+        f = 1500.0 - 400.0 * t / 0.09  
         env = math.exp(-t * 40.0)
         s = 0.55 * env * math.sin(2 * math.pi * f * t)
         s += 0.2 * env * (random.random() * 2 - 1)
@@ -60,7 +60,7 @@ def check_chime():
                 out[idx] += buf[i]
             else:
                 out.append(buf[i])
-    # pad to full length
+    
     total = int(SR * 0.36)
     out += [0.0] * (total - len(out))
     return out
@@ -73,9 +73,9 @@ def whoosh(dur=1.7):
     for i in range(n):
         t = i / SR
         p = t / dur
-        # amplitude: swell up, taper down
+        
         env = math.sin(math.pi * min(1.0, p)) ** 1.5 * 0.4
-        # lowpass cutoff sweeps up with the sweep
+        
         cutoff = 0.04 + 0.30 * p
         x = random.random() * 2 - 1
         lp += cutoff * (x - lp)

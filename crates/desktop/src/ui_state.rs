@@ -1,6 +1,3 @@
-// The Windows shell (tray and pairing window) is the only reader of this
-// state; Linux drives the same fields through the server. Keep the read API
-// compiled for both and only enforce dead-code on the platform that uses it.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeMap;
@@ -13,9 +10,6 @@ pub enum PowerEvent {
     Resume,
 }
 
-/// Commands the shell sends to the desktop coordinator. Every variant is
-/// fire-and-forget: sending never blocks the caller and never waits for a
-/// reply (the coordinator projects results back through the snapshot).
 pub enum UiCommand {
     ActivateQr,
     DeactivateQr,
@@ -27,9 +21,6 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The whole UI projection behind ONE mutex: coordinator-side setters write
-/// it, shell readers clone values out of it. No nested locks, and the
-/// snapshot guard is always dropped before refresh callbacks run.
 #[derive(Default)]
 struct UiSnapshot {
     connected_phones: BTreeMap<u64, String>,
@@ -47,9 +38,7 @@ struct UiSnapshot {
 
 pub struct UiState {
     snapshot: Mutex<UiSnapshot>,
-    /// Created in new() before any coordinator exists: commands sent
-    /// before take_command_rx are buffered by the channel itself, so
-    /// dropping a pre-bind command is structurally impossible.
+
     command_tx: mpsc::UnboundedSender<UiCommand>,
     command_rx: Mutex<Option<mpsc::UnboundedReceiver<UiCommand>>>,
     refresh_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -69,8 +58,6 @@ impl UiState {
         })
     }
 
-    /// Hands the command receiver to the coordinator event loop (once,
-    /// at startup). None only if it was already taken.
     pub fn take_command_rx(&self) -> Option<mpsc::UnboundedReceiver<UiCommand>> {
         lock_unpoisoned(&self.command_rx).take()
     }
@@ -84,8 +71,6 @@ impl UiState {
     }
 
     pub fn notify_ui(&self) {
-        // Clone under the refresh lock and call outside every lock: a
-        // callback that touches UiState must not deadlock.
         let cb = lock_unpoisoned(&self.refresh_cb).clone();
         if let Some(cb) = cb {
             cb();
@@ -107,8 +92,6 @@ impl UiState {
         self.notify_ui();
     }
 
-    /// Removes only conn_id; RTT/mic level reset only when the last phone
-    /// goes away, so one phone leaving never blanks another's display.
     pub fn clear_connected_conn(&self, conn_id: u64) {
         let empty = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
@@ -123,7 +106,6 @@ impl UiState {
         self.notify_ui();
     }
 
-    /// The active phone name: the highest connection id wins.
     pub fn connected_phone(&self) -> Option<String> {
         lock_unpoisoned(&self.snapshot)
             .connected_phones
@@ -133,8 +115,6 @@ impl UiState {
     }
 
     pub fn set_rtt_ms(&self, rtt: Option<u32>) {
-        // RTT updates arrive per packet; only notify on change so the
-        // shell is not spammed with PostMessage/tray updates.
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
             let changed = snapshot.rtt_ms != rtt;
@@ -156,8 +136,6 @@ impl UiState {
         lock_unpoisoned(&self.snapshot).muted
     }
 
-    /// Coordinator-side projection: sets the displayed mute state without
-    /// re-forwarding a command (the coordinator is the single writer).
     pub fn set_muted(&self, muted: bool) {
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
@@ -175,9 +153,6 @@ impl UiState {
         }
     }
 
-    /// Fire-and-forget: the coordinator flips its authoritative state and
-    /// projects it back through set_muted. Unbound, this is a no-op (there
-    /// is no local fallback state).
     pub fn toggle_muted(&self) {
         self.send_command(UiCommand::ToggleMute);
     }
@@ -212,9 +187,6 @@ impl UiState {
         lock_unpoisoned(&self.snapshot).paired_empty
     }
 
-    /// Fire-and-forget QR activation: the coordinator mints the token,
-    /// activates it in DesktopCore, and projects the canonical pairing URI
-    /// back through set_pairing_info.
     pub fn activate_qr_pairing(&self) {
         self.send_command(UiCommand::ActivateQr);
     }
@@ -241,8 +213,6 @@ impl UiState {
         self.notify_ui();
     }
 
-    /// Clears only the pairing URI (preserving the endpoint for
-    /// display), notifying only if it was present.
     pub fn clear_pairing_uri(&self) {
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
@@ -299,7 +269,7 @@ mod tests {
     fn bound_commands_are_non_blocking_and_complete() {
         let ui = UiState::new(true);
         let mut rx = ui.take_command_rx().expect("command receiver present");
-        // Unbounded sends enqueue synchronously, so try_recv is exact.
+
         ui.activate_qr_pairing();
         assert!(
             matches!(rx.try_recv(), Ok(UiCommand::ActivateQr)),
@@ -338,8 +308,7 @@ mod tests {
     #[test]
     fn unbound_commands_have_no_local_fallback() {
         let ui = UiState::new(true);
-        // No coordinator bound: commands go nowhere and local projection
-        // state is untouched (no legacy local token minting or mute flip).
+
         ui.activate_qr_pairing();
         ui.deactivate_qr_pairing();
         ui.toggle_muted();

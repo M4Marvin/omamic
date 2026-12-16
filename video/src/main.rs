@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Minimal WAV loader for the optional A/B mics (16-bit PCM only; anything
-/// else is treated as absent so the build never crashes on assets).
+
+
 fn load_wav_mono(path: &str) -> Option<(u32, Vec<f32>)> {
     let bytes = std::fs::read(path).ok()?;
     if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -52,7 +52,7 @@ fn load_wav_mono(path: &str) -> Option<(u32, Vec<f32>)> {
     (!samples.is_empty()).then_some((rate, samples))
 }
 
-/// Probe `assets/` and build a runtime media provider for whatever exists.
+
 fn load_assets() -> (Assets, Option<DynamicMediaProvider<'static>>) {
     let mut flags = Assets::default();
     let mut audio = HashMap::new();
@@ -110,7 +110,7 @@ fn main() -> ExitCode {
     let video = OmamicLaunchVideo::new(&static_media, assets);
     let gpu = SkiaVulkanCtx::new(WIDTH, HEIGHT).expect("GPU context");
 
-    // Static (embedded fonts) + runtime assets, with () as the no-assets stub.
+
     let no_assets = ();
     let second: &dyn MediaProvider = match dynamic.as_ref() {
         Some(d) => d,
@@ -132,7 +132,7 @@ fn main() -> ExitCode {
         },
     )
     .args(args)
-    // Frame previews (frame, strip, onion, snapshot) render with the same Skia backend.
+
     .backend(
         SkiaFFramesRenderer::new_vulkan(
             &gpu,
@@ -143,7 +143,7 @@ fn main() -> ExitCode {
         )
         .expect("skia renderer"),
     )
-    // `preview` opens the real-time GPU player.
+
     .preview(fframes_native_player::cli_preview)
     .run()
 }

@@ -26,11 +26,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
-/**
- * First launch: what the app is for and the one permission it needs, before any screen pretends to
- * connect. The system dialog appears only when the person asks for it, and a denial gets an inline
- * warning with a way out — never a banner racing the dialog.
- */
 @Composable
 internal fun Onboarding(denied: Boolean, allowLocalNetwork: () -> Unit) {
     val context = LocalContext.current

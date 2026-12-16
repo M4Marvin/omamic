@@ -1,10 +1,5 @@
 #![cfg(target_os = "linux")]
-//! systemd-logind suspend/resume watcher: translates PrepareForSleep
-//! into UiState power events the coordinator consumes. The system bus
-//! may not exist (containers, minimal images); that must never wedge
-//! the daemon, so failures retry with backoff and a stream that dies
-//! while suspended synthesizes a Resume instead of leaving the
-//! coordinator parked in the suspended state forever.
+
 use crate::log::warning;
 use crate::ui_state::{PowerEvent, UiState};
 use futures_lite::StreamExt;

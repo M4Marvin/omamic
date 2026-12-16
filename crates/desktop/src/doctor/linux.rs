@@ -133,10 +133,6 @@ fn firewall() -> Check {
     })
 }
 
-/// Whether UFW `user.rules` text allows UDP `port`: some non-comment line
-/// (trimmed, lowercased) naming the port as a token (or `--dport <port>` /
-/// `<port>/udp`), `udp`, and `accept` (iptables, what user.rules actually
-/// contains) or `allow`.
 fn ufw_rules_allow_port(rules: &str, port: u16) -> bool {
     let port = port.to_string();
     rules.lines().any(|line| {

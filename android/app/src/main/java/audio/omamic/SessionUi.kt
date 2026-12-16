@@ -20,7 +20,6 @@ import audio.omamic.native.protocolVersion
 
 typealias SavedComputer = SavedDesktopView
 
-/** Shell-facing audio options; converted to the native `AudioSettings` at the engine seam. */
 data class Settings(
     val mic: Boolean = false,
     val playback: Boolean = false,

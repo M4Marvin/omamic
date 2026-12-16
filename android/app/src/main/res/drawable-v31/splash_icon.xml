@@ -4,7 +4,6 @@
     <aapt:attr name="android:drawable">
         <vector android:width="108dp" android:height="108dp"
             android:viewportWidth="108" android:viewportHeight="108">
-            <!-- omamic brand mark (mic + sound arcs), 24-grid scaled x2.4, offset 25.2 -->
             <group
                 android:scaleX="2.4"
                 android:scaleY="2.4"

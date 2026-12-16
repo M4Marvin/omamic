@@ -2,10 +2,6 @@ package audio.omamic
 
 import audio.omamic.native.*
 
-/**
- * Words for the notes the core reports. The core says what happened; this picks the strings, as
- * `Failures.kt` does for failures.
- */
 internal fun noteText(note: Note): UiText =
     when (note.kind) {
         NoteKind.PAIRED_WITH ->

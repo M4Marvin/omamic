@@ -30,7 +30,6 @@ uniffi::custom_type!(SocketAddr, String, {
     try_lift: |text| Ok(text.parse()?),
 });
 
-/// What the computer advertises as `v` over mDNS.
 #[uniffi::export]
 pub fn protocol_version() -> u8 {
     omamic_state::wire::VERSION
@@ -41,7 +40,6 @@ pub fn default_port() -> u16 {
     omamic_state::wire::DEFAULT_PORT
 }
 
-/// The mDNS host name of the computer with this certificate fingerprint.
 #[uniffi::export]
 pub fn mdns_host(fingerprint: String) -> Option<String> {
     omamic_core::protocol::mdns_host(&fingerprint)

@@ -12,8 +12,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
-// Catppuccin Mocha — the palette. Dark-only in v1: the app lives in dark rooms,
-// on streams, at arm's length. (Latte arrives with v2.)
 private object Mocha {
     val crust = Color(0xFF11111B)
     val mantle = Color(0xFF181825)
@@ -73,22 +71,14 @@ private val darkColors =
         surfaceContainerHighest = Mocha.surface0,
     )
 
-/** The roles the screens need that Material's scheme has no slot for. */
 @Immutable
 internal data class OmamicColors(
-    /** Connected and healthy. */
     val success: Color,
-    /** Worth attention, not wrong: muted, degraded-but-working. */
     val warning: Color,
-    /** The deepest layer, under everything. */
     val crust: Color,
-    /** One step below the surface: recessed strips, the space between cards. */
     val mantle: Color,
-    /** The raised card fill, a step above the base. */
     val elevated: Color,
-    /** Subtle card borders. */
     val border: Color,
-    /** Disabled, muted text. */
     val overlay: Color,
 )
 
@@ -104,7 +94,6 @@ internal val LocalOmamicColors = staticCompositionLocalOf {
     )
 }
 
-/** Numerals, addresses, timers and readouts: monospace with tabular figures, no jitter. */
 internal val OmamicMono: TextStyle
     @Composable
     get() =
@@ -122,7 +111,6 @@ internal val OmamicShapes =
         extraLarge = RoundedCornerShape(28.dp),
     )
 
-/** The app is always dark in v1: one palette, learned once, lit for the dark. */
 @Composable
 internal fun OmamicTheme(content: @Composable () -> Unit) {
     MaterialTheme(

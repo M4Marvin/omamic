@@ -1,8 +1,3 @@
-//! One line per event on stderr. Under systemd each line carries its syslog
-//! priority, so `journalctl -p warning` shows only problems; elsewhere lines
-//! start with the program name, and with the UTC time when they go to a file.
-//! Debug lines appear only with `OMAMIC_LOG=debug`.
-
 use std::fmt::Arguments;
 use std::io::{IsTerminal, Write};
 use std::sync::OnceLock;
@@ -34,9 +29,6 @@ fn sink() -> &'static Sink {
     })
 }
 
-/// Whether stderr is the journal stream systemd handed this service, which
-/// JOURNAL_STREAM names by device and inode; children inherit the variable
-/// without the stream.
 #[cfg(unix)]
 fn journal() -> bool {
     use std::os::fd::AsFd;
@@ -113,13 +105,10 @@ macro_rules! warning {
 macro_rules! info {
     ($($line:tt)*) => { $crate::log::write($crate::log::Level::Info, format_args!($($line)*)) };
 }
-#[cfg(target_os = "linux")]
 macro_rules! debug {
     ($($line:tt)*) => { $crate::log::write($crate::log::Level::Debug, format_args!($($line)*)) };
 }
-#[cfg(target_os = "linux")]
-pub(crate) use debug;
-pub(crate) use {error, info, warning};
+pub(crate) use {debug, error, info, warning};
 
 #[cfg(test)]
 mod tests {

@@ -2640,8 +2640,8 @@ mod tests {
         );
         assert_eq!(
             snap.connection,
-            ConnectionView::Idle,
-            "clean EOF without a transport error must map to CloseCode::Ended"
+            ConnectionView::Reconnecting,
+            "freshly paired clean FIN must auto reconnect"
         );
         assert_ne!(
             snap.error,

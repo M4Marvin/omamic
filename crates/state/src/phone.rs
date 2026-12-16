@@ -17,6 +17,7 @@ pub const AUDIO_OPEN_TIMEOUT_MS: u64 = 2_000;
 pub const CONNECT_DEADLINE_MS: u64 = 5_000;
 pub const RECONNECT_CAP_MS: u64 = 15_000;
 pub const START_RETRY_CAP_MS: u64 = 2_000;
+pub const DISCOVERY_REDIAL_COOLDOWN_MS: u64 = 2_000;
 
 fn reconnect_delay(attempt: u32, jitter_sample: u64) -> MonoMs {
     let base = (500u64 << attempt.min(5)).min(RECONNECT_CAP_MS);
@@ -623,6 +624,8 @@ pub struct PhoneCore {
     mic: StreamTrack,
     playback: StreamTrack,
     reconnect_attempt: u32,
+    auto_reconnect: bool,
+    last_dial_started: Option<MonoMs>,
     jitter_sample: u64,
     pairing_forgotten: std::collections::BTreeSet<Fingerprint>,
     failed_candidates: std::collections::BTreeSet<SocketAddr>,
@@ -658,6 +661,8 @@ impl PhoneCore {
             mic: StreamTrack::default(),
             playback: StreamTrack::default(),
             reconnect_attempt: 0,
+            auto_reconnect: false,
+            last_dial_started: None,
             jitter_sample: reconnect_jitter_sample,
             pairing_forgotten: std::collections::BTreeSet::new(),
             failed_candidates: std::collections::BTreeSet::new(),
@@ -792,6 +797,15 @@ impl PhoneCore {
                 let seen = self.discovery.entry(fingerprint).or_default();
                 if !seen.contains(&endpoint) {
                     seen.push(endpoint);
+                }
+                if self.registry.selected() == Some(fingerprint)
+                    && matches!(self.lifecycle, ConnLifecycle::Reconnecting { .. })
+                    && self
+                        .last_dial_started
+                        .is_none_or(|t| now.0.saturating_sub(t.0) >= DISCOVERY_REDIAL_COOLDOWN_MS)
+                {
+                    let attempt = self.reconnect_attempt;
+                    self.start_connecting(now, attempt, &mut fx);
                 }
             }
             PhoneEvent::Connected {
@@ -1208,21 +1222,7 @@ impl PhoneCore {
         };
         if let Some(failed_endpoint) = connecting_expired {
             self.failed_candidates.insert(failed_endpoint);
-            let next = if self.intent.is_active() {
-                self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
-                let attempt = self.reconnect_attempt;
-                ConnLifecycle::Reconnecting {
-                    attempt,
-                    retry_at: MonoMs(
-                        now.0
-                            .saturating_add(reconnect_delay(attempt, self.jitter_sample).0),
-                    ),
-                }
-            } else {
-                self.reconnect_attempt = 0;
-                ConnLifecycle::Idle
-            };
-            self.set_lifecycle(next, fx);
+            self.schedule_reconnect(now, fx);
             self.error = Some(Failure::ConnectTimeout);
         }
 
@@ -1230,7 +1230,7 @@ impl PhoneCore {
             &self.lifecycle,
             ConnLifecycle::Reconnecting { retry_at, .. } if now.0 >= retry_at.0
         );
-        if retry_due && self.intent.is_active() {
+        if retry_due && self.registry.selected().is_some() {
             let attempt = self.reconnect_attempt;
             self.start_connecting(now, attempt, fx);
         }
@@ -1242,6 +1242,13 @@ impl PhoneCore {
             self.error = Some(Failure::NoDesktopSelected);
             return;
         };
+        if matches!(
+            self.error,
+            Some(Failure::ConnectTimeout | Failure::DesktopUnavailable)
+        ) {
+            self.error = None;
+        }
+        self.last_dial_started = Some(now);
         let op = self.next_op();
         let verified = selected.verified_endpoint();
         let mut candidates: Vec<SocketAddr> = Vec::new();
@@ -1283,6 +1290,7 @@ impl PhoneCore {
     }
 
     fn user_start(&mut self, intent: AudioIntent, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
+        self.auto_reconnect = true;
         self.intent = intent;
         self.error = None;
         self.audio_failures = AudioFailures::default();
@@ -1431,6 +1439,7 @@ impl PhoneCore {
         if self.registry.selected().is_none() {
             return;
         }
+        self.auto_reconnect = true;
         self.error = None;
         match &self.lifecycle {
             ConnLifecycle::Idle => {
@@ -1447,6 +1456,14 @@ impl PhoneCore {
     }
 
     fn user_disconnect(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
+        self.auto_reconnect = false;
+        self.reconnect_attempt = 0;
+        if matches!(
+            self.error,
+            Some(Failure::ConnectTimeout | Failure::DesktopUnavailable)
+        ) {
+            self.error = None;
+        }
         self.intent = AudioIntent::Stopped;
         self.failed_candidates.clear();
         self.session_gen = self.session_gen.saturating_add(1);
@@ -1481,6 +1498,7 @@ impl PhoneCore {
         self.persist_registry(fx);
         self.session_gen = self.session_gen.saturating_add(1);
         self.failed_candidates.clear();
+        self.reconnect_attempt = 0;
         let previous = self.active_conn();
         self.mic.clear_on_disconnect();
         self.playback.clear_on_disconnect();
@@ -1489,7 +1507,7 @@ impl PhoneCore {
         if let Some(conn) = previous {
             fx.push(PhoneEffect::CloseConnection { conn });
         }
-        if self.intent.is_active() {
+        if self.auto_reconnect || self.intent.is_active() {
             self.start_connecting(now, 0, fx);
         } else {
             let next = if self.registry.selected().is_some() {
@@ -1509,6 +1527,8 @@ impl PhoneCore {
         self.discovery.remove(&fingerprint);
         self.persist_registry(fx);
         if was_selected {
+            self.auto_reconnect = false;
+            self.reconnect_attempt = 0;
             self.intent = AudioIntent::Stopped;
             self.stage = IntentStage::Synced;
             self.session_gen = self.session_gen.saturating_add(1);
@@ -1944,26 +1964,58 @@ impl PhoneCore {
         };
         if let Some(failed_endpoint) = failed_endpoint {
             self.failed_candidates.insert(failed_endpoint);
-            let next = if self.intent.is_active() {
-                self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
-                let attempt = self.reconnect_attempt;
-                ConnLifecycle::Reconnecting {
-                    attempt,
-                    retry_at: MonoMs(
-                        now.0
-                            .saturating_add(reconnect_delay(attempt, self.jitter_sample).0),
-                    ),
-                }
-            } else {
+            let terminal = matches!(
+                failure,
+                Failure::IdentityChanged
+                    | Failure::Revoked
+                    | Failure::ProtocolMismatch
+                    | Failure::Cancelled
+            );
+            if terminal || self.registry.selected().is_none() {
                 self.reconnect_attempt = 0;
-                ConnLifecycle::Idle
-            };
-            self.set_lifecycle(next, fx);
+                if terminal {
+                    self.auto_reconnect = false;
+                }
+                if matches!(
+                    failure,
+                    Failure::IdentityChanged | Failure::Revoked | Failure::ProtocolMismatch
+                ) {
+                    self.intent = AudioIntent::Stopped;
+                }
+                let next = if matches!(failure, Failure::Revoked) {
+                    ConnLifecycle::Revoked
+                } else if self.registry.selected().is_none() {
+                    ConnLifecycle::NoDesktop
+                } else {
+                    ConnLifecycle::Idle
+                };
+                self.set_lifecycle(next, fx);
+            } else {
+                self.schedule_reconnect(now, fx);
+            }
             self.error = Some(failure);
         } else if matches!(&self.pairing, PairingClientState::Connecting { op: pairing_op, .. } if *pairing_op == op)
         {
             self.abort_pairing(fx, Some(failure));
         }
+    }
+
+    fn schedule_reconnect(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
+        if self.registry.selected().is_none() {
+            self.reconnect_attempt = 0;
+            self.set_lifecycle(ConnLifecycle::NoDesktop, fx);
+            return;
+        }
+        let attempt = self.reconnect_attempt;
+        self.reconnect_attempt = attempt.saturating_add(1);
+        let next = ConnLifecycle::Reconnecting {
+            attempt,
+            retry_at: MonoMs(
+                now.0
+                    .saturating_add(reconnect_delay(attempt, self.jitter_sample).0),
+            ),
+        };
+        self.set_lifecycle(next, fx);
     }
 
     fn close_hardware(&mut self, now: MonoMs, fx: &mut Vec<PhoneEffect>) {
@@ -2012,6 +2064,7 @@ impl PhoneCore {
             self.error = Some(Failure::IdentityChanged);
             self.intent = AudioIntent::Stopped;
             self.reconnect_attempt = 0;
+            self.auto_reconnect = false;
             self.session_gen = self.session_gen.saturating_add(1);
             return;
         }
@@ -2023,6 +2076,7 @@ impl PhoneCore {
             self.persist_registry(fx);
         }
         self.error = None;
+        self.reconnect_attempt = 0;
         self.promote_connected(
             ActiveConn {
                 conn,
@@ -2066,18 +2120,21 @@ impl PhoneCore {
             };
             match code {
                 crate::types::CloseCode::Forgotten => {
+                    self.auto_reconnect = false;
                     self.intent = AudioIntent::Stopped;
                     self.reconnect_attempt = 0;
                     self.set_lifecycle(ConnLifecycle::Revoked, fx);
                     self.error = Some(Failure::Revoked);
                 }
                 crate::types::CloseCode::Storage => {
+                    self.auto_reconnect = false;
                     self.intent = AudioIntent::Stopped;
                     self.reconnect_attempt = 0;
                     self.set_lifecycle(idle, fx);
                     self.error = Some(Failure::DesktopStorageFailed);
                 }
                 crate::types::CloseCode::Moved => {
+                    self.auto_reconnect = false;
                     self.intent = AudioIntent::Stopped;
                     self.reconnect_attempt = 0;
                     self.set_lifecycle(idle, fx);
@@ -2091,24 +2148,17 @@ impl PhoneCore {
                     });
                 }
                 crate::types::CloseCode::Failed => {
+                    self.auto_reconnect = false;
                     self.intent = AudioIntent::Stopped;
                     self.reconnect_attempt = 0;
                     self.set_lifecycle(idle, fx);
                     self.error = Some(Failure::DesktopUnavailable);
                 }
                 crate::types::CloseCode::Ended => {
-                    if self.intent.is_active() && self.registry.selected().is_some() {
-                        let delay_attempt = self.reconnect_attempt;
-                        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
-                        self.set_lifecycle(
-                            ConnLifecycle::Reconnecting {
-                                attempt: delay_attempt,
-                                retry_at: MonoMs(now.0.saturating_add(
-                                    reconnect_delay(delay_attempt, self.jitter_sample).0,
-                                )),
-                            },
-                            fx,
-                        );
+                    if (self.auto_reconnect || self.intent.is_active())
+                        && self.registry.selected().is_some()
+                    {
+                        self.schedule_reconnect(now, fx);
                     } else {
                         self.reconnect_attempt = 0;
                         self.set_lifecycle(idle, fx);
@@ -2477,7 +2527,9 @@ impl PhoneCore {
                 ServerReply::Error {
                     code: Code::Unauthorized,
                 } => {
+                    self.auto_reconnect = false;
                     self.intent = AudioIntent::Stopped;
+                    self.reconnect_attempt = 0;
                     self.set_lifecycle(ConnLifecycle::Revoked, fx);
                     self.error = Some(Failure::Revoked);
                     self.ownership = None;
@@ -2625,6 +2677,7 @@ impl PhoneCore {
             fx.push(PhoneEffect::CloseConnection { conn: old });
         }
         self.intent = AudioIntent::Stopped;
+        self.auto_reconnect = true;
         self.close_hardware(now, fx);
         self.session_gen = self.session_gen.saturating_add(1);
         self.reconnect_attempt = 0;
@@ -4085,10 +4138,10 @@ mod tests {
         );
         match core.lifecycle {
             ConnLifecycle::Reconnecting { attempt, retry_at } => {
-                assert_eq!(attempt, 1);
-                assert_eq!(retry_at, MonoMs(flap_at.0 + reconnect_delay(1, 0).0));
+                assert_eq!(attempt, 0);
+                assert_eq!(retry_at, MonoMs(flap_at.0 + reconnect_delay(0, 0).0));
             }
-            other => panic!("expected Reconnecting attempt 1, got {other:?}"),
+            other => panic!("expected Reconnecting attempt 0, got {other:?}"),
         }
     }
 
@@ -4131,5 +4184,487 @@ mod tests {
             "track must be Starting on the fresh request, got {:?}",
             core.mic.state
         );
+    }
+
+    #[test]
+    fn cold_launch_transient_connect_failure_schedules_auto_reconnect() {
+        let mut core = core_with_saved();
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials the saved computer");
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::DesktopUnavailable,
+            },
+        );
+        let retry_at = match core.lifecycle {
+            ConnLifecycle::Reconnecting { retry_at, .. } => retry_at,
+            ref other => panic!("expected Reconnecting after transient failure, got {other:?}"),
+        };
+        assert!(core.next_deadline().is_some());
+        let fx = core.handle(retry_at, PhoneEvent::DeadlineReached);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "backoff expiry must retry automatically: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn mdns_discovery_of_paired_peer_while_offline_triggers_immediate_reconnect() {
+        let mut core = core_with_saved();
+        let fingerprint = core.registry.selected().expect("saved selected desktop");
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials");
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::ConnectTimeout,
+            },
+        );
+        assert!(matches!(core.lifecycle, ConnLifecycle::Reconnecting { .. }));
+        let discovered = addr("192.0.2.44:47165");
+        let fx = core.handle(
+            MonoMs(1),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: discovered,
+            },
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "discovery advert within cooldown must not bypass backoff: {fx:?}"
+        );
+        core.lifecycle = ConnLifecycle::Reconnecting {
+            attempt: 0,
+            retry_at: MonoMs(10_000),
+        };
+        core.last_dial_started = Some(MonoMs(0));
+        let fx = core.handle(
+            MonoMs(DISCOVERY_REDIAL_COOLDOWN_MS),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: discovered,
+            },
+        );
+        let dial = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { endpoint, .. } => Some(*endpoint),
+                _ => None,
+            })
+            .expect("discovery while waiting to reconnect dials immediately");
+        assert_eq!(dial, discovered);
+    }
+
+    #[test]
+    fn auth_or_identity_failure_does_not_auto_reconnect() {
+        let mut core = core_with_saved();
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials");
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::IdentityChanged,
+            },
+        );
+        assert!(matches!(core.lifecycle, ConnLifecycle::Idle));
+        assert_eq!(core.error, Some(Failure::IdentityChanged));
+        assert_eq!(core.next_deadline(), None);
+        let fx = core.handle(MonoMs(60_000), PhoneEvent::DeadlineReached);
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "identity failure must not retry: {fx:?}"
+        );
+
+        let mut core = core_with_saved();
+        let conn = connect(&mut core, MonoMs(0));
+        core.handle(
+            MonoMs(1),
+            PhoneEvent::Disconnected {
+                conn,
+                code: crate::types::CloseCode::Forgotten,
+            },
+        );
+        assert!(matches!(core.lifecycle, ConnLifecycle::Revoked));
+        assert_eq!(core.next_deadline(), None);
+        let fx = core.handle(MonoMs(60_000), PhoneEvent::DeadlineReached);
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "unpaired desktop must not retry: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn idle_connected_session_closed_with_ended_schedules_auto_reconnect() {
+        let mut core = core_with_saved();
+        let fingerprint = core.registry.selected().expect("saved selected desktop");
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials");
+        let conn = ConnId(1);
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::Connected {
+                conn,
+                op,
+                verified_cert: cert(7),
+                endpoint: addr("192.0.2.1:47165"),
+            },
+        );
+        assert_eq!(core.intent, AudioIntent::Stopped);
+        let ended_at = MonoMs(5_000);
+        let fx = core.handle(
+            ended_at,
+            PhoneEvent::Disconnected {
+                conn,
+                code: crate::types::CloseCode::Ended,
+            },
+        );
+        let _ = fx;
+        assert!(
+            matches!(core.lifecycle, ConnLifecycle::Reconnecting { .. }),
+            "UserConnect must keep auto reconnect enabled after Ended"
+        );
+        let discovered = addr("192.0.2.44:47165");
+        let fx = core.handle(
+            MonoMs(ended_at.0 + 1),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: discovered,
+            },
+        );
+        let dial = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { endpoint, .. } => Some(*endpoint),
+                _ => None,
+            })
+            .expect("discovery after cooldown dials immediately");
+        assert_eq!(dial, discovered);
+    }
+
+    #[test]
+    fn discovery_advert_burst_in_reconnecting_respects_cooldown_and_same_tick_sweep() {
+        let mut core = core_with_saved();
+        let fingerprint = core.registry.selected().expect("saved selected desktop");
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials");
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::ConnectTimeout,
+            },
+        );
+        assert!(matches!(core.lifecycle, ConnLifecycle::Reconnecting { .. }));
+        core.lifecycle = ConnLifecycle::Reconnecting {
+            attempt: 0,
+            retry_at: MonoMs(10_000),
+        };
+        for now in [1, 500, 1_000, 1_999] {
+            let fx = core.handle(
+                MonoMs(now),
+                PhoneEvent::DiscoveryAdvert {
+                    fingerprint,
+                    endpoint: addr("192.0.2.44:47165"),
+                },
+            );
+            assert!(
+                !fx.iter()
+                    .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+                "discovery burst at {now}ms must respect cooldown: {fx:?}"
+            );
+            assert!(matches!(core.lifecycle, ConnLifecycle::Reconnecting { .. }));
+        }
+        core.lifecycle = ConnLifecycle::Reconnecting {
+            attempt: 0,
+            retry_at: MonoMs(2_000),
+        };
+        let fx = core.handle(MonoMs(2_000), PhoneEvent::DeadlineReached);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("backoff expiry dials");
+        core.handle(
+            MonoMs(2_000),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::ConnectTimeout,
+            },
+        );
+        assert!(matches!(core.lifecycle, ConnLifecycle::Reconnecting { .. }));
+        let fx = core.handle(
+            MonoMs(2_000),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: addr("192.0.2.44:47165"),
+            },
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "same-tick advert after a dial must not dial again: {fx:?}"
+        );
+        core.lifecycle = ConnLifecycle::Reconnecting {
+            attempt: 0,
+            retry_at: MonoMs(100_000),
+        };
+        core.last_dial_started = Some(MonoMs(0));
+        let fx = core.handle(
+            MonoMs(DISCOVERY_REDIAL_COOLDOWN_MS),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: addr("192.0.2.44:47165"),
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "advert at the cooldown boundary must dial immediately: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn user_disconnect_and_select_reset_backoff_and_clear_auto_reconnect() {
+        let mut core = core_with_saved();
+        let fingerprint = core.registry.selected().expect("saved selected desktop");
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials");
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::DesktopUnavailable,
+            },
+        );
+        assert!(core.auto_reconnect);
+        assert!(core.reconnect_attempt > 0);
+        let fx = core.handle(MonoMs(1), PhoneEvent::UserDisconnect);
+        let _ = fx;
+        assert!(
+            !core.auto_reconnect,
+            "UserDisconnect disables auto reconnect"
+        );
+        assert_eq!(core.reconnect_attempt, 0);
+        assert_eq!(core.error, None, "transient connection error is cleared");
+        assert!(matches!(core.lifecycle, ConnLifecycle::Idle));
+        let fx = core.handle(
+            MonoMs(DISCOVERY_REDIAL_COOLDOWN_MS * 4),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: addr("192.0.2.44:47165"),
+            },
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "discovery must not dial after UserDisconnect: {fx:?}"
+        );
+        assert!(matches!(core.lifecycle, ConnLifecycle::Idle));
+
+        let mut core = core_with_saved();
+        let fingerprint = core.registry.selected().expect("saved selected desktop");
+        let fx = core.handle(MonoMs(0), PhoneEvent::UserConnect);
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("cold launch dials");
+        core.handle(
+            MonoMs(0),
+            PhoneEvent::ConnectionFailed {
+                op,
+                failure: Failure::DesktopUnavailable,
+            },
+        );
+        let fx = core.handle(MonoMs(1), PhoneEvent::UserSelectDesktop { fingerprint });
+        assert_eq!(core.reconnect_attempt, 0);
+        assert_eq!(core.error, None);
+        assert!(
+            fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "selecting with auto reconnect dials immediately: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn freshly_paired_idle_session_closed_with_ended_schedules_auto_reconnect() {
+        let mut core = PhoneCore::new(1, PhoneRegistry::new(cert(200), vec![9]).unwrap(), 0);
+        let desktop = cert(7);
+        let endpoint = addr("192.0.2.1:47165");
+        let id = DeviceId([7; 16]);
+        let wire_req = |effects: &[PhoneEffect]| {
+            effects
+                .iter()
+                .find_map(|effect| match effect {
+                    PhoneEffect::SendWire { record, .. } => Some(record.id),
+                    _ => None,
+                })
+                .expect("pairing wire request")
+        };
+        let fx = core.handle(
+            MonoMs(0),
+            PhoneEvent::UserPair {
+                endpoint,
+                id,
+                phone_name: DisplayName::new("Phone").expect("phone name"),
+                desktop_name: DisplayName::new("Studio").expect("desktop name"),
+                trust: PairTrust::UserTrustedMode {
+                    expected: desktop.fingerprint(),
+                },
+                phone_nonce: [5; 32],
+            },
+        );
+        let op = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("pairing dials");
+        let conn = ConnId(1);
+        let fx = core.handle(
+            MonoMs(0),
+            PhoneEvent::Connected {
+                conn,
+                op,
+                verified_cert: desktop.clone(),
+                endpoint,
+            },
+        );
+        let req = wire_req(&fx);
+        let fx = core.handle(
+            MonoMs(0),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: req,
+                    message: ServerReply::PairNonce { nonce: [8; 32] },
+                },
+            },
+        );
+        let req = wire_req(&fx);
+        let fx = core.handle(
+            MonoMs(0),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: req,
+                    message: ServerReply::PairAwaitingConfirm { id },
+                },
+            },
+        );
+        let req = wire_req(&fx);
+        let fx = core.handle(
+            MonoMs(0),
+            PhoneEvent::RpcReply {
+                conn,
+                record: ServerRecord::Reply {
+                    id: req,
+                    message: ServerReply::PairFinal {
+                        id,
+                        outcome: PairFinalOutcome::Committed,
+                    },
+                },
+            },
+        );
+        let _ = fx;
+        assert!(matches!(core.lifecycle, ConnLifecycle::Connected(_)));
+        assert_eq!(core.intent, AudioIntent::Stopped);
+        assert!(core.auto_reconnect);
+        let ended_at = MonoMs(5_000);
+        let fx = core.handle(
+            ended_at,
+            PhoneEvent::Disconnected {
+                conn,
+                code: crate::types::CloseCode::Ended,
+            },
+        );
+        let _ = fx;
+        assert!(
+            matches!(core.lifecycle, ConnLifecycle::Reconnecting { .. }),
+            "freshly paired idle session must auto reconnect on Ended"
+        );
+        core.lifecycle = ConnLifecycle::Reconnecting {
+            attempt: 0,
+            retry_at: MonoMs(100_000),
+        };
+        core.last_dial_started = Some(ended_at);
+        let fingerprint = desktop.fingerprint();
+        let discovered = addr("192.0.2.44:47165");
+        let fx = core.handle(
+            MonoMs(ended_at.0 + 1),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: discovered,
+            },
+        );
+        assert!(
+            !fx.iter()
+                .any(|effect| matches!(effect, PhoneEffect::OpenConnection { .. })),
+            "discovery advert within cooldown must not dial: {fx:?}"
+        );
+        let fx = core.handle(
+            MonoMs(ended_at.0 + DISCOVERY_REDIAL_COOLDOWN_MS),
+            PhoneEvent::DiscoveryAdvert {
+                fingerprint,
+                endpoint: discovered,
+            },
+        );
+        let dial = fx
+            .iter()
+            .find_map(|effect| match effect {
+                PhoneEffect::OpenConnection { endpoint, .. } => Some(*endpoint),
+                _ => None,
+            })
+            .expect("discovery advert after cooldown dials");
+        assert_eq!(dial, discovered);
     }
 }

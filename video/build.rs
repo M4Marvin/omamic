@@ -1,7 +1,7 @@
-// fframes' prebuilt FFmpeg 9.0 binaries were linked against x264 build 163,
-// but the system libx264 exports build 165 (only `x264_encoder_open` is
-// version-mangled). This shim forwards the old symbol to the new one; the
-// x264 handle is opaque and the signature is unchanged, so this is ABI-safe.
+
+
+
+
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     let c = format!("{out}/x264shim.c");

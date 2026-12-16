@@ -17,7 +17,7 @@ use omamic_core::wake::Wake;
 
 use super::Result;
 use crate::audio::{CAPACITY, Captured};
-use crate::log::warning;
+use crate::log::{debug, warning};
 use crate::server::CaptureRoute;
 
 const MAX_SINKS: usize = 256;
@@ -61,6 +61,13 @@ fn ours(name: &str) -> bool {
     name.starts_with("omamic.")
 }
 
+fn select_explicit_sink(sinks: &BTreeMap<u32, Sink>, name: &str) -> Option<u32> {
+    sinks
+        .iter()
+        .find(|(_, sink)| sink.name == name && !ours(&sink.name))
+        .map(|(id, _)| *id)
+}
+
 struct Sink {
     name: String,
     label: String,
@@ -84,10 +91,10 @@ struct State {
     metadata: Option<(pw::metadata::MetadataListener, pw::metadata::Metadata)>,
     changed: watch::Sender<()>,
     watched: Option<Watched>,
+    retired: Vec<Watched>,
 }
 
 impl State {
-    /// The sink WirePlumber links a stream without a target to.
     fn followed(&self) -> Option<String> {
         self.default
             .clone()
@@ -147,7 +154,6 @@ impl State {
     }
 }
 
-/// PipeWire's sinks and default output, kept current by registry events.
 pub struct Graph {
     _listener: pw::registry::Listener,
     _registry: pw::registry::RegistryRc,
@@ -163,6 +169,7 @@ impl Graph {
             metadata: None,
             changed: watch::channel(()).0,
             watched: None,
+            retired: Vec::new(),
         }));
         let added = Rc::downgrade(&state);
         let removed = Rc::downgrade(&state);
@@ -211,12 +218,8 @@ impl Graph {
         Ok(match route {
             Route::Mirror { name: None } => (Target::Follow, state.followed()),
             Route::Mirror { name: Some(name) } => {
-                let id = state
-                    .sinks
-                    .iter()
-                    .find(|(_, sink)| &sink.name == name && !ours(name))
-                    .map(|(id, _)| *id)
-                    .ok_or("the chosen output is gone")?;
+                let id =
+                    select_explicit_sink(&state.sinks, name).ok_or("the chosen output is gone")?;
                 (Target::Sink(id), Some(name.clone()))
             }
         })
@@ -298,9 +301,22 @@ pub struct Capture {
 }
 
 impl Capture {
+    pub fn set_active(&mut self, active: bool) -> Result<()> {
+        self.stream.set_active(active)?;
+        Ok(())
+    }
+
     pub fn commit_watch(&mut self, graph: &Graph) {
         if let Some(watched) = self.pending_watch.take() {
-            graph.state.borrow_mut().watched = Some(watched);
+            let mut state = graph.state.borrow_mut();
+            state
+                .retired
+                .retain(|retired| retired.resolved.receiver_count() > 0);
+            if let Some(old) = state.watched.replace(watched)
+                && old.resolved.receiver_count() > 0
+            {
+                state.retired.push(old);
+            }
         }
     }
 }
@@ -313,6 +329,20 @@ impl Drop for Capture {
 }
 
 pub fn open(
+    core: &pw::core::CoreRc,
+    graph: &Graph,
+    route: &Route,
+    wake: Wake,
+) -> Result<(Capture, CaptureRoute)> {
+    let result = open_inner(core, graph, route, wake);
+    match &result {
+        Ok(_) => debug!("opened capture route {route:?}"),
+        Err(error) => warning!("open capture route {route:?} failed: {error}"),
+    }
+    result
+}
+
+fn open_inner(
     core: &pw::core::CoreRc,
     graph: &Graph,
     route: &Route,
@@ -371,9 +401,6 @@ fn properties(route: &Route) -> pw::properties::PropertiesBox {
         "node.latency" => "512/48000", "node.pause-on-idle" => "true",
     };
     match route {
-        // WirePlumber links a stream without a target to the default sink,
-        // moves it when the default changes, and with node.linger waits for
-        // a sink instead of failing the stream while there is none.
         Route::Mirror { name: None } => {
             props.insert("stream.capture.sink", "true");
             props.insert("node.autoconnect", "true");
@@ -408,6 +435,7 @@ fn listen(
     let listener = stream
         .add_local_listener_with_user_data(producer)
         .state_changed(move |_, _, _, next| {
+            debug!("capture stream state -> {next:?}");
             let transition = match &next {
                 pw::stream::StreamState::Unconnected => CaptureStreamTransition::Unconnected,
                 pw::stream::StreamState::Connecting => CaptureStreamTransition::Connecting,
@@ -471,6 +499,32 @@ fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_sink_selection_matches_node_name_and_rejects_missing_or_ours() {
+        let mut sinks = BTreeMap::new();
+        sinks.insert(
+            10,
+            Sink {
+                name: "alsa_output.hdmi".into(),
+                label: "Built-in Audio (HDMI 2)".into(),
+            },
+        );
+        sinks.insert(
+            20,
+            Sink {
+                name: "omamic.microphone".into(),
+                label: "omamic Microphone".into(),
+            },
+        );
+        assert_eq!(select_explicit_sink(&sinks, "alsa_output.hdmi"), Some(10));
+        assert_eq!(
+            select_explicit_sink(&sinks, "Built-in Audio (HDMI 2)"),
+            None
+        );
+        assert_eq!(select_explicit_sink(&sinks, "omamic.microphone"), None);
+        assert_eq!(select_explicit_sink(&sinks, "missing.sink"), None);
+    }
 
     #[test]
     fn startup_and_connected_transitions_do_not_fault() {

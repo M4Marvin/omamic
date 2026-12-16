@@ -221,6 +221,7 @@ struct Sim {
     verified: Vec<BTreeMap<Fingerprint, BTreeSet<SocketAddr>>>,
     established: BTreeSet<ConnId>,
     fault_next_settings: bool,
+    fault_next_route_open: bool,
     fault_next_trust: bool,
     decline_next_human: bool,
     pair_tokens: Vec<Option<PairToken>>,
@@ -373,6 +374,7 @@ impl Sim {
                 .collect(),
             established: BTreeSet::new(),
             fault_next_settings: false,
+            fault_next_route_open: false,
             fault_next_trust: false,
             decline_next_human: false,
             pair_tokens: vec![None; phone_count],
@@ -524,10 +526,16 @@ impl Sim {
                         }));
                 }
                 DesktopEffect::OpenRoute { op, .. } => {
+                    let result = if self.fault_next_route_open {
+                        self.fault_next_route_open = false;
+                        Err(Code::RouteConflict)
+                    } else {
+                        Ok(())
+                    };
                     self.queue
                         .push_back(Delivery::ToDesktop(DesktopEvent::RouteOpened {
                             op,
-                            result: Ok(()),
+                            result,
                         }));
                 }
                 DesktopEffect::PersistSettings { op, settings } => {
@@ -2769,6 +2777,7 @@ enum FuzzAction {
     PowerSuspend,
     PowerResume,
     FaultSettings,
+    FaultRouteOpen,
     FaultTrust,
     FaultWorker,
     DropOpened,
@@ -2835,6 +2844,7 @@ fn fuzz_action() -> impl Strategy<Value = FuzzAction> {
         Just(FuzzAction::PowerSuspend),
         Just(FuzzAction::PowerResume),
         Just(FuzzAction::FaultSettings),
+        Just(FuzzAction::FaultRouteOpen),
         Just(FuzzAction::FaultTrust),
         Just(FuzzAction::FaultWorker),
         Just(FuzzAction::DropOpened),
@@ -2944,6 +2954,7 @@ fn run_fuzz_action(sim: &mut Sim, action: FuzzAction) {
         FuzzAction::PowerSuspend => sim.act(Action::PowerSuspend),
         FuzzAction::PowerResume => sim.act(Action::PowerResume),
         FuzzAction::FaultSettings => sim.fault_next_settings = true,
+        FuzzAction::FaultRouteOpen => sim.fault_next_route_open = true,
         FuzzAction::FaultTrust => sim.fault_next_trust = true,
         FuzzAction::FaultWorker => sim.fault_next_worker_failed = true,
         FuzzAction::DropOpened => sim.drop_next_audio_opened = true,
@@ -3568,7 +3579,7 @@ fn wrong_phase_settings_persisted_grants_no_credit() {
 }
 
 #[test]
-fn apply_route_conflicts_while_playback_running_then_succeeds_after_stop() {
+fn apply_route_while_playback_running_succeeds_and_keeps_playback() {
     let mut sim = sim2();
     sim.act(Action::UserStart {
         phone: 0,
@@ -3582,26 +3593,8 @@ fn apply_route_conflicts_while_playback_running_then_succeeds_after_stop() {
     let before = sim.desktop.snapshot();
     sim.act(Action::ApplyRoute { phone: 0 });
     sim.deliver_all();
-    assert_eq!(
-        sim.phones[0].snapshot().error,
-        Some(omamic_state::types::Failure::ComputerRefused {
-            code: Code::RouteConflict
-        })
-    );
-    assert_eq!(sim.desktop.snapshot().route, before.route);
-    assert_eq!(sim.desktop.snapshot().revision, before.revision);
-    sim.act(Action::UserStart {
-        phone: 0,
-        takeover: None,
-        mic: true,
-        muted: false,
-        playback: false,
-    });
-    sim.deliver_all();
-    assert!(sim.desktop.snapshot().running.playback.is_none());
-    sim.act(Action::ApplyRoute { phone: 0 });
-    sim.deliver_all();
     sim.quiescence_oracle();
+    assert_eq!(sim.phones[0].snapshot().error, None);
     assert_eq!(
         sim.desktop.snapshot().route,
         Route::Mirror {
@@ -3609,7 +3602,89 @@ fn apply_route_conflicts_while_playback_running_then_succeeds_after_stop() {
         }
     );
     assert_eq!(sim.desktop.snapshot().revision.0, before.revision.0 + 1);
+    assert_eq!(
+        sim.desktop.snapshot().running.playback,
+        before.running.playback
+    );
 }
+
+#[test]
+fn apply_route_open_failure_while_playback_running_preserves_running_playback() {
+    let mut sim = sim2();
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: false,
+        muted: false,
+        playback: true,
+    });
+    sim.deliver_all();
+    let before = sim.desktop.snapshot();
+    assert!(before.running.playback.is_some());
+    sim.fault_next_route_open = true;
+    sim.act(Action::ApplyRoute { phone: 0 });
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert_eq!(
+        sim.desktop.snapshot().running.playback,
+        before.running.playback,
+        "failed route open must keep the running playback stream"
+    );
+    assert_eq!(
+        sim.desktop.snapshot().route,
+        before.route,
+        "failed route open must roll the persisted route back"
+    );
+    assert_eq!(
+        sim.desktop.snapshot().revision,
+        before.revision,
+        "failed route open must not advance the revision"
+    );
+}
+
+#[test]
+fn apply_route_open_failure_while_playback_starting_preserves_starting_playback() {
+    let mut sim = sim2();
+    sim.act(Action::UserStart {
+        phone: 0,
+        takeover: None,
+        mic: false,
+        muted: false,
+        playback: true,
+    });
+    sim.deliver_except(|delivery| {
+        matches!(
+            delivery,
+            Delivery::ToDesktop(DesktopEvent::PlaybackStreamStarted { .. })
+        )
+    });
+    assert!(
+        sim.pending_playback.is_some(),
+        "playback must still be starting before its ack"
+    );
+    let before = sim.desktop.snapshot();
+    sim.fault_next_route_open = true;
+    sim.act(Action::ApplyRoute { phone: 0 });
+    sim.deliver_except(|delivery| {
+        matches!(
+            delivery,
+            Delivery::ToDesktop(DesktopEvent::PlaybackStreamStarted { .. })
+        )
+    });
+    assert!(
+        sim.pending_playback.is_some(),
+        "failed route open must not stop the starting playback stream"
+    );
+    assert_eq!(sim.desktop.snapshot().route, before.route);
+    assert_eq!(sim.desktop.snapshot().revision, before.revision);
+    sim.deliver_all();
+    sim.quiescence_oracle();
+    assert!(
+        sim.desktop.snapshot().running.playback.is_some(),
+        "starting playback must still commit after route rollback"
+    );
+}
+
 fn rng_fuzz_action(sim: &mut Sim) -> FuzzAction {
     let phone = (sim.rng_next() % 3) as usize;
     match sim.rng_next() % 125 {
@@ -3685,6 +3760,7 @@ fn rng_fuzz_action(sim: &mut Sim) -> FuzzAction {
         110 => FuzzAction::DropOpened,
         111 => FuzzAction::DropClosed,
         112 => FuzzAction::PartialOpen,
+        113..=115 => FuzzAction::FaultRouteOpen,
         _ => FuzzAction::PairDeclineToggle,
     }
 }
@@ -4692,19 +4768,19 @@ fn desktop_revision_rewind_across_reconnect_allows_apply_route() {
     });
     let wire_before = sim.wire_log.len();
     sim.act(Action::ApplyRoute { phone: 0 });
-    let expected_rewind = sim.wire_log[wire_before..].iter().any(|(owner, message)| {
+    let expected_sync = sim.wire_log[wire_before..].iter().any(|(owner, message)| {
         *owner == 0
             && matches!(
                 message,
                 ClientMessage::ApplyRoute {
-                    expected_revision: Revision(0),
+                    expected_revision: Revision(2),
                     ..
                 }
             )
     });
     assert!(
-        expected_rewind,
-        "fresh Connected must reset desktop-scoped revision to 0"
+        expected_sync,
+        "initial DesktopRoutes push must sync the desktop revision after reconnect"
     );
     sim.deliver_all();
     sim.act(Action::ApplyRoute { phone: 0 });

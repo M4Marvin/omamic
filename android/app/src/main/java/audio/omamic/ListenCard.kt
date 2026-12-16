@@ -40,10 +40,6 @@ import androidx.compose.ui.unit.dp
 import audio.omamic.native.DesktopRoutesView
 import audio.omamic.native.Route
 
-/**
- * The monitor direction: a quiet card that grows its volume and source controls while it is on.
- * When the connection is gone, the card dims and its controls sleep.
- */
 @Composable
 internal fun ListenCard(
     settings: Settings,
@@ -149,7 +145,7 @@ internal fun ListenCard(
                             contentDescription = listeningVolume,
                             onFinished = apply,
                         )
-                        // The boost note only exists while the volume actually boosts.
+
                         if (settings.playbackGain > 1f)
                             Text(
                                 stringResource(R.string.volume_boost_hint),

@@ -1,18 +1,12 @@
-//! Pure short-authentication-string derivation: a SHA-256 commitment to the phone nonce, then a
-//! 6-digit code over both certificates and both nonces, stretched with
-//! 65,536 extra SHA-256 rounds so a MITM cannot offline-grind the window.
 use crate::types::Fingerprint;
 use sha2::{Digest, Sha256};
 
-/// Extra SHA-256 rounds after the initial commitment hash.
 pub const SAS_ROUNDS: usize = 65_536;
 
-/// SHA-256 of a certificate's exact DER bytes.
 pub fn fingerprint(cert: &[u8]) -> Fingerprint {
     Fingerprint(Sha256::digest(cert).into())
 }
 
-/// SHA-256 of the domain-separated phone nonce.
 pub fn commitment(nonce: &[u8; 32]) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"omamic pairing commitment")

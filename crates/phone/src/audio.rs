@@ -302,9 +302,6 @@ unsafe impl Send for Bridge {}
 // SAFETY: see above; bridge mutable state is accessed by serialized callbacks or the owning engine thread.
 unsafe impl Sync for Bridge {}
 
-/// The device calls these with the pointer it was opened with; the adapter
-/// receives them as pointers because the engine and the adapter may be
-/// different shared objects. Only the Android device wires them up.
 #[cfg(target_os = "android")]
 pub(crate) struct Callbacks {
     pub capture: unsafe extern "C" fn(*mut c_void, *const f32, i32),
@@ -436,6 +433,7 @@ mod tests {
     fn render(bridge: &mut Bridge, out: &mut [f32]) {
         // SAFETY: the live bridge has exclusive callback access; out holds stereo frames.
         // SAFETY: the live bridge has exclusive callback access; out holds stereo frames.
+        // SAFETY: the live bridge has exclusive callback access; out holds stereo frames.
         unsafe {
             omamic_render(
                 (bridge as *mut Bridge).cast(),
@@ -489,6 +487,8 @@ mod tests {
         bridge.active.store(true, Ordering::Release);
         let pointer = (&mut *bridge as *mut Bridge).cast::<c_void>();
         let burst = [0.25f32; 96];
+        // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
+        // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
         // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
         // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
         let capture = || unsafe { omamic_capture(pointer, burst.as_ptr(), burst.len() as i32) };
@@ -554,12 +554,14 @@ mod tests {
         let installs_is_empty = |bridge: &Bridge| {
             // SAFETY: no callback is running while the test inspects the bridge.
             // SAFETY: no callback is running while the test inspects the bridge.
+            // SAFETY: no callback is running while the test inspects the bridge.
             unsafe { (*bridge.render.get()).installs.is_empty() }
         };
         let mut out = [0.0f32; 288 * 2];
         render(&mut bridge, &mut out);
         let mut filled = 0;
         {
+            // SAFETY: the live bridge has exclusive callback access in this test.
             // SAFETY: the live bridge has exclusive callback access in this test.
             // SAFETY: the live bridge has exclusive callback access in this test.
             let r = unsafe { &mut *bridge.render.get() };

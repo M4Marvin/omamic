@@ -93,7 +93,6 @@ impl fmt::Display for DeviceId {
     }
 }
 
-/// SHA-256 of a certificate DER, rendered as lowercase hex.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -416,7 +415,6 @@ pub enum Code {
     RouteConflict,
 }
 
-/// Why a connection was closed; values match the QUIC application codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseCode {
     Ended,
@@ -501,9 +499,6 @@ pub enum VoiceRuntime {
     Recovering,
 }
 
-/// Noise-suppression algorithms shippable in wire v3. `DpdfNet` is parked
-/// upstream (its Tract lowering diverges from ONNX Runtime) and is neither
-/// advertised nor shipped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Suppression {

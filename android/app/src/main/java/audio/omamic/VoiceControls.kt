@@ -28,10 +28,6 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/**
- * The voice-processing card. The draft lives in the core and arrives in the view; every control
- * sends its edit as an event and shows what comes back.
- */
 @Composable
 internal fun VoiceControls(
     view: UiState,
@@ -231,8 +227,8 @@ internal fun VoiceControls(
                         voiceEdit(VoiceEdit.Level(db.toByte()))
                     }
                 }
-        } // A failed apply resets the card's opinions; the core rebased the draft
-    // back to the computer's word already.
+        }
+
     LaunchedEffect(failure) {
         if (failure != null) {
             suppressionSheet = false
@@ -244,7 +240,6 @@ internal fun VoiceControls(
 private const val THRESHOLD_LOW = -60f
 private const val THRESHOLD_HIGH = -20f
 
-/** The input level in dB, rising at once and falling 20 dB a second, updated every frame. */
 @Composable
 private fun rememberLevel(read: () -> Float?): State<Float> {
     val shown = remember { mutableFloatStateOf(THRESHOLD_LOW) }

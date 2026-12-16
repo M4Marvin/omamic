@@ -1,5 +1,3 @@
-//! The Android audio device: the Oboe streams in `oboe_adapter.cpp`, and what
-//! an Android process does for the thread that feeds them.
 use crate::audio::AudioInfo;
 use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
@@ -52,6 +50,7 @@ fn adapter() -> Option<&'static Fns> {
             // SAFETY: dlsym found a symbol whose real type is the same
             // function pointer the caller named; `found` is a pointer
             // value, so a copy is enough.
+
             Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&found) })
         }
         // SAFETY: the adapter defines this symbol; a shell without the
@@ -73,7 +72,6 @@ fn adapter() -> Option<&'static Fns> {
     .as_ref()
 }
 
-/// Open Oboe streams that call `omamic_capture` and `omamic_render`.
 pub struct Device(*mut c_void);
 
 impl Device {
@@ -90,6 +88,7 @@ impl Device {
         // SAFETY: the caller keeps `bridge` live for the device's lifetime,
         // and the callbacks are realtime-safe and stay live as long as the
         // process does.
+
         let native = unsafe {
             (fns.open)(
                 bridge,
@@ -149,7 +148,6 @@ impl Drop for Device {
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
-/// Android shows a native panic only if it reaches logcat.
 pub fn log_panics() {
     static PANIC_LOG: std::sync::Once = std::sync::Once::new();
     PANIC_LOG.call_once(|| {
@@ -164,6 +162,7 @@ pub fn log_panics() {
             }
             if let Ok(message) = std::ffi::CString::new(info.to_string()) {
                 // SAFETY: both C strings stay live for the synchronous log call.
+                // Priority 5 is Android's WARN level.
                 unsafe { __android_log_write(6, c"OmamicNative".as_ptr(), message.as_ptr()) };
             }
             previous(info);
@@ -181,7 +180,7 @@ pub fn log_warning(message: &str) {
     }
     if let Ok(text) = std::ffi::CString::new(message) {
         // SAFETY: both C strings stay live for the synchronous log call.
-        // Priority 5 is Android's WARN level.
+
         unsafe { __android_log_write(5, c"OmamicNative".as_ptr(), text.as_ptr()) };
     }
 }

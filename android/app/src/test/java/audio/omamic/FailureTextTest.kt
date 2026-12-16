@@ -117,7 +117,7 @@ class FailureTextTest {
         val failure = Failure.Internal("epoch exhausted")
         assertEquals(UiText(R.string.failure_internal), failureText(failure))
         assertNull(failureText(failure).args.firstOrNull())
-        // The detail is not lost: the diagnostics report carries it.
+
         assertEquals("epoch exhausted", failureDetail(failure))
         assertNull(failureDetail(Failure.Cancelled()))
     }

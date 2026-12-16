@@ -7,8 +7,8 @@ struct omamicInfo {
     int32_t input_exclusive, output_exclusive, input_low_latency, output_low_latency;
     int32_t input_buffer, input_xruns, output_buffer, output_xruns, error, source;
 };
-// The realtime callbacks live in the engine's library, which may be a
-// different shared object from this adapter: they arrive as pointers.
+
+
 typedef void (*OmamicCapture)(void *bridge, const float *samples, int frames);
 typedef void (*OmamicRender)(void *bridge, float *samples, int frames);
 typedef void (*OmamicFault)(void *bridge);

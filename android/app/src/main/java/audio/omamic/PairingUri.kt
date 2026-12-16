@@ -15,10 +15,6 @@ internal data class ParsedPairingUri(
         get() = "$ip:$port"
 }
 
-/**
- * The Rust parser is the single source of truth for pairing URIs: this only maps its validated
- * result, so Kotlin cannot drift on tokens, duplicates or percent-decoding.
- */
 internal object PairingUriParser {
     fun parse(raw: String): ParsedPairingUri? {
         val target = parsePairingUri(raw) ?: return null

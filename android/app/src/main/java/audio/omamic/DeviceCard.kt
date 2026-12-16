@@ -36,10 +36,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import audio.omamic.native.Link
 
-/**
- * The device card: the connection's whole story, one tappable card. Tapping opens the quick-switch
- * sheet; the card itself never carries a menu.
- */
 @Composable
 internal fun DeviceCard(
     computer: SavedComputer,
@@ -86,7 +82,6 @@ internal fun DeviceCard(
             }
             val (line, dotColor) =
                 when {
-                    // Wi-Fi off says so at once; it never pretends to connect or stay up.
                     noWifi && !onUsb ->
                         stringResource(R.string.status_no_wifi) to MaterialTheme.colorScheme.error
                     status.connected ->
@@ -112,8 +107,7 @@ internal fun DeviceCard(
             ) {
                 StatusDot(dotColor, breathing = connecting)
                 Text(line, style = MaterialTheme.typography.bodySmall, color = dotColor)
-                // Telemetry only means something on a real connection; the
-                // engine keeps a dead one alive for seconds after the radio dies.
+
                 if (!(noWifi && !onUsb))
                     telemetry(status)?.let {
                         Text(
@@ -197,7 +191,6 @@ internal fun DeviceCard(
         )
 }
 
-/** Every saved computer, the live one marked; tapping switches, the footer row adds. */
 @Composable
 private fun QuickSwitchSheet(
     ui: UiState,
@@ -303,7 +296,6 @@ private fun QuickSwitchSheet(
     }
 }
 
-/** The connection's machine voice: rtt, the live direction's rate, dropped packets. */
 internal fun telemetry(status: Snapshot): String? {
     if (!status.connected) return null
     val audio = status.audio

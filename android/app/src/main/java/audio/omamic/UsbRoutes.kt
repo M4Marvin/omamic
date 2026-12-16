@@ -25,7 +25,6 @@ internal object UsbRoutes {
         val subnet: UsbSubnet,
     )
 
-    /** Throws when the system cannot list its interfaces, which is not the same as no USB. */
     fun interfaces(): List<Interface> =
         NetworkInterface.getNetworkInterfaces()
             ?.toList()
@@ -56,7 +55,6 @@ internal object UsbRoutes {
                 }
             }
 
-    /** For display and ordering, where an unknown route counts as no USB. */
     fun subnets(): List<UsbSubnet> =
         runCatching { interfaces() }.getOrDefault(emptyList()).map { it.subnet }
 

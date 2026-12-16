@@ -8,7 +8,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const MAX_ENCODED: usize = 32 * 1024;
-/// DPAPI's encryption on Windows makes the stored file larger than the JSON.
+
 const MAX_STORED: usize = 2 * MAX_ENCODED;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -87,7 +87,7 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
             let identity = Identity {
                 certificate: generated.cert.der().to_vec(),
                 private_key: generated.signing_key.serialize_der(),
-                // Dual-stack: Android mDNS advertises IPv6 endpoints too.
+
                 bind: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, PORT)),
             };
             save(path, &identity)?;

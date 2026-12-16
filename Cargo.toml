@@ -36,14 +36,10 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 
-# DSP dependencies must meet real-time deadlines in developer builds too.
 [profile.dev.package."*"]
 opt-level = 2
 debug = "line-tables-only"
 
-# Tract 0.21.4's debug-only node-name check rejects its own generated Conv.bias
-# names for DFN3. Production inference does not require globally unique labels.
-# Keep omamic's assertions and the numerical/model regression tests enabled.
 [profile.dev.package.tract-core]
 opt-level = 2
 debug-assertions = false

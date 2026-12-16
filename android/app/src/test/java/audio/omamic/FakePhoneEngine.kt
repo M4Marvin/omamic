@@ -11,7 +11,6 @@ import audio.omamic.native.VoiceSettings
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** Deterministic engine double: records commands and blocks on real snapshot progression. */
 internal class FakePhoneEngine(snapshotValue: PhoneStateSnapshot = emptySnapshot(1uL)) :
     PhoneEngineInterface {
     private val lock = ReentrantLock()

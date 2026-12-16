@@ -379,6 +379,7 @@ fn answer(
     wake: Wake,
 ) -> impl Fn(CaptureCommand) {
     let active_seq = RefCell::new(ActiveSequencer::new());
+    let capture_active = Cell::new(false);
     move |(ticket, operation, _permit)| {
         if ticket.is_cancelled() {
             return;
@@ -393,6 +394,9 @@ fn answer(
                         None => super::active_without_capture_result(),
                     },
                 };
+                if !active || applied {
+                    capture_active.set(active);
+                }
                 let _ = reply.send(applied);
             }
             CaptureOperation::Inventory(reply) => {
@@ -410,13 +414,22 @@ fn answer(
                             drop(next);
                             return;
                         }
-                        if reply.send(Some(opened)).is_err() {
+                        if capture_active.get()
+                            && let Err(error) = next.set_active(true)
+                        {
+                            warning!("capture route activation failed: {error}");
+                            drop(next);
+                            let _ = reply.send(None);
+                            return;
+                        }
+                        if !route_reply_open(&ticket, &reply) {
                             drop(next);
                             return;
                         }
                         next.commit_watch(&graph);
-                        let _old = capture.borrow_mut().replace(next);
-                        drop(_old);
+                        let old = capture.borrow_mut().replace(next);
+                        drop(old);
+                        let _ = reply.send(Some(opened));
                     }
                     Err(error) => {
                         warning!("capture route unavailable: {error}");

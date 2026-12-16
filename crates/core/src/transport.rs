@@ -40,7 +40,6 @@ pub fn client_endpoint_v3(address: std::net::SocketAddr) -> Result<quinn::Endpoi
     endpoint(None, address)
 }
 
-/// A v3 client endpoint pinned to one desktop certificate (ALPN omamic/3).
 pub fn client_endpoint_v3_pinned(
     address: std::net::SocketAddr,
     desktop: Vec<u8>,
@@ -52,9 +51,6 @@ pub fn client_endpoint_v3_pinned(
     Ok(endpoint)
 }
 
-/// A v3 client endpoint accepting any single self-signed desktop certificate
-/// provisionally (ALPN omamic/3); the caller pins the exact certificate
-/// after the handshake before sending pairing secrets.
 pub fn client_endpoint_v3_provisional(
     address: std::net::SocketAddr,
     cert: Vec<u8>,
@@ -112,10 +108,6 @@ fn bind(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     }
 }
 
-/// Asks the network for the Wi-Fi voice queue. Consumer APs may ignore or
-/// remark it; where it is honored, audio contends less with bulk traffic.
-/// Windows ignores IP_TOS from user space, so it is skipped there. Best
-/// effort: a failure only means ordinary best-effort treatment.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mark_media_socket(socket: &std::net::UdpSocket, is_ipv6: bool) {
     use std::os::fd::AsRawFd;
@@ -180,10 +172,6 @@ fn clamped_clock_time(error: &rustls::Error) -> Option<UnixTime> {
     }
 }
 
-/// Accepts any single self-signed phone certificate and requires TLS proof of
-/// its private key, because a phone may ask to pair at any time. This grants
-/// nothing: the daemon authorizes the pinned certificate after the handshake,
-/// in `serve_connection`, and again on every request.
 #[derive(Debug)]
 struct PhoneVerifier;
 impl ClientCertVerifier for PhoneVerifier {
@@ -255,9 +243,6 @@ pub fn server_v3(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ServerConfig> {
     Ok(config)
 }
 
-/// Discovery supplies an address only. This verifies a self-signed certificate
-/// and TLS private-key possession; the caller must use only pairing operations
-/// until local approval has durably pinned the exact returned certificate.
 #[derive(Debug)]
 struct ProvisionalDesktopVerifier;
 impl ServerCertVerifier for ProvisionalDesktopVerifier {

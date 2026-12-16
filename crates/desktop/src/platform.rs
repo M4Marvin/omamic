@@ -36,8 +36,7 @@ pub async fn raise_thread_priority() {
     if unsafe { libc::setpriority(libc::PRIO_PROCESS as _, thread as _, NICE) } == 0 {
         return;
     }
-    // An unprivileged process may not lower its own nice value; RealtimeKit
-    // grants it, as it does for PipeWire.
+
     let granted = async {
         zbus::Connection::system()
             .await?
@@ -124,8 +123,7 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
     {
         fs::File::open(path)?.sync_all()
     }
-    // Windows rename below requests write-through; opening a directory and
-    // calling FlushFileBuffers is not the POSIX directory-fsync operation.
+
     #[cfg(windows)]
     {
         let _ = path;
@@ -216,6 +214,7 @@ fn crypt(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
         // SAFETY: DPAPI reads `input` during the call and allocates `output`
         // with LocalAlloc. The flags forbid any UI; the user-scoped default is
         // intentional.
+
         unsafe {
             CryptProtectData(
                 &input,

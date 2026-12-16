@@ -6,11 +6,6 @@ import audio.omamic.native.Route
 import audio.omamic.native.VoiceEdit
 import kotlinx.coroutines.flow.StateFlow
 
-/**
- * A thin facade over the process-scoped [SessionController]: every public name and signature is
- * unchanged, so no Compose screen changes. The engine, the state and the service links all live in
- * the controller, which survives Activity recreation and clears untouched.
- */
 class SessionViewModel(application: Application) : AndroidViewModel(application) {
     private val controller = application.sessionController()
 
@@ -70,8 +65,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
-        // The engine and the state live in the controller; only the screen's
-        // presence is lost here.
+
         controller.onUiDetached()
     }
 }

@@ -59,7 +59,6 @@ internal class Preferences(private val context: Context) {
         }
     }
 
-    /** Pairing without the confirmation code; on for a trusted home network. */
     suspend fun trustedMode(): Boolean = context.preferences.data.first()[trusted] ?: false
 
     suspend fun writeTrusted(value: Boolean) {

@@ -20,7 +20,7 @@ class SnapshotTest {
     fun aDirectionErrorFromTheEngineWinsOverTheLocalOne() {
         val refused = Failure.ComputerRefused(audio.omamic.native.Code.ROUTE_CONFLICT)
         val snapshot = Snapshot(view(microphoneError = refused))
-        // The direction's own error wins; the local banner fills the other gap.
+
         assertEquals(UiText(R.string.failure_no_virtual_microphone), snapshot.error(0)?.text)
         assertNull(snapshot.error(1))
     }

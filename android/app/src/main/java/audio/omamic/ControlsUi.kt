@@ -213,7 +213,6 @@ internal fun SettingRow(
     }
 }
 
-/** A hairline between grouped rows, inside a card's padding. */
 @Composable
 internal fun RowDivider() {
     HorizontalDivider(
@@ -252,7 +251,6 @@ internal fun Notice(
     }
 }
 
-/** A resting card on the second layer: the home of grouped rows, hairline border, no shadow. */
 @Composable
 internal fun SectionCard(
     modifier: Modifier = Modifier,
@@ -268,7 +266,6 @@ internal fun SectionCard(
     }
 }
 
-/** The state dot. When it breathes, it breathes in the draw phase — no recompositions. */
 @Composable
 internal fun StatusDot(
     color: Color,
@@ -292,7 +289,6 @@ internal fun StatusDot(
     Canvas(modifier.size(size)) { drawCircle(color.copy(alpha = alpha)) }
 }
 
-/** The machine's voice for a pairing code: monospace, tracked, grouped in threes. */
 internal fun formatCode(code: String): String = code.chunked(3).joinToString(" ")
 
 @Composable

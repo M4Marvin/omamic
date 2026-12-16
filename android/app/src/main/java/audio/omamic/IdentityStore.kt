@@ -17,7 +17,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** A sealed identity load: only Loaded and MissingOrCorrupt may reach the engine. */
 internal sealed interface IdentityLoadResult {
     data class Loaded(val bytes: ByteArray) : IdentityLoadResult
 
@@ -26,12 +25,6 @@ internal sealed interface IdentityLoadResult {
     data class Unavailable(val cause: Throwable) : IdentityLoadResult
 }
 
-/**
- * App-private, backup-excluded, atomic ciphertext. Keys never leave Keystore. TLS signing is native
- * software signing; this does NOT claim hardware TLS keys. The plaintext is the native engine's
- * registry blob, which only the engine reads and changes; this store is a pure encrypted blob
- * holder implementing [RegistryStorage] for it.
- */
 internal class IdentityStore(
     context: Context,
     private val keyProvider: () -> SecretKey = ::identityKey,
@@ -48,7 +41,7 @@ internal class IdentityStore(
     }
 
     private fun readLocked(): IdentityLoadResult {
-        // A crash mid-write leaves only the .bak; openRead restores it.
+
         val baseExists = file.baseFile.exists()
         val bakExists = File(file.baseFile.path + ".bak").exists()
         if (!baseExists && !bakExists) {
@@ -66,8 +59,7 @@ internal class IdentityStore(
                     it.readBytes()
                 }
             } catch (e: java.io.FileNotFoundException) {
-                // File or .bak existed milliseconds ago: on Android FileNotFoundException
-                // also signals permission/locking/unreadable existing file. NEVER overwrite!
+
                 Log.e("OmamicStore", "existing identity file unreadable; keeping identity.gcm", e)
                 return IdentityLoadResult.Unavailable(e)
             } catch (e: IOException) {
@@ -126,8 +118,7 @@ internal class IdentityStore(
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
         val payload = cipher.iv + cipher.doFinal(registry)
-        // AtomicFile renames on finish, and the fsync makes the bytes durable:
-        // a crash can no longer leave a truncated identity that never decrypts.
+
         val stream = file.startWrite()
         try {
             stream.write(payload)
@@ -140,13 +131,10 @@ internal class IdentityStore(
         }
     }
 
-    /** The sealed stored identity; only Loaded/MissingOrCorrupt may reach the engine. */
     fun read(): IdentityLoadResult = synchronized(monitor) { readLocked() }
 
-    /** Replaces the stored blob; the engine computed it. Throws on oversize/IO failure. */
     fun writeRaw(bytes: ByteArray) = synchronized(monitor) { write(bytes) }
 
-    /** The engine-facing adapter: every persist failure surfaces as `Failure.Internal`. */
     override fun save(blob: ByteArray) {
         try {
             writeRaw(blob)
@@ -160,7 +148,6 @@ internal class IdentityStore(
 
 internal const val MAX_STORED = 524_288
 
-/** The GCM nonce Keystore generates, stored before the ciphertext. */
 private const val IV_BYTES = 12
 private const val TAG_BITS = 128
 internal const val MAX_CIPHERTEXT = MAX_STORED + IV_BYTES + (TAG_BITS / 8)

@@ -18,10 +18,6 @@ private fun isLocalCaps(caps: NetworkCapabilities?): Boolean =
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
             (Build.VERSION.SDK_INT >= 33 && caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)))
 
-/**
- * Whether a local network is reachable right now: Wi-Fi, ethernet, or (from Android 13) a USB
- * tether. The screens use it to say "No Wi-Fi" instead of pretending to connect.
- */
 @Composable
 internal fun rememberLocalNetworkAvailable(): State<Boolean> {
     val context = LocalContext.current

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Rewrite the license texts of the Rust crates each shipped binary is built
-# from, for the targets it is released for. Unless the pinned cargo-about is on
-# PATH, the first run builds it into target/tools.
-# Usage: packaging/licenses.sh
+
+
+
+
 set -eu
 cd "$(dirname "$0")/.."
 version=0.9.3
@@ -20,7 +20,7 @@ list() {
   out=licenses/$1.txt
   shift
   "$about" generate --fail --locked "$@" -o "$tmp" licenses/template.hbs
-  # Some crates ship their license with CRLF line endings; git stores LF.
+
   tr -d '\r' < "$tmp" > "$out"
 }
 

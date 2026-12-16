@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Screens and common actions -->
     <string name="screen_computers">Computadoras</string>
     <string name="screen_settings">Ajustes</string>
     <string name="action_done">Listo</string>
@@ -17,7 +16,6 @@
     <string name="action_open_settings">Abrir Ajustes</string>
     <string name="unavailable">No disponible</string>
 
-    <!-- Home and computers -->
     <string name="home_add_title">Agrega tu computadora</string>
     <string name="home_add_body">Instala omamic en tu computadora y conecta ambos dispositivos a la misma red. Luego elige tu computadora abajo.</string>
     <string name="computers_yours">Tus computadoras</string>
@@ -42,7 +40,6 @@
     <string name="hint_firewall">Asegúrate de que el firewall de tu computadora permita omamic en el puerto UDP 47165.</string>
     <string name="hint_connects_by_itself">omamic se conecta solo cuando %1$s está encendida.</string>
 
-    <!-- Pairing -->
     <string name="nearby">Cerca</string>
     <string name="nearby_looking">Buscando computadoras con omamic…</string>
     <string name="nearby_none">No se encontraron computadoras. Toca Actualizar para buscar de nuevo.</string>
@@ -66,12 +63,10 @@
     <string name="computer_forget_failed">No se pudo olvidar la computadora: %1$s</string>
     <string name="computer_select_failed">No se pudo cambiar de computadora: %1$s</string>
 
-    <!-- Trusted mode -->
     <string name="pairing_header">Vinculación</string>
     <string name="trusted_mode">Red de confianza</string>
     <string name="trusted_mode_description">Vincula computadoras nuevas sin aviso ni código. Desactívalo en redes compartidas.</string>
 
-    <!-- Microphone and listening -->
     <string name="microphone">Micrófono</string>
     <string name="microphone_description">Usa tu teléfono como micrófono</string>
     <string name="listen">Escuchar</string>
@@ -88,7 +83,6 @@
     <string name="route_disconnected">%1$s · desconectada</string>
     <string name="output_waiting">Desconectada; omamic la espera</string>
 
-    <!-- Settings -->
     <string name="recording_mode">Modo de grabación</string>
     <string name="recording_mode_using">%1$s · usando %2$s</string>
     <string name="recording_mode_unknown">Desconocido (%1$d)</string>
@@ -159,7 +153,6 @@
     <string name="diagnostics_description">Detalles para incluir en un reporte de error</string>
     <string name="diagnostics_copy">Copiar reporte</string>
 
-    <!-- Diagnostics -->
     <string name="diagnostics_app">App</string>
     <string name="diagnostics_version">Versión</string>
     <string name="diagnostics_android">Android</string>
@@ -198,7 +191,6 @@
     <string name="unit_hertz">%1$d Hz</string>
     <string name="unit_frames">%1$s muestras</string>
 
-    <!-- Session notification -->
     <string name="notification_channel">Sesión de audio</string>
     <string name="notification_title">omamic · %1$s</string>
     <string name="notification_text">%1$s · Micrófono: %2$s · Escuchar: %3$s</string>
@@ -212,7 +204,6 @@
     <string name="notification_mute">Silenciar micrófono</string>
     <string name="notification_unmute">Activar micrófono</string>
 
-    <!-- Messages from the phone -->
     <string name="message_service_stopped">omamic se detuvo. Activa una dirección para empezar de nuevo.</string>
     <string name="message_service_starting">omamic se está iniciando; inténtalo de nuevo.</string>
     <string name="message_pair_first">Primero vincula una computadora.</string>
@@ -228,7 +219,6 @@
     <string name="address_timed_out">Se agotó el tiempo para encontrar la dirección de la computadora. Toca Actualizar para reintentar.</string>
     <string name="address_failed">No se pudo encontrar la dirección de la computadora (%1$d). Toca Actualizar para reintentar.</string>
 
-    <!-- Failures reported by the native engine -->
     <string name="failure_cancelled">Detenido</string>
     <string name="failure_connect_timeout">No se pudo conectar con %1$s. Revisa que omamic esté abierto en esa computadora.</string>
     <string name="failure_control_timeout">%1$s dejó de responder.</string>

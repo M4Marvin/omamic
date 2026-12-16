@@ -44,9 +44,6 @@ impl CommandSender {
     }
 }
 
-/// A connection to the sound server. Every request completes by running the
-/// mainloop from here, outside its callbacks, which libpulse does not allow
-/// to nest.
 #[derive(Clone)]
 pub(super) struct Server {
     pub(super) inner: Rc<RefCell<ServerInner>>,
@@ -208,8 +205,6 @@ fn step(mainloop: &mut Mainloop, timeout: Option<MicroSeconds>) -> Result<()> {
     Ok(())
 }
 
-/// True when the session's sound server is PulseAudio itself, not
-/// pipewire-pulse, which reports itself in its server name.
 pub fn serves_audio() -> bool {
     Server::connect()
         .and_then(|server| server.server_name())
@@ -575,7 +570,7 @@ fn serve_connected(
     let wake = Wake::try_new()?;
     let (demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
     let microphone = Microphone::open(server, consumer, control.clone(), demand_tx, wake.clone())?;
-    let (mut capture, opened) = match Capture::open(server, &route, wake.clone()) {
+    let (capture, opened) = match Capture::open(server, &route, wake.clone()) {
         Ok((capture, opened)) => (Some(capture), Some(opened)),
         Err(error) => {
             warning!(
@@ -638,7 +633,11 @@ fn serve_connected(
     let result = pump(
         server,
         &microphone,
-        &mut capture,
+        &mut PumpCapture {
+            current: capture,
+            active: false,
+            retired_watches: Vec::new(),
+        },
         &commands,
         &changed,
         &wake,
@@ -700,7 +699,7 @@ fn fatal_pending(fatal_error: &Mutex<Option<String>>) -> bool {
 fn pump(
     server: &Server,
     microphone: &Microphone,
-    capture: &mut Option<Capture>,
+    capture: &mut PumpCapture,
     commands: &mpsc::Receiver<CaptureCommand>,
     changed: &Cell<bool>,
     wake: &Wake,
@@ -719,7 +718,7 @@ fn pump(
             return Err("PulseAudio closed the virtual microphone".into());
         }
         if changed.replace(false)
-            && let Some(capture) = capture
+            && let Some(capture) = capture.current.as_mut()
         {
             let sink_res = server.default_sink();
             match classify_default_sink_result(&sink_res, server.healthy()) {
@@ -748,13 +747,27 @@ fn pump(
                 return Err("PulseAudio connection lost".into());
             }
         }
+        capture.prune_retired();
     }
     Ok(())
 }
 
+struct PumpCapture {
+    current: Option<Capture>,
+    active: bool,
+    retired_watches: Vec<tokio::sync::watch::Sender<Option<String>>>,
+}
+
+impl PumpCapture {
+    fn prune_retired(&mut self) {
+        self.retired_watches
+            .retain(|sender| sender.receiver_count() > 0);
+    }
+}
+
 fn handle(
     server: &Server,
-    capture: &mut Option<Capture>,
+    capture: &mut PumpCapture,
     ticket: &CommandTicket,
     operation: CaptureOperation,
     wake: &Wake,
@@ -765,12 +778,15 @@ fn handle(
             let applied = match active_seq.admit(ticket) {
                 ActiveAdmit::Cancelled => None,
                 ActiveAdmit::Stale => Some(false),
-                ActiveAdmit::Apply => Some(match capture.as_mut() {
+                ActiveAdmit::Apply => Some(match capture.current.as_mut() {
                     Some(capture) => capture.set_active(server, active).is_ok(),
                     None => super::active_without_capture_result(),
                 }),
             };
             if let Some(applied) = applied {
+                if !active || applied {
+                    capture.active = active;
+                }
                 let _ = reply.send(applied);
             }
         }
@@ -782,13 +798,30 @@ fn handle(
         CaptureOperation::Route(route, reply) => {
             if route_reply_open(ticket, &reply) {
                 match Capture::open(server, &route, wake.clone()) {
-                    Ok((next, opened)) => {
-                        let delivered =
-                            route_reply_open(ticket, &reply) && reply.send(Some(opened)).is_ok();
-                        if !delivered {
+                    Ok((mut next, opened)) => {
+                        if !route_reply_open(ticket, &reply) {
                             next.close();
-                        } else if let Some(old) = capture.replace(next) {
-                            old.close();
+                        } else {
+                            let activated = !capture.active
+                                || match next.set_active(server, true) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        warning!("capture route activation failed: {error}");
+                                        false
+                                    }
+                                };
+                            if !activated {
+                                next.close();
+                                let _ = reply.send(None);
+                            } else if !route_reply_open(ticket, &reply) {
+                                next.close();
+                            } else {
+                                capture.prune_retired();
+                                if let Some(old) = capture.current.replace(next) {
+                                    capture.retired_watches.push(old.close_into_watch());
+                                }
+                                let _ = reply.send(Some(opened));
+                            }
                         }
                     }
                     Err(error) => {
@@ -837,6 +870,39 @@ mod tests {
         assert_eq!(
             classify_default_sink_result(&failed, false),
             DefaultSinkAction::ServerDead
+        );
+    }
+
+    #[test]
+    fn retired_watches_prune_when_receivers_drop() {
+        let mut capture = PumpCapture {
+            current: None,
+            active: false,
+            retired_watches: Vec::new(),
+        };
+        let (active_tx, active_rx) = tokio::sync::watch::channel(None);
+        let (retired_tx, retired_rx) = tokio::sync::watch::channel(None);
+        capture.retired_watches.push(retired_tx);
+        capture.retired_watches.push(active_tx);
+        capture.prune_retired();
+        assert_eq!(
+            capture.retired_watches.len(),
+            2,
+            "live receivers keep retired senders"
+        );
+        drop(retired_rx);
+        capture.prune_retired();
+        assert_eq!(
+            capture.retired_watches.len(),
+            1,
+            "dropped receiver prunes its retired sender"
+        );
+        assert_eq!(capture.retired_watches[0].receiver_count(), 1);
+        drop(active_rx);
+        capture.prune_retired();
+        assert!(
+            capture.retired_watches.is_empty(),
+            "all dropped receivers prune all retired senders"
         );
     }
 

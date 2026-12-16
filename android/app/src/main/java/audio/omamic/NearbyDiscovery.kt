@@ -13,15 +13,12 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.Executor
 
-/** The computer advertises its protocol version over mDNS. */
 internal val PROTOCOL_VERSION: String = protocolVersion().toString()
 
-/** How long the mDNS burst may settle before the staged updates parse. */
 private const val FLUSH_MS = 100L
 
 private val VERSION = Regex("[0-9]{1,3}")
 
-/** A computer's certificate fingerprint as it advertises it: SHA-256 in lowercase hex. */
 internal val FINGERPRINT = Regex("[0-9a-f]{64}")
 
 @Immutable
@@ -35,28 +32,18 @@ internal data class NearbyComputer(
     val compatible
         get() = version == PROTOCOL_VERSION
 
-    /** The computer speaks a later protocol than this app. */
     val newer
         get() = version.toInt() > PROTOCOL_VERSION.toInt()
 }
 
-/**
- * DNS-SD supplies addresses, never trust. Resolve serially on older Android versions, where
- * concurrent resolveService calls fail with ALREADY_ACTIVE.
- */
 internal class NearbyDiscovery(
     private val context: Context,
-    /** The worker everything here is confined to; never the main thread. */
     worker: Handler,
     private val failed: (UiText) -> Unit = {},
     private val changed: (List<NearbyComputer>) -> Unit,
 ) {
     private val nsd = context.getSystemService(NsdManager::class.java)
 
-    /**
-     * Android drops mDNS multicast while the Wi-Fi firmware is in power save, which makes computers
-     * invisible to a scanning phone. Held only while discovery runs.
-     */
     private val multicastLock by lazy {
         (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
             ?.createMulticastLock("omamic-nsd")
@@ -79,7 +66,6 @@ internal class NearbyDiscovery(
     private var timeout: Runnable? = null
     private val updates = linkedMapOf<String, NsdManager.ServiceInfoCallback>()
 
-    /** Record updates waiting for the burst to settle, and the flush for it. */
     private val staged = linkedMapOf<String, NsdServiceInfo>()
     private var flusher: Runnable? = null
 
@@ -205,7 +191,6 @@ internal class NearbyDiscovery(
         if (notify) publish()
     }
 
-    /** Parses the burst's last update per service and publishes once. */
     @androidx.annotation.RequiresApi(34)
     private fun flushStaged() {
         flusher = null
@@ -230,9 +215,7 @@ internal class NearbyDiscovery(
 
                 override fun onServiceUpdated(updated: NsdServiceInfo) {
                     if (updates[info.serviceName] !== this) return
-                    // mDNS record updates arrive in bursts of hundreds; the
-                    // parse and the publish run once per burst, not per
-                    // callback, or they starve the main thread.
+
                     staged[info.serviceName] = updated
                     if (flusher == null) {
                         val runnable = Runnable { flushStaged() }

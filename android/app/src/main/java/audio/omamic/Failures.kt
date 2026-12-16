@@ -4,24 +4,15 @@ import audio.omamic.native.Code
 import audio.omamic.native.Failure
 import audio.omamic.native.PairOutcome
 
-/**
- * How a failure earns its place on the screen. The engine reports what happened; this decides where
- * it shows and what the person can do about it. Raw engine detail never reaches the UI.
- */
 internal enum class FailureKind {
-    /** Nothing to show: dismissed quietly. */
+
     HIDDEN,
-    /** A banner above the content, with the action next to the words. */
     BANNER,
-    /** A short auto-dismissing note; the engine is already recovering. */
     TOAST,
-    /** A dialog that wants a decision before work can continue. */
     DIALOG,
-    /** Inline where the control lives: the state itself says it. */
     INLINE,
 }
 
-/** The action a failure offers, dispatched by the shell. */
 internal enum class FailureAction {
     NONE,
     RETRY,
@@ -41,11 +32,6 @@ internal data class FailureSurface(
     val action: FailureAction = FailureAction.NONE,
 )
 
-/**
- * Words and a place for the failures the native engine reports. `direction` is 0 for the microphone
- * and 1 for listening when the failure belongs to one of them; `host` is the computer's name, so
- * the words can name it.
- */
 internal fun failureSurface(
     failure: Failure,
     direction: Int? = null,
@@ -176,7 +162,6 @@ internal fun failureSurface(
             )
         is Failure.EngineBusy -> FailureSurface(text(R.string.failure_internal), FailureKind.TOAST)
         is Failure.Internal ->
-            // The detail stays out of the UI; it lives in the diagnostics report.
             FailureSurface(
                 text(R.string.failure_internal),
                 FailureKind.BANNER,
@@ -185,14 +170,9 @@ internal fun failureSurface(
     }
 }
 
-/** Kept for read-only call sites that only need the words (tests, diagnostics). */
 internal fun failureText(failure: Failure, direction: Int? = null, host: String? = null): UiText =
     failureSurface(failure, direction, host).text
 
-/**
- * The engine detail a report should carry: `Internal`'s payload and nothing else — the UI never
- * shows it, the clipboard report does.
- */
 internal fun failureDetail(failure: Failure): String? =
     (failure as? Failure.Internal)?.detail?.takeUnless { it.isBlank() }
 

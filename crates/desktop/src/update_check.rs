@@ -155,7 +155,7 @@ fn fetch_latest_release_winhttp() -> Option<Vec<u8>> {
     if session.0.is_null() {
         return None;
     }
-    // A release check must never hang the tray thread that called it.
+
     // SAFETY: `session.0` is a live handle; five seconds for every phase.
     if unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) } == 0 {
         return None;

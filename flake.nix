@@ -18,8 +18,6 @@
       ];
       ndkVersion = "28.2.13676358";
       minimumApi = 23;
-      # Same revision as the deep_filter git dependency; omamic loads its
-      # DFN3 model at runtime from share/omamic.
       deepFilterNet = pkgs.fetchFromGitHub {
         owner = "Rikorose";
         repo = "DeepFilterNet";
@@ -124,8 +122,6 @@
           JAVA_HOME = "${pkgs.jdk17.home}";
           ANDROID_HOME = "${android.androidsdk}/libexec/android-sdk";
           ANDROID_NDK_HOME = "${android.androidsdk}/libexec/android-sdk/ndk/${ndkVersion}";
-          # The SDK CMake 3.22.1 package bundles a Ninja binary that crashes on
-          # NixOS; point AGP at the matching Nix-provided Ninja instead.
           OMAMIC_CMAKE_MAKE_PROGRAM = "${pkgs.ninja}/bin/ninja";
           GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${android.androidsdk}/libexec/android-sdk/build-tools/36.0.0/aapt2";
         };

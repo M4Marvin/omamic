@@ -36,22 +36,18 @@ pub fn model_file(name: &str) -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
-/// One denoiser the desktop can run. Advertisement, worker routing, and the
-/// audit matrix all read this table instead of matching on variants, so a
-/// new algorithm is one entry here plus its `Processor` construction.
 pub(super) struct Algorithm {
     pub suppression: Suppression,
-    /// Runs on the background worker thread (thread-affine engine state).
+
     pub background: bool,
-    /// Algorithmic delay in samples at 48 kHz, for offline scoring.
+
     #[allow(dead_code)]
     pub delay_samples: usize,
-    /// Model locator; `None` means the algorithm needs no model file.
+
     pub model: Option<fn() -> Option<PathBuf>>,
 }
 
 pub(super) const ALGORITHMS: &[Algorithm] = &[
-    // Denoiser-only algorithmic delay; the expander adds no lookahead.
     Algorithm {
         suppression: Suppression::None,
         background: false,
@@ -70,11 +66,6 @@ pub(super) const ALGORITHMS: &[Algorithm] = &[
         delay_samples: 3 * FRAME,
         model: Some(deep_filter_model),
     },
-    // DPDFNet is parked: Tract's bidirectional-GRU lowering diverges from
-    // ONNX Runtime inside the full 48 kHz graph (isolated nodes match), and
-    // the 16 kHz baseline lacks DPRNN blocks. `Suppression::DpdfNet` stays
-    // on the wire for stored settings; it is not advertised or shipped
-    // until the runtime question is resolved (see `algorithm` fallback).
 ];
 
 pub(super) fn algorithm(suppression: Suppression) -> Option<&'static Algorithm> {
@@ -84,13 +75,9 @@ pub(super) fn algorithm(suppression: Suppression) -> Option<&'static Algorithm> 
 }
 
 pub(super) fn is_background(suppression: Suppression) -> bool {
-    // Parked algorithms keep correct routing if a stored setting selects
-    // them before the downgrade-to-None check can run.
     algorithm(suppression).is_none_or(|entry| entry.background)
 }
 
-/// Algorithms usable right now: model-less ones always, the rest only when
-/// their model file is installed.
 pub fn available_suppression() -> Vec<Suppression> {
     ALGORITHMS
         .iter()
@@ -140,13 +127,11 @@ impl Processor {
             )?)),
         })
     }
-    /// Processes one frame; returns RNNoise's voice-activity probability
-    /// for RNNoise, 0.0 for the other algorithms.
+
     pub fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<f32> {
         Ok(match self {
             Self::None => 0.0,
             Self::Rnnoise(processor) => {
-                // RNNoise uses signed 16-bit amplitude, represented as floats.
                 let input = samples.map(|sample| sample * 32768.0);
                 let vad = processor.process_frame(samples, &input);
                 for sample in samples {
@@ -205,8 +190,6 @@ impl Processor {
     }
 }
 
-/// The Send denoisers used by the inline decode path. The Tract denoisers'
-/// state is thread-affine, so they deliberately have no variant here.
 pub(super) enum InlineProcessor {
     None,
     Rnnoise(Box<DenoiseState<'static>>),
@@ -225,7 +208,6 @@ impl InlineProcessor {
         Ok(match self {
             Self::None => 0.0,
             Self::Rnnoise(processor) => {
-                // RNNoise uses signed 16-bit amplitude, represented as floats.
                 let input = samples.map(|sample| sample * 32768.0);
                 let vad = processor.process_frame(samples, &input);
                 for sample in samples {
@@ -235,18 +217,13 @@ impl InlineProcessor {
             }
         })
     }
-    pub fn set_level(&mut self, _level: SuppressionLevel) {
-        // RNNoise has no attenuation-limit API; it is the fixed-strength tier.
-    }
+    pub fn set_level(&mut self, _level: SuppressionLevel) {}
     pub fn reset(&mut self, algorithm: Suppression) -> Result<()> {
         *self = Self::try_new(algorithm)?;
         Ok(())
     }
 }
 
-/// Ceva DPDFNet over Tract, one 10 ms model frame per pipeline frame. The
-/// profile comes from the ONNX metadata: the 16 kHz baseline runs behind
-/// causal 48↔16 kHz FIR resamplers, the 48 kHz HR model runs natively.
 const MODEL_HOP: usize = 160;
 const _: () = assert!(
     FRAME == 480,
@@ -454,7 +431,7 @@ impl DpdfNet {
         {
             *bin = Complex::new(pair[0], pair[1]);
         }
-        // rustfft's inverse expects the full Hermitian spectrum, unlike numpy's irfft.
+
         for k in self.bins..self.fft {
             time_spectrum[k] = time_spectrum[self.fft - k].conj();
         }
@@ -483,9 +460,6 @@ impl DpdfNet {
     }
 }
 
-/// Spectral attenuation limiting: raise any bin the denoiser pushed below
-/// `-atten_db` relative to the noisy input back to that floor, preserving
-/// the enhanced bin's phase. Phase-coherent, unlike a time-domain blend.
 fn limit_attenuation(input: &[f32], enhanced: &mut [f32], atten_db: f32) {
     let floor = 10f32.powf(-atten_db / 20.0);
     if floor <= 1e-4 {
@@ -539,7 +513,6 @@ fn kaiser(normalized: f64, beta: f64) -> f64 {
     }
 }
 
-/// Streaming 48 kHz -> 16 kHz decimation by 3 (96-tap Kaiser lowpass, 7.4 kHz cutoff).
 struct Downsample {
     taps: [f32; 96],
     history: [f32; 96],
@@ -577,7 +550,6 @@ impl Downsample {
     }
 }
 
-/// Streaming 16 kHz -> 48 kHz interpolation by 3 (causal windowed sinc, 8 taps each side).
 struct Upsample {
     taps: [[f32; 17]; 3],
     history: [f32; 16],

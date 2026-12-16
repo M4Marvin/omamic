@@ -21,7 +21,6 @@ import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowNsdManager
 
-/** Robolectric 4.16's NSD shadow covers only the legacy resolution API. */
 @Implements(NsdManager::class)
 class UpdatingNsdManager : ShadowNsdManager() {
     val callbacks = mutableListOf<Pair<Executor, NsdManager.ServiceInfoCallback>>()

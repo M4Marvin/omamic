@@ -2,8 +2,6 @@ use crate::protocol::{Config, FRAME, HEADER, Header, MAX_DATAGRAM, Stream};
 use opusic_c::{Application, Bitrate, Channels, SampleRate};
 use std::time::{Duration, Instant};
 
-/// Decoder complexity at which libopus 1.6 uses the DNN-based packet loss
-/// concealment instead of the old fallback synthesizer.
 const DEEP_PLC_COMPLEXITY: u8 = 5;
 const MAX_TAIL: usize = MAX_DATAGRAM - HEADER;
 
@@ -47,8 +45,6 @@ impl Encoder {
         Self::try_new_at(config, Instant::now())
     }
     pub fn try_new_at(config: Config, now: Instant) -> Result<Self, &'static str> {
-        // CELT-only: these bitrates never select SILK, and the other
-        // applications add 4 ms of encoder lookahead for mode switching.
         let bitrate = config.stream.max_bitrate();
         let mut encoder = opusic_c::Encoder::new(
             channels(config.stream),
@@ -63,10 +59,7 @@ impl Encoder {
         encoder.set_vbr_constraint(true).map_err(|_| "Opus vbr")?;
         encoder.set_dtx(false).map_err(|_| "Opus dtx")?;
         encoder.set_complexity(7).map_err(|_| "Opus complexity")?;
-        // No in-band FEC: CELT-only frames carry no decodable FEC
-        // redundancy, so Mode1 plus a loss hint was a no-op. Loss recovery
-        // is the custom redundant tail in encode below plus libopus DNN
-        // packet-loss concealment on empty decode.
+
         Ok(Self {
             encoder,
             config,

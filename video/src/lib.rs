@@ -1,10 +1,10 @@
-//! omamic launch video — 1920×1080, 60 FPS, 26.0 s, Catppuccin Mocha.
-//!
-//! Six scenes, hard cuts on exact 0.5 s beats (5.5 / 10.5 / 16.5 / 20.0 / 23.5):
-//! Pain → Real-world fix → Noise-suppression wipe + dictation → Bento →
-//! Terminal install → End card. Motion is geometric SVG math with steep
-//! ease-out entrances; optional live-action clips, logos and A/B audio come
-//! from `assets/` at runtime and gracefully fall back to placeholders.
+
+
+
+
+
+
+
 use fframes::{
     AudioMap, AudioTrack, AudioTimestamp::*, Duration, FFramesContext, FFramesSyncedVideoFrame,
     FontQuery, Frame, Scene, Scenes, Svgr, SyncVideoFrameInput, Transform, Video, include_media_dir,
@@ -18,33 +18,33 @@ include_media_dir!(pub struct OmamicLaunchMedia, "media");
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
 
-// Catppuccin Mocha — exact hexes only.
-const BG: &str = "#1E1E2E"; // Base
-const MANTLE: &str = "#181825"; // Mantle
-const CARD: &str = "#242436"; // elevated card fill
-const BORDER: &str = "#313244"; // Surface0 hairlines
+
+const BG: &str = "#1E1E2E";
+const MANTLE: &str = "#181825";
+const CARD: &str = "#242436";
+const BORDER: &str = "#313244";
 const TEXT: &str = "#CDD6F4";
 const SUBTEXT: &str = "#A6ADC8";
-const OVERLAY: &str = "#6C7086"; // Overlay0
+const OVERLAY: &str = "#6C7086";
 const MAUVE: &str = "#CBA6F7";
 const GREEN: &str = "#A6E3A1";
 const PEACH: &str = "#FAB387";
 const RED: &str = "#F38BA8";
-const SCRIM: &str = "#11111B"; // readability scrim / dark vignette
+const SCRIM: &str = "#11111B";
 
 const SANS: &str = "Inter";
 const MONO: &str = "JetBrains Mono";
 
-// ---------------------------------------------------------------------------
-// Audio hooks (exact beats). Optional A/B mics are wired in `fn audio`.
-pub const HOOK_STRIKE: f32 = 4.4; // strike-through click
-pub const HOOK_TOGGLE: f32 = 17.2; // monitor toggle snap
-pub const HOOK_CHECK: f32 = 22.75; // terminal ✓ (just after the ✓ snap at 22.5, as vo7 ends)
-pub const HOOK_WIPE: (f32, f32) = (12.5, 14.2); // filter-sweep whoosh
-pub const HOOK_AB: (f32, f32) = (10.5, 16.5); // raw-vs-filtered mic A/B slot
 
-// ---------------------------------------------------------------------------
-// Easing & progress helpers (spec, f64).
+
+pub const HOOK_STRIKE: f32 = 4.4;
+pub const HOOK_TOGGLE: f32 = 17.2;
+pub const HOOK_CHECK: f32 = 22.75;
+pub const HOOK_WIPE: (f32, f32) = (12.5, 14.2);
+pub const HOOK_AB: (f32, f32) = (10.5, 16.5);
+
+
+
 
 fn clamp01(x: f64) -> f64 {
     x.clamp(0.0, 1.0)
@@ -72,7 +72,7 @@ fn progress(time_sec: f64, start: f64, duration: f64) -> f64 {
     clamp01((time_sec - start) / duration)
 }
 
-/// Entrance: returns (vertical offset, opacity) for an ease_out_expo rise.
+
 fn enter(t: f64, at: f64, dur: f64, travel: f64) -> (f64, f64) {
     let p = ease_out_expo(progress(t, at, dur));
     ((1.0 - p) * travel, p)
@@ -83,12 +83,12 @@ fn hash01(x: f64) -> f64 {
     s - s.floor()
 }
 
-/// Deterministic speech envelope for the MicHero pulse (spec formula).
+
 fn level(t: f64) -> f64 {
     (0.5 + 0.5 * (t * 9.0).sin() * (t * 3.7).cos()).powf(2.0)
 }
 
-/// Microphone glyph: capsule + U-bracket + stem + base, drawn around (cx, cy).
+
 fn mic_icon(cx: f64, cy: f64, s: f64, capsule: &'static str, ink: &'static str) -> Svgr<'static> {
     let u_left = cx - 36.0 * s;
     let u_top = cy - 6.0 * s;
@@ -105,7 +105,7 @@ fn mic_icon(cx: f64, cy: f64, s: f64, capsule: &'static str, ink: &'static str) 
     )
 }
 
-/// Placeholder backdrop for missing footage: dark panel + diagonal grid + tag.
+
 fn placeholder(tag: &'static str) -> Svgr<'static> {
     let mut lines: Vec<Svgr> = Vec::new();
     for i in -8..20 {
@@ -123,7 +123,7 @@ fn placeholder(tag: &'static str) -> Svgr<'static> {
     )
 }
 
-/// Covers the canvas with a clip frame (`object-fit: cover`) or a placeholder.
+
 fn cover_clip(
     frame: &mut Frame,
     ctx: &FFramesContext<'_, '_>,
@@ -149,14 +149,14 @@ fn cover_clip(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Measured-once caches.
 
-/// Which optional `assets/` files were found at startup (set in `main`).
+
+
+
 pub static RUNTIME_ASSETS: OnceLock<Assets> = OnceLock::new();
 
-static PUNCHLINE: OnceLock<(f64, f64, f64)> = OnceLock::new(); // (skip_w, $150_w, total_w)
-static LOGO_NAMES: OnceLock<[f64; 3]> = OnceLock::new(); // name widths at 18px
+static PUNCHLINE: OnceLock<(f64, f64, f64)> = OnceLock::new();
+static LOGO_NAMES: OnceLock<[f64; 3]> = OnceLock::new();
 static CHAR_W28: OnceLock<f64> = OnceLock::new();
 static CHAR_W30: OnceLock<f64> = OnceLock::new();
 
@@ -164,9 +164,9 @@ fn sans(size: u16, weight: u16) -> FontQuery<'static> {
     FontQuery { family: SANS, size: size as usize, weight, ..Default::default() }
 }
 
-// ===========================================================================
-// Scene 1 — The Relatable Pain (0.0 – 5.5)
-// ===========================================================================
+
+
+
 #[derive(Debug)]
 struct Pain;
 
@@ -180,7 +180,7 @@ impl Scene for Pain {
     fn render_frame<'a>(&'a self, mut frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
         let t = frame.seconds() as f64;
 
-        // Layer 0: live-action footage (or placeholder) + readability scrim.
+
         let bg = cover_clip(
             &mut frame,
             ctx,
@@ -200,19 +200,19 @@ impl Scene for Pain {
             <rect width="1920" height="1080" fill="url(#s1_scrim)" />
         );
 
-        // Layer 2: logo dock slides down + setup headline.
+
         let (dock_ty, dock_o) = enter(t, 0.0, 0.45, 60.0);
         let dock = self.logo_dock(&mut frame, ctx);
         let (head_ty, head_o) = enter(t, 0.15, 0.45, 30.0);
 
-        // Layer 3: dictation card snaps in, choppy text, error pill.
+
         let (card_ty, card_o) = enter(t, 2.2, 0.3, 30.0);
         let bursts = ((t - 2.4).max(0.0) / 0.14).floor() * 5.0;
         let shown = &DICTATION_RAW[..(bursts as usize).min(DICTATION_RAW.len())];
         let dot_pulse = 0.45 + 0.55 * (0.5 + 0.5 * (t * 10.0).sin());
         let err = enter(t, 3.8, 0.25, 16.0);
 
-        // Mini jagged red waveform, right side of the card header.
+
         let mut mini = String::new();
         let mut x = 1150.0_f64;
         while x <= 1330.0 {
@@ -221,7 +221,7 @@ impl Scene for Pain {
             x += 8.0;
         }
 
-        // Punchline + animated strike across $150.
+
         let (skip_w, dollar_w, total_w) = *PUNCHLINE.get_or_init(|| {
             let f = sans(56, 700);
             let skip = frame.text_width(ctx, f, "Don't buy a ").unwrap_or(310) as f64;
@@ -245,7 +245,7 @@ impl Scene for Pain {
                 </text>
             </g>
 
-            // Fake OS dictation card
+
             <g opacity={card_o} transform={Transform::translate(0.0, card_ty)}>
                 <rect x="560" y="740" width="800" height="180" rx="18" fill={MANTLE} stroke={RED} stroke-width="2" />
                 <circle cx="596" cy="784" r="7" fill={RED} opacity={dot_pulse} />
@@ -259,7 +259,7 @@ impl Scene for Pain {
                 </g>
             </g>
 
-            // Punchline + strike-through
+
             <g opacity={p_o} transform={Transform::translate(0.0, p_ty)}>
                 <text x={960.0 - total_w / 2.0} y="660" font-family={SANS} font-size="56" font-weight="700" fill={TEXT}>
                     "Don't buy a $150 desk mic."
@@ -271,7 +271,7 @@ impl Scene for Pain {
 }
 
 impl Pain {
-    /// Logo dock: three logos (or pill fallbacks) side by side in a dark pill.
+
     fn logo_dock(&self, frame: &mut Frame, ctx: &FFramesContext<'_, '_>) -> Svgr<'static> {
         let names = ["Superwhisper", "Wispr Flow", "Hex"];
         let widths = *LOGO_NAMES.get_or_init(|| {
@@ -283,7 +283,7 @@ impl Pain {
             ]
         });
 
-        // Group widths: logo image + gap + name, or a pill with just the name.
+
         let have = RUNTIME_ASSETS.get().map(|a| a.logos).unwrap_or([false; 3]);
         let logos = [
             have[0].then(|| ctx.get_image("logos/superwhisper.png")).flatten(),
@@ -293,7 +293,7 @@ impl Pain {
         let gw: Vec<f64> = (0..3)
             .map(|i| if logos[i].is_some() { 40.0 + 8.0 + widths[i] } else { widths[i] + 32.0 })
             .collect();
-        let total: f64 = 80.0 + gw.iter().sum::<f64>() + 36.0 * 2.0; // padding + gaps
+        let total: f64 = 80.0 + gw.iter().sum::<f64>() + 36.0 * 2.0;
 
         let mut parts: Vec<Svgr> = Vec::new();
         let mut x = 960.0 - (gw.iter().sum::<f64>() + 36.0 * 2.0) / 2.0;
@@ -323,9 +323,9 @@ impl Pain {
     }
 }
 
-// ===========================================================================
-// Scene 2 — The Real-World Fix (5.5 – 10.5)
-// ===========================================================================
+
+
+
 #[derive(Debug)]
 struct Fix;
 
@@ -347,13 +347,13 @@ impl Scene for Fix {
         );
         let vignette = fframes::svgr!(<rect width="1920" height="1080" fill={SCRIM} opacity="0.35" />);
 
-        // Phone overlay slides in from the right at 6.0 s (local 0.5).
+
         let (ph_tx, ph_o) = enter(t, 0.5, 0.45, 160.0);
         let secs = ((t - 0.5).floor().clamp(0.0, 4.0)) as i32;
         let live_label = format!("LIVE · 00:0{secs}");
         let lv = level(t);
 
-        // Two RMS-driven pulse rings.
+
         let mut rings: Vec<Svgr> = Vec::new();
         for i in 0..2 {
             let ph = (t * 0.8 + 0.5 * i as f64) % 1.0;
@@ -364,7 +364,7 @@ impl Scene for Fix {
             ));
         }
 
-        // Desktop status badge + sub-pills at 7.2 s (local 1.7).
+
         let (bd_ty, bd_o) = enter(t, 1.7, 0.4, 30.0);
         let subs = ["Superwhisper", "Discord", "Meet", "OBS"];
         let sub_w = [160.0_f64, 110.0, 80.0, 80.0];
@@ -389,11 +389,11 @@ impl Scene for Fix {
             {vignette}
 
             <g opacity={ph_o} transform={Transform::translate(ph_tx, 0.0)}>
-                // Phone bezel + screen
+
                 <rect x="1280" y="140" width="460" height="800" rx="38" fill={MANTLE} stroke={BORDER} stroke-width="2" />
                 <rect x="1292" y="152" width="436" height="776" rx="30" fill={BG} />
 
-                // Top bar
+
                 <text x="1316" y="196" font-family={SANS} font-size="20" font-weight="700" fill={TEXT}>"omamic"</text>
                 <g stroke={SUBTEXT} stroke-width="2" stroke-linecap="round">
                     <line x1="1666" y1="180" x2="1694" y2="180" />
@@ -401,13 +401,13 @@ impl Scene for Fix {
                     <line x1="1666" y1="200" x2="1694" y2="200" />
                 </g>
 
-                // Device card
+
                 <rect x="1316" y="216" width="388" height="84" rx="14" fill={CARD} stroke={BORDER} stroke-width="1" />
                 <text x="1340" y="252" font-family={SANS} font-size="18" font-weight="700" fill={TEXT}>"beast"</text>
                 <circle cx="1346" cy="276" r="5" fill={GREEN} />
                 <text x="1358" y="281" font-family={MONO} font-size="13" fill={SUBTEXT}>"Connected · 4 ms · 48 kHz · 0 drops"</text>
 
-                // MicHero + RMS pulse rings
+
                 {rings}
                 <circle cx="1510" cy="510" r="90" fill={CARD} stroke={MAUVE} stroke-width="3" />
                 {mic_icon(1510.0, 502.0, 0.7, MAUVE, MAUVE)}
@@ -415,7 +415,7 @@ impl Scene for Fix {
                 <text x="1454" y="646" font-family={MONO} font-size="15" fill={MAUVE}>{live_label}</text>
             </g>
 
-            // Connection badge
+
             <g opacity={bd_o} transform={Transform::translate(0.0, bd_ty)}>
                 <rect x="760" y="840" width="400" height="64" rx="32" fill={MANTLE} stroke={GREEN} stroke-width="2" />
                 <circle cx="796" cy="872" r="8" fill={GREEN} />
@@ -426,9 +426,9 @@ impl Scene for Fix {
     }
 }
 
-// ===========================================================================
-// Scene 3 — Noise Wipe + Clean Dictation (10.5 – 16.5)
-// ===========================================================================
+
+
+
 #[derive(Debug)]
 struct Wipe;
 
@@ -460,8 +460,8 @@ impl Scene for Wipe {
     fn render_frame<'a>(&'a self, mut frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
         let t = frame.seconds() as f64;
 
-        // Background: clip-fix continues (file position 5.0 s at scene start)
-        // under a heavy dark overlay so the waveform is the hero.
+
+
         let bg = cover_clip(
             &mut frame,
             ctx,
@@ -472,10 +472,10 @@ impl Scene for Wipe {
         );
         let overlay = fframes::svgr!(<rect width="1920" height="1080" fill={BG} opacity="0.68" />);
 
-        // Scanner wipe position: 12.5 s – 14.2 s (local 2.0 – 3.7).
+
         let wipe_x = 120.0 + ease_in_out_cubic(progress(t, 2.0, 1.7)) * 1680.0;
 
-        // Noise tags fade out as the wipe passes them.
+
         let tags = [
             ("mechanical keyboard", 460.0, 260.0_f64),
             ("pc fans", 980.0, 130.0),
@@ -494,7 +494,7 @@ impl Scene for Wipe {
             }
         }
 
-        // Headline + clean dictation card snap in at 14.2 s (local 3.7).
+
         let (h_ty, h_o) = enter(t, 3.7, 0.35, 30.0);
         let (d_ty, d_o) = enter(t, 3.7, 0.3, 24.0);
         let n = (((t - 3.8).max(0.0)) * 35.0).floor() as usize;
@@ -515,7 +515,7 @@ impl Scene for Wipe {
             0.0
         };
 
-        // Scanner bar + pill (visible 12.4 – 14.3).
+
         let bar_o = ease_out_expo(progress(t, 1.9, 0.1)) * (1.0 - ease_out_expo(progress(t, 3.7, 0.1)));
         let pill_x = clamp01(1.0).min(1.0) * (wipe_x - 190.0).clamp(96.0, 1424.0);
 
@@ -529,7 +529,7 @@ impl Scene for Wipe {
             {overlay}
             {tag_svgrs}
 
-            // Left of the bar: clean voice. Right of the bar: raw noise.
+
             <g clip-path="url(#wipe_clean)">
                 <polyline points={wave(y_clean, t)} fill="none" stroke={GREEN} stroke-width="4" stroke-linejoin="round" stroke-linecap="round" />
             </g>
@@ -543,14 +543,14 @@ impl Scene for Wipe {
                 </text>
             </g>
 
-            // Clean dictation card, typed at 35 chars/s.
+
             <g opacity={d_o} transform={Transform::translate(0.0, d_ty)}>
                 <rect x="360" y="680" width="1200" height="140" rx="18" fill={MANTLE} stroke={GREEN} stroke-width="2" />
                 <text x="396" y="758" font-family={MONO} font-size="30" fill={TEXT}>{typed}</text>
                 <rect x={cur_x} y="730" width={cw} height="38" fill={MAUVE} opacity={cur_o} />
             </g>
 
-            // Scanner bar + badge
+
             <g opacity={bar_o}>
                 <line x1={wipe_x} y1="240" x2={wipe_x} y2="620" stroke={MAUVE} stroke-width="3" />
                 <g transform={Transform::translate(pill_x, 210.0)}>
@@ -564,9 +564,9 @@ impl Scene for Wipe {
     }
 }
 
-// ===========================================================================
-// Scene 4 — Monitor + Local-Only Bento (16.5 – 20.0)
-// ===========================================================================
+
+
+
 #[derive(Debug)]
 struct Bento;
 
@@ -586,11 +586,11 @@ impl Scene for Bento {
         let fill_w = (0.5 + 668.0 * slide).min(670.0);
         let thumb_x = 200.0 + 670.0 * slide;
 
-        // Animated dotted signal line (marching toward the Linux box).
+
         let dash = -(t * 40.0) % 16.0;
 
         fframes::svgr!(
-            // ---- Left card: DESKTOP MONITOR
+
             <g opacity={l_o} transform={Transform::translate(0.0, l_ty)}>
                 <rect x="140" y="240" width="790" height="600" rx="24" fill={MANTLE} stroke={BORDER} stroke-width="2" />
                 <rect x="140" y="240" width="790" height="600" rx="24" fill="none" stroke={MAUVE} stroke-width="2" opacity={0.35 * tog} />
@@ -609,7 +609,7 @@ impl Scene for Bento {
                     opacity={ease_out_expo(progress(t, 1.5, 0.3))}>"100%"</text>
             </g>
 
-            // ---- Right card: LOCAL-ONLY
+
             <g opacity={r_o} transform={Transform::translate(0.0, r_ty)}>
                 <rect x="990" y="240" width="790" height="600" rx="24" fill={MANTLE} stroke={BORDER} stroke-width="2" />
                 <text x="1050" y="310" font-family={MONO} font-size="14" fill={SUBTEXT} letter-spacing="2">"LOCAL-ONLY"</text>
@@ -634,9 +634,9 @@ impl Scene for Bento {
     }
 }
 
-// ===========================================================================
-// Scene 5 — Arch / Omarchy Install (20.0 – 23.5)
-// ===========================================================================
+
+
+
 #[derive(Debug)]
 struct Install;
 
@@ -676,7 +676,7 @@ impl Scene for Install {
         let check_draw = 54.0 * (1.0 - ease_out_expo(progress(t, 2.5, 0.2)));
 
         fframes::svgr!(
-            // Terminal window
+
             <rect x="320" y="310" width="1280" height="460" rx="18" fill={MANTLE} stroke={BORDER} stroke-width="2" />
             <rect x="320" y="310" width="1280" height="48" rx="18" fill={CARD} />
             <rect x="320" y="334" width="1280" height="24" fill={CARD} />
@@ -686,21 +686,21 @@ impl Scene for Install {
             <circle cx="416" cy="334" r="7" fill={GREEN} opacity="0.9" />
             <text x="960" y="341" font-family={MONO} font-size="18" fill={OVERLAY} text-anchor="middle">"omarchy — zsh"</text>
 
-            // Command 1
+
             <text x="368" y="424" font-family={MONO} font-size="28" fill={GREEN}>"$"</text>
             <text x={368.0 + 2.0 * cw} y="424" font-family={MONO} font-size="28" fill={TEXT}>
                 {&cmd1[..n1.min(cmd1.len())]}
             </text>
-            // Command 2
+
             <text x="368" y="473" font-family={MONO} font-size="28" fill={GREEN}>"$"</text>
             <text x={368.0 + 2.0 * cw} y="473" font-family={MONO} font-size="28" fill={TEXT}>
                 {&cmd2[..n2.min(cmd2.len())]}
             </text>
 
-            // Block cursor
+
             <rect x={cur_x} y={cur_y} width={cw} height="36" fill={MAUVE} opacity={cur_o} />
 
-            // ✓ result line
+
             <g opacity={check_o}>
                 <path d="M 370 514 l 12 14 l 24 -26" fill="none" stroke={GREEN} stroke-width="5" stroke-linecap="round" stroke-linejoin="round"
                     stroke-dasharray="54" stroke-dashoffset={check_draw} />
@@ -710,9 +710,9 @@ impl Scene for Install {
     }
 }
 
-// ===========================================================================
-// Scene 6 — End Card (23.5 – 26.0)
-// ===========================================================================
+
+
+
 #[derive(Debug)]
 struct EndCard;
 
@@ -730,7 +730,7 @@ impl Scene for EndCard {
         let (t3, o3) = enter(t, 0.55, 0.35, 24.0);
 
         fframes::svgr!(
-            // Exact omamic mark, 108 viewBox rendered at 160 px.
+
             <g transform={Transform::translate(960.0, 400.0)}>
                 <g transform={Transform::scale(icon_s)}>
                     <g transform={Transform::translate(-54.0, -54.0)}>
@@ -759,11 +759,11 @@ impl Scene for EndCard {
     }
 }
 
-// ===========================================================================
-// Video
-// ===========================================================================
 
-/// Which optional `assets/` files were found at startup.
+
+
+
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Assets {
     pub fail_clip: bool,
@@ -802,12 +802,12 @@ impl Video for OmamicLaunchVideo<'_> {
     const HEIGHT: usize = HEIGHT;
 
     fn duration(&self) -> Duration<'_> {
-        Duration::Auto // 5.5 + 5.0 + 6.0 + 3.5 + 3.5 + 2.5 = 26.0 s
+        Duration::Auto
     }
 
     fn audio(&self) -> AudioMap<'_> {
-        // Voiceover (OmniVoice voice design) + synthesized UI SFX. Optional
-        // raw-vs-filtered A/B mics replace the Scene 3 narration when present.
+
+
         let mut tracks = vec![
             AudioTrack::new("vo1.wav", Second(0.4)..Second(2.49)).gain_db(4.0),
             AudioTrack::new("vo2.wav", Second(2.5)..Second(4.58)).gain_db(4.0),
@@ -831,7 +831,7 @@ impl Video for OmamicLaunchVideo<'_> {
             tracks.push(AudioTrack::new("vo5.wav", Second(14.35)..Second(16.47)).gain_db(4.0));
         }
         tracks.extend([
-            // Light 120 BPM bed (matches the beat grid), ducked under the VO.
+
             AudioTrack::new("beat.wav", Second(0.0)..Eof)
                 .gain_db(-13.0)
                 .duck_under_voice(),
@@ -871,11 +871,11 @@ impl Video for OmamicLaunchVideo<'_> {
     }
 }
 
-// ============================================================================
-// Poster GIF — 3 s loop matching poster-0.7.0.png (static poster, animated).
-// One idea: the waveform cleans up left-to-right as a sweep front passes,
-// phone on the left, laptop revealed once the signal arrives clean.
-// ============================================================================
+
+
+
+
+
 const POSTER_BG: &str = "#0D1016";
 const POSTER_CYAN: &str = "#3CD2FF";
 const POSTER_TITLE: &str = "#F5F8FF";
@@ -942,7 +942,7 @@ impl Scene for PosterWave {
     }
 }
 
-/// 3-second loopable poster animation for social posts (see `poster-gif` bin).
+
 pub struct PosterGifVideo {
     poster: PosterWave,
 }

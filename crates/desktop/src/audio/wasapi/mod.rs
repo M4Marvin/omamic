@@ -120,19 +120,10 @@ impl Drop for Com {
     }
 }
 
-/// Identifies VB-CABLE by the driver service of the adapter its endpoint
-/// hangs off, never by an endpoint name people can rename in Sound settings
-/// or a driver that decorates its own interface registration (VB-CABLE
-/// prefixes deduped installs: "2- VB-Audio Virtual Cable"). Every endpoint
-/// lives under a `SWD\MMDEVAPI\` device node whose parent is the adapter
-/// device; the adapter reports its driver service (`VBAudioVACMME` for
-/// VB-CABLE) as a device property.
 fn is_cable(device: &wasapi::Device) -> bool {
     device.get_id().is_ok_and(|id| is_cable_id(&id))
 }
 
-/// Whether an MMDevice endpoint id hangs off the VB-CABLE adapter. The
-/// pairing window reuses this on raw endpoint ids from IMMDevice::GetId.
 pub fn is_cable_id(id: &str) -> bool {
     let mut node_id: Vec<u16> = format!("SWD\\MMDEVAPI\\{id}")
         .encode_utf16()
@@ -195,7 +186,6 @@ fn adapter_service(node: u32) -> Option<String> {
         .into()
 }
 
-/// Returns `true` if a VB-CABLE render endpoint is present and active.
 pub fn vbcable_present() -> bool {
     let com_init = wasapi::initialize_mta().is_ok();
     let found = (|| -> Result<bool> {
@@ -237,9 +227,7 @@ impl MicSink {
         }
         let render = &self.0;
         let frames = render.client.get_available_space_in_frames()? as usize;
-        // A stalled device (VB-CABLE backlog) can report more space than
-        // our period buffers hold: render one bufferful now, the rest on
-        // the next period, instead of killing the virtual mic.
+
         let frames = frames.min(pcm::CAPACITY);
         consumer.render(&mut mono[..frames * 4]);
         for (source, dest) in mono[..frames * 4]
@@ -310,11 +298,11 @@ impl Drop for Render {
     }
 }
 
-/// A WASAPI object on its way from the device thread to the audio thread.
 struct Opened<T>(T);
 // SAFETY: COM objects made in the multithreaded apartment may be called from
 // any thread that joined it, which both threads do, and only the thread that
 // holds the value uses it.
+
 unsafe impl<T> Send for Opened<T> {}
 
 pub enum DeviceWork {
@@ -367,7 +355,6 @@ impl CommandSender {
     }
 }
 
-/// What is left for the audio thread once the slow COM work is done.
 enum Ready {
     CaptureOpened {
         generation: u64,
@@ -426,7 +413,6 @@ fn serve_devices(
         };
         match received {
             DeviceWork::Closed => {
-                // Drop the notification registration before the Com guard deinitializes.
                 drop(registration.take());
                 break;
             }
@@ -871,7 +857,22 @@ fn serve(
                                 }
                                 continue;
                             };
-                            let new_capture = *new_capture;
+                            let mut new_capture = *new_capture;
+                            if listening && let Err(error) = new_capture.set_active(true) {
+                                warning!("could not activate WASAPI capture route: {error}");
+                                drop(new_capture);
+                                route_state.abort_route();
+                                let _ = reply.send(None);
+                                if let Some(follow_generation) =
+                                    route_state.maybe_begin_follow(false)
+                                {
+                                    let _ = device_notify.send(DeviceWork::OpenCapture {
+                                        generation: follow_generation,
+                                        route: current_route.clone(),
+                                    });
+                                }
+                                continue;
+                            }
                             let (producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
                             let new_fault = Arc::new(AtomicBool::new(false));
                             let (resolved_tx, output) =
@@ -896,7 +897,6 @@ fn serve(
                             }
                             capture_producer = Some(producer);
                             fault = new_fault;
-                            listening = false;
                             resolved = resolved_tx;
                             capture = Some(new_capture);
                             current_route = new_route;

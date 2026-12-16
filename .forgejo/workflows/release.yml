@@ -1,5 +1,3 @@
-# Release runs on this machine's Forgejo runner (label: beast, host mode).
-# Linux and Android are built here; the Windows installer needs a Windows host.
 name: release
 on:
   push:

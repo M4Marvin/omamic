@@ -1,10 +1,3 @@
-//! Serialized owner of the Oboe device and the real-time media pump.
-//!
-//! One actor task owns `Option<Audio>`; every open, close, gain change and
-//! receiver swap executes inside this task (opens and closes on blocking
-//! threads), so the Tokio control loop in `engine` never blocks on audio
-//! hardware and audio operations never race each other.
-
 use crate::audio::{Audio, AudioInfo, Captured, ListeningStats};
 use omamic_core::media::codec::Encoder;
 use omamic_core::media::receiver::Receiver;

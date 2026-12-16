@@ -14,8 +14,6 @@ pub const FRAME: usize = omamic_state::wire::FRAME;
 pub const APPROVAL_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(omamic_state::wire::APPROVAL_WINDOW_MS);
 
-/// The mDNS host name a computer answers to. `id` is its certificate
-/// fingerprint in hex; `None` when it is too short to be one.
 pub fn mdns_host(id: &str) -> Option<String> {
     Some(format!("omamic-{}.local", id.get(..16)?))
 }
@@ -24,8 +22,7 @@ pub mod close {
     use quinn::VarInt;
 
     pub const ENDED: VarInt = VarInt::from_u32(0);
-    /// QUIC's transport error for the TLS alert no_application_protocol: the
-    /// peer speaks another protocol version.
+
     pub const NO_COMMON_PROTOCOL: u64 = 0x178;
 }
 
@@ -46,7 +43,7 @@ impl Stream {
             Self::Playback => 2,
         }
     }
-    /// Opus bitrate ceiling, in bits per second.
+
     pub fn max_bitrate(self) -> i32 {
         match self {
             Self::Mic => 80_000,

@@ -1,6 +1,3 @@
-# Maintainer: omamic contributors
-# AUR package built from the GitHub release tarball. After bumping pkgver,
-# run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
 pkgname=omamic-bin
 pkgver=0.7.0
 pkgrel=1

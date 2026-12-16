@@ -42,8 +42,7 @@ pub fn select(route: &Route) -> Result<Device> {
     if device.get_direction() != Direction::Render {
         return Err("the chosen device is not an output".into());
     }
-    // Whatever picked this device (a saved route, Windows' default, a
-    // person), mirroring VB-CABLE would feed the phone back into itself.
+
     if super::is_cable(&device) {
         return Err("cannot mirror VB-CABLE output (would create an audio feedback loop)".into());
     }
@@ -119,8 +118,7 @@ impl Capture {
             }
             let mut pointer = std::ptr::null_mut();
             let (mut frames, mut flags) = (0u32, 0u32);
-            // Do not use wasapi 0.26's slice helper here: a SILENT buffer is
-            // allowed to have a null data pointer. Copy only non-silent PCM.
+
             // SAFETY: the out pointers are valid locals; the returned buffer
             // stays ours until ReleaseBuffer below.
             unsafe {

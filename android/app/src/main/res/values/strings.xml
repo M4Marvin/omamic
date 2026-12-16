@@ -3,7 +3,6 @@
     <string name="app_name" translatable="false">omamic</string>
     <string name="app_short_name" translatable="false">omamic</string>
 
-    <!-- Screens and common actions -->
     <string name="screen_computers">Computers</string>
     <string name="screen_settings">Settings</string>
     <string name="action_done">Done</string>
@@ -32,7 +31,6 @@
     <string name="action_open_settings">Open Settings</string>
     <string name="unavailable">Unavailable</string>
 
-    <!-- Home and computers -->
     <string name="home_add_title">Add your computer</string>
     <string name="home_add_body">Install omamic on your computer and connect both devices to the same network. Then pick your computer below.</string>
     <string name="computers_yours">Your computers</string>
@@ -60,7 +58,6 @@
     <string name="hint_connects_by_itself">omamic connects on its own when %1$s is on.</string>
     <string name="computers_add">Add computer</string>
 
-    <!-- Pairing -->
     <string name="nearby">Nearby</string>
     <string name="nearby_looking">Looking for computers running omamic…</string>
     <string name="nearby_none">No computers found. Tap Refresh to look again.</string>
@@ -84,17 +81,14 @@
     <string name="computer_forget_failed">Could not forget the computer: %1$s</string>
     <string name="computer_select_failed">Could not switch computers: %1$s</string>
 
-    <!-- Trusted mode -->
     <string name="pairing_header">Pairing</string>
     <string name="trusted_mode">Auto-pair on this network</string>
     <string name="trusted_mode_description">Skip desktop approval on trusted Wi-Fi</string>
 
-    <!-- Onboarding -->
     <string name="onboarding_title">Connect to your computer</string>
     <string name="onboarding_body">omamic uses your local Wi-Fi to find nearby computers and stream audio with low latency.</string>
     <string name="onboarding_allow">Allow local network</string>
 
-    <!-- Microphone and listening -->
     <string name="microphone">Microphone</string>
     <string name="microphone_description">Use your phone as a microphone</string>
     <string name="mic_start">Tap to start mic</string>
@@ -123,7 +117,6 @@
     <string name="route_disconnected">%1$s · disconnected</string>
     <string name="output_waiting">Disconnected; omamic waits for it</string>
 
-    <!-- Settings -->
     <string name="settings_input">Input</string>
     <string name="settings_processing">Processing</string>
     <string name="recording_mode">Mic source</string>
@@ -197,7 +190,6 @@
     <string name="diagnostics_copy">Copy report</string>
     <string name="diagnostics_copied">Copied to clipboard</string>
 
-    <!-- Diagnostics -->
     <string name="diagnostics_app">App</string>
     <string name="diagnostics_version">Version</string>
     <string name="diagnostics_android">Android</string>
@@ -236,7 +228,6 @@
     <string name="unit_hertz">%1$d Hz</string>
     <string name="unit_frames">%1$s frames</string>
 
-    <!-- Session notification -->
     <string name="notification_channel">Audio session</string>
     <string name="notification_title">omamic · %1$s</string>
     <string name="notification_text">%1$s · Microphone: %2$s · Listen: %3$s</string>
@@ -250,7 +241,6 @@
     <string name="notification_mute">Mute microphone</string>
     <string name="notification_unmute">Unmute microphone</string>
 
-    <!-- Messages from the phone -->
     <string name="message_service_stopped">omamic stopped. Turn a direction on to start again.</string>
     <string name="message_service_starting">omamic is starting; try again.</string>
     <string name="message_pair_first">Pair a computer first.</string>
@@ -266,7 +256,6 @@
     <string name="address_timed_out">Computer address lookup timed out. Tap Refresh to try again.</string>
     <string name="address_failed">Computer address lookup failed (%1$d). Tap Refresh to try again.</string>
 
-    <!-- Failures reported by the native engine -->
     <string name="failure_cancelled">Stopped</string>
     <string name="failure_connect_timeout">Couldn\'t reach %1$s. Make sure omamic is running on your computer.</string>
     <string name="failure_control_timeout">%1$s stopped responding.</string>

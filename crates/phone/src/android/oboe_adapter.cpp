@@ -23,7 +23,7 @@ struct Events : oboe::AudioStreamErrorCallback, oboe::AudioStreamRoutingCallback
     }
     bool onError(oboe::AudioStream *stream, oboe::Result) override {
         fault(stream->getDirection() == oboe::Direction::Input ? 1 : 2);
-        return true; // owner stops output before closing a nonblocking input
+        return true;
     }
     void onRoutingChanged(oboe::AudioStream *stream, const int32_t *ids, int32_t count) override {
         bool in = stream->getDirection() == oboe::Direction::Input;
@@ -46,7 +46,7 @@ struct omamic : oboe::FullDuplexStream {
         : bridge(b), captureCallback(capture), renderCallback(render) {
         events = std::make_shared<Events>(b, fault, faults);
     }
-    // Like oboe::LatencyTuner: start at two bursts, add one per xrun.
+
     void tuneOutput(oboe::AudioStream *stream) {
         auto xruns = stream->getXRunCount();
         if (!xruns || xruns.value() <= outputXruns)
@@ -81,8 +81,8 @@ struct omamic : oboe::FullDuplexStream {
                                                 int frames) override {
         if (captured > 0)
             captureCallback(bridge, static_cast<const float *>(capture), captured);
-        // Hardware clocks can differ. After upstream's normal read, consume a
-        // bounded remainder so a faster input does not accumulate stale samples.
+
+
         auto available = input->getAvailableFrames();
         if (!available) {
             events->fault(1);
@@ -107,7 +107,7 @@ struct omamic : oboe::FullDuplexStream {
         events->outputId = outId;
         auto make = [&](bool isInput, int id, std::shared_ptr<oboe::AudioStream> &s) {
             oboe::AudioStreamBuilder b;
-            // No API is forced: Oboe uses OpenSL ES where AAudio is missing or broken.
+
             b.setDirection(isInput ? oboe::Direction::Input : oboe::Direction::Output)
                 ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
                 ->setSharingMode(oboe::SharingMode::Exclusive)
@@ -119,9 +119,9 @@ struct omamic : oboe::FullDuplexStream {
                 ->setContentType(oboe::ContentType::Music)
                 ->setErrorCallback(events)
                 ->setRoutingCallback(events);
-            // Open at native hardware rate first. On a non-48k route use Oboe's
-            // explicit native-rate software converter, not Android's slow mixer
-            // rate conversion. The wire/engine clock remains 48k.
+
+
+
             if (!isInput || !playback)
                 b.setDataCallback(this);
             if (isInput && output)
@@ -151,7 +151,7 @@ struct omamic : oboe::FullDuplexStream {
             if (s->getSampleRate() != 48000 || s->getFormat() != oboe::AudioFormat::Float ||
                 s->getChannelCount() != (isInput ? 1 : 2) || (id != 0 && s->getDeviceId() != id))
                 return oboe::Result::ErrorInvalidFormat;
-            // Give stopped callbacks time to finish before the stream closes.
+
             s->setDelayBeforeCloseMillis(10);
             if (!isInput)
                 s->setBufferSizeInFrames(s->getFramesPerBurst() * 2);
@@ -174,8 +174,8 @@ struct omamic : oboe::FullDuplexStream {
         return oboe::Result::OK;
     }
     ~omamic() {
-        // stop() waits for the callback, unlike requestStop(). Never close the
-        // nonblocking input until no output callback can reference it.
+
+
         if (output) {
             output->stop();
             output->close();

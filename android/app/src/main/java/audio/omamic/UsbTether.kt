@@ -17,7 +17,6 @@ internal object UsbTether {
     private val fallbackScreens =
         listOf(Intent(Settings.ACTION_WIRELESS_SETTINGS), Intent(Settings.ACTION_SETTINGS))
 
-    /** Whether the tethering screen itself opened rather than a screen leading to it. */
     fun open(context: Context): Boolean {
         val start = { screen: Intent ->
             try {

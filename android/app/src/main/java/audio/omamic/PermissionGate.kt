@@ -6,15 +6,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import java.util.ArrayDeque
 
-/**
- * The one place effects meet the activity's permission launcher: the core asks, the activity runs
- * the system dialog, the answer goes back as an event.
- */
 object PermissionGate {
-    /** Installed by the activity; launches the system dialog. */
+
     @Volatile var launcher: ((permissions: List<String>) -> Unit)? = null
 
-    /** Installed by the view model. */
     @Volatile var onPermissionOutcome: ((granted: Boolean, localNetwork: Boolean) -> Unit)? = null
     @Volatile var onStartDiscovery: (() -> Unit)? = null
 
@@ -27,7 +22,6 @@ object PermissionGate {
     private var activeRequest: PendingRequest? = null
     private val queue = ArrayDeque<PendingRequest>()
 
-    /** Android 17 asks the person before an app may reach the local network. */
     internal fun needsLocalNetwork(context: Context): Boolean =
         Build.VERSION.SDK_INT >= 37 &&
             context.checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
@@ -97,10 +91,6 @@ object PermissionGate {
         launch?.let { (needed, current) -> current(needed) }
     }
 
-    /**
-     * The onboarding button: runs the system dialog now. A yes starts discovery; a no tells the
-     * core, which says why not on the onboarding screen.
-     */
     fun requestLocalNetwork(context: Context) {
         if (!needsLocalNetwork(context)) {
             onStartDiscovery?.invoke()
@@ -116,7 +106,6 @@ object PermissionGate {
         }
     }
 
-    /** The activity's launcher answer: per-permission results from the system dialog. */
     fun answered(results: Map<String, Boolean>) {
         var done: PendingRequest? = null
         var launch: Pair<List<String>, (List<String>) -> Unit>? = null

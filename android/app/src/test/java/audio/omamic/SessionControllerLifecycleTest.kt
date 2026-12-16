@@ -144,7 +144,6 @@ class SessionControllerLifecycleTest {
             assertEquals(1, engine.starts.size)
             val settingsBefore = controller.view.value.settings
 
-            // Clearing the first screen store triggers SessionViewModel.onCleared().
             firstOwner.viewModelStore.clear()
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(controller.scopeActive)

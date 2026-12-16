@@ -1,11 +1,3 @@
-; Build with Inno Setup 6 after `cargo build --profile dist -p omamic` (MSVC) and
-; `packaging/fetch-model.sh target/model`. CI passes /DAppVersion=X.Y.Z.
-#ifndef AppVersion
-  #define AppVersion "0.7.0"
-#endif
-#ifndef BinDir
-  #define BinDir "..\..\target\dist"
-#endif
 [Setup]
 AppId=omamic
 AppName=omamic

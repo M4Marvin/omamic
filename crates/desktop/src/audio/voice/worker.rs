@@ -153,7 +153,7 @@ pub(super) struct Biquad {
     a: [f64; 2],
     z: [f64; 2],
 }
-// W3C Audio EQ Cookbook designs at 48 kHz, Q = S = 1/sqrt(2).
+
 impl Biquad {
     fn normalized(b: [f64; 3], a: [f64; 3]) -> Self {
         Self {
@@ -439,8 +439,6 @@ impl Pipeline {
     }
 }
 
-/// Send pipeline kept directly on the decode task. It has no thread-affine
-/// Tract state, so non-DFN effects never cross a thread boundary.
 struct InlinePipeline {
     effects: Effects,
     noise: suppression::InlineProcessor,
@@ -777,8 +775,6 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("omamic-voice".into())
             .spawn(move || {
-                // Tract owns thread-local inference state. Build and use it on
-                // this worker rather than asserting Send for upstream objects.
                 let mut voice = match warm_voice(settings, history, previous_level, passthrough) {
                     Ok(voice) => voice,
                     Err(error) => {

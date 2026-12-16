@@ -42,10 +42,6 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.max
 import kotlinx.coroutines.delay
 
-/**
- * The centerpiece: the hero orb is the only primary mic control. Its state is the interface — idle,
- * live (pulsing with the input level), muted, or waiting for a connection it cannot start.
- */
 @Composable
 internal fun MicHero(
     settings: Settings,
@@ -60,13 +56,11 @@ internal fun MicHero(
     val omamic = LocalOmamicColors.current
     val haptics = LocalHapticFeedback.current
     val running = status.running(0)
-    // The mute is a request: it applies while the mic direction is on, even before
-    // its stream runs (the computer may be offline).
+
     val muted = settings.mic && settings.muted
     val live = settings.mic && running && !settings.muted
     val inUse = status.inUse && !running
-    // A refused mic is a question answered, not one still in flight: show
-    // the orb at rest and let the banner explain, instead of "Connecting…".
+
     val refused =
         settings.mic &&
             !running &&
@@ -132,7 +126,7 @@ internal fun MicHero(
             },
         )
         OrbStatusLine(state, waiting, noWifi, running, muted, live, host)
-        // Stop mic: a quiet, out-of-the-way way to end the stream cleanly.
+
         if (settings.mic && takeover == null && available) {
             TextButton(
                 onClick = {
@@ -193,7 +187,6 @@ internal fun MicHero(
         )
 }
 
-/** The word under the orb. Only this composable recomposes as the clock ticks. */
 @Composable
 private fun OrbStatusLine(
     state: OrbState,
@@ -249,7 +242,6 @@ private fun OrbStatusLine(
     }
 }
 
-/** Seconds since the microphone went live, ticking once a second; zero while it is not. */
 @Composable
 private fun rememberElapsed(active: Boolean): State<Long> {
     val seconds = remember { mutableLongStateOf(0L) }
@@ -270,7 +262,6 @@ private fun rememberElapsed(active: Boolean): State<Long> {
 private fun clock(seconds: Long): String =
     String.format(java.util.Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
 
-/** The raw input level, rising at once and falling over half a second, updated every frame. */
 @Composable
 internal fun rememberLiveLevel(read: () -> Float?): State<Float> {
     val shown = remember { mutableFloatStateOf(0f) }
@@ -288,7 +279,6 @@ internal fun rememberLiveLevel(read: () -> Float?): State<Float> {
     return shown
 }
 
-/** What the hero orb is telling the truth about right now. */
 internal enum class OrbState {
     OFF,
     PENDING,
@@ -297,7 +287,6 @@ internal enum class OrbState {
     IN_USE,
 }
 
-/** The 168 dp orb: the single mic control. All motion lives in the draw phase. */
 @Composable
 private fun HeroOrb(
     state: OrbState,
@@ -321,9 +310,7 @@ private fun HeroOrb(
         Canvas(Modifier.size(168.dp)) {
             val r = size.minDimension / 2f
             val center = Offset(r, r)
-            // The live pulse: a mauve ring that grows and fades with the input level,
-            // so audio flowing is something the eye can confirm. Read in the draw
-            // phase only — the composition never learns about the level.
+
             if (state == OrbState.LIVE && level != null) {
                 val lv = level.value
                 if (lv > 0.01f) {
@@ -358,7 +345,7 @@ private fun HeroOrb(
                             else null,
                     ),
             )
-            // The mic glyph, drawn on the icon's own 24 grid: capsule, cradle, stem, base.
+
             val g = r / 24f
             fun u(v: Float) = center.x + (v - 12f) * g
             fun v(y: Float) = center.y + (y - 12f) * g

@@ -28,15 +28,14 @@ const CLIENT_H: i32 = 360;
 const TIMER_REFRESH_ID: usize = 1;
 pub const WM_PAIRING_REFRESH: u32 = WM_APP + 10;
 
-// Catppuccin Mocha COLORREF (0x00BBGGRR)
-const COL_BASE: COLORREF = 0x002E1E1E; // #1E1E2E
-const COL_MANTLE: COLORREF = 0x00251818; // #181825
-const COL_SURFACE0: COLORREF = 0x00443231; // #313244
-const COL_TEXT: COLORREF = 0x00F4D6CD; // #CDD6F4
-const COL_SUBTEXT0: COLORREF = 0x00C8ADA6; // #A6ADC8
-const COL_MAUVE: COLORREF = 0x00F7A6CB; // #CBA6F7
-const COL_GREEN: COLORREF = 0x00A1E3A6; // #A6E3A1
-const COL_PEACH: COLORREF = 0x0087B3FA; // #FAB387
+const COL_BASE: COLORREF = 0x002E1E1E;
+const COL_MANTLE: COLORREF = 0x00251818;
+const COL_SURFACE0: COLORREF = 0x00443231;
+const COL_TEXT: COLORREF = 0x00F4D6CD;
+const COL_SUBTEXT0: COLORREF = 0x00C8ADA6;
+const COL_MAUVE: COLORREF = 0x00F7A6CB;
+const COL_GREEN: COLORREF = 0x00A1E3A6;
+const COL_PEACH: COLORREF = 0x0087B3FA;
 
 static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -44,9 +43,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Destroys the pairing window. Only the tray thread that owns it may call
-/// this, and `WM_DESTROY` on that thread frees every GDI font, the QR token
-/// and the `ACTIVE_HWND` slot.
 pub fn close_if_open() {
     let raw = ACTIVE_HWND.load(Ordering::Acquire);
     if raw != 0 {
@@ -66,8 +62,6 @@ pub fn notify_if_open() {
 pub fn show_or_focus(ui: &Arc<UiState>) {
     let raw = ACTIVE_HWND.load(Ordering::Acquire);
     if raw != 0 {
-        // Re-focus always requests a fresh bound token: never leave a
-        // stale/dead QR on screen.
         ui.set_just_paired_phone(None);
         ui.clear_pairing_uri();
         ui.activate_qr_pairing();
@@ -182,15 +176,13 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
 struct WindowState {
     ui: Arc<UiState>,
     default_mic_set: bool,
-    /// PnP and COM are far too slow for a 20 Hz timer, so readiness is cached
-    /// and refreshed on demand or every few seconds.
+
     readiness: Readiness,
     last_readiness_at: Instant,
     fonts: WindowFonts,
     animating: bool,
 }
 
-/// The four GDI fonts a paint needs, created once for the window's lifetime.
 struct WindowFonts {
     regular: HFONT,
     bold: HFONT,
@@ -216,7 +208,6 @@ impl Drop for WindowFonts {
     }
 }
 
-/// Re-reads readiness only when it can have changed and nobody told us.
 fn refresh_readiness(state: &mut WindowState) {
     if state.last_readiness_at.elapsed() >= Duration::from_secs(3) {
         state.readiness = readiness();
@@ -224,7 +215,6 @@ fn refresh_readiness(state: &mut WindowState) {
     }
 }
 
-/// The 50 ms timer exists only to animate the live mic meter.
 fn follow_live_meter(hwnd: HWND, state: &mut WindowState) {
     let live = state.ui.just_paired_phone().is_some();
     if live == state.animating {
@@ -440,7 +430,7 @@ fn create_ui_font(height: i32, bold: bool, mono: bool) -> HFONT {
             0,
             0,
             0,
-            5, // CLEARTYPE_QUALITY
+            5,
             0,
             face_w.as_ptr(),
         )
@@ -507,7 +497,6 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
         mono: font_mono,
     } = &state.fonts;
 
-    // 1. Readiness Strip (Top)
     let ready = &state.readiness;
     let mic_pill = RECT {
         left: 20,
@@ -555,7 +544,6 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
     );
 
     if let Some(phone) = state.ui.just_paired_phone() {
-        // 3. Proof-of-Life State
         let title_r = RECT {
             left: 24,
             top: 76,
@@ -638,7 +626,6 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     } else {
-        // 2. QR Pairing State
         let title_r = RECT {
             left: 24,
             top: 56,
@@ -696,8 +683,6 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             // SAFETY: deletes `dark_brush`.
             unsafe { DeleteObject(dark_brush.cast()) };
         } else {
-            // No URI yet, or a URI too long for a QR symbol: say so instead
-            // of leaving an empty card.
             let card = RECT {
                 left: 48,
                 top: 90,
@@ -754,8 +739,6 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
     let _ = HBRUSH::default();
 }
 
-/// Attempts to set the VB-CABLE capture endpoint as the default Windows
-/// microphone, so calling apps pick up what the phone sends without setup.
 fn set_default_omamic_mic() -> bool {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
@@ -769,8 +752,6 @@ fn set_default_omamic_mic() -> bool {
     };
     use windows::core::{GUID, HRESULT, PCWSTR};
 
-    /// Frees the COM apartment this thread initialized, and nothing when COM
-    /// was already initialized by someone else.
     struct ComGuard(bool);
     impl ComGuard {
         fn init() -> Self {
@@ -882,8 +863,7 @@ fn set_default_omamic_mic() -> bool {
         let id_text = unsafe { id.to_string() }.unwrap_or_default();
         // SAFETY: the id buffer belongs to us after GetId.
         unsafe { CoTaskMemFree(Some(id.0 as *const c_void)) };
-        // Name first so people can rename nothing: the devnode service is the
-        // authority, but a localized "CABLE Output" is cheap to trust.
+
         if name.to_ascii_lowercase().contains("cable output")
             || crate::audio::wasapi::is_cable_id(&id_text)
         {

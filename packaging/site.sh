@@ -1,10 +1,10 @@
 #!/bin/sh
-# Usage: packaging/site.sh OUT_DIR [VERSION]
-# VERSION defaults to the latest release.
+
+
 set -eu
 out=$1
 version=${2:-$(gh release view --json tagName --jq .tagName)}
-version=${version#v}
+version=${version
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
 cp -R "$root/site/." "$out"

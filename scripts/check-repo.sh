@@ -1,5 +1,5 @@
 #!/bin/sh
-# Repository invariants that are cheaper to check than to document.
+
 set -eu
 cd "$(dirname "$0")/.."
 

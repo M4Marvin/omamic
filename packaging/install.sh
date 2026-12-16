@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install omamic for the current user on Linux. Needs PipeWire 1.x or PulseAudio, no root.
-#   curl -fsSL https://github.com/M4Marvin/omamic/releases/latest/download/install.sh | sh
+
+
 set -eu
 
 repo=M4Marvin/omamic
@@ -20,7 +20,7 @@ for tool in curl tar sha256sum systemctl; do
 done
 
 tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
-tag=${tag##*/}
+tag=${tag
 case $tag in v*) ;; *) fail "no release found" ;; esac
 name="omamic-${tag#v}-linux-$arch"
 url="https://github.com/$repo/releases/download/$tag"

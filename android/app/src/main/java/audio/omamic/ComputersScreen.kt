@@ -63,7 +63,6 @@ internal fun Computers(
     AddComputer(ui, busy, pair, scan, confirmPair, cancelPair, refresh)
 }
 
-/** The computer this phone uses: its name, the "Using now" tag, and whether it answers. */
 @Composable
 private fun SelectedComputerCard(computer: SavedComputer, ui: UiState) {
     val reachable = ui.nearby.any { it.fingerprint == computer.fingerprint } || ui.selectedOnUsb
@@ -90,7 +89,6 @@ private fun SelectedComputerCard(computer: SavedComputer, ui: UiState) {
     }
 }
 
-/** The small lavender pill that marks the computer in use. */
 @Composable
 private fun UsingNowTag() {
     Surface(
@@ -179,7 +177,6 @@ internal fun AddComputer(
     if (scanDialog) ScanQrDialog(dismiss = { scanDialog = false }, scan = scan)
 }
 
-/** The code moment: the brand bars, the computer's name, and one code to compare. */
 @Composable
 internal fun PairingCard(ui: UiState, confirmPair: () -> Unit, cancelPair: () -> Unit) {
     val computer = ui.pairingName ?: return
@@ -234,7 +231,6 @@ internal fun PairingCard(ui: UiState, confirmPair: () -> Unit, cancelPair: () ->
     }
 }
 
-/** A tappable computer card; a disabled one is visually retired: dimmed, no affordance. */
 @Composable
 private fun ChoiceCard(name: String, state: String, enabled: Boolean, action: () -> Unit) {
     Surface(
@@ -293,7 +289,6 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (Computer) -> Unit) {
                     label = { Text(stringResource(R.string.ip_address)) },
                     placeholder = { Text("192.168.1.10") },
                     singleLine = true,
-                    // The address is machine data; it speaks mono.
                     textStyle = TextStyle(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -402,7 +397,6 @@ private fun ScanQrDialog(dismiss: () -> Unit, scan: (String, Boolean) -> Unit) {
             TextButton(
                 onClick = {
                     parsed?.let {
-                        // Pasted text is a link, not a camera scan: no trust.
                         scan(rawUri.trim(), false)
                         dismiss()
                     }

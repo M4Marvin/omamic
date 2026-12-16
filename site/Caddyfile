@@ -1,4 +1,3 @@
-# Static omamic landing + install guide (self-hosted).
 :80 {
 	root /srv
 	file_server
@@ -9,7 +8,6 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Cache-Control "max-age=300"
 	}
-	# assets are versioned with ?v= in the HTML, so they can cache long
 	@png path *.png
 	header @png Cache-Control "max-age=31536000, immutable"
 

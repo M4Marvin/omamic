@@ -25,10 +25,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/**
- * Pairing trust at the Kotlin boundary: only the in-app camera scanner may use CameraQr, deep links
- * never forward their token, and trusted mode is wired through without leaking any token.
- */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -246,7 +242,7 @@ class PairingTrustTest {
         assertTrue(controller.view.value.trusted)
         controller.handlePairingUri(uri(), fromCamera = false)
         assertEquals(PairTrust.UserTrustedMode, engine.pairs.single().trust)
-        // Pairing from discovery/manual entry also follows the preference.
+
         controller.pair(
             Computer(
                 name = "PC",

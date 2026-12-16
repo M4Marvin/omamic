@@ -23,10 +23,6 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 
-/**
- * The foreground shell: the notification, the wake and wifi locks and the audio-device watch. Every
- * decision comes from the core; the service is only a Main-thread OS actuator.
- */
 class SessionService : Service() {
     private var controllerOverride: SessionController? = null
     private val controller
@@ -34,7 +30,7 @@ class SessionService : Service() {
 
     private lateinit var audio: AudioManager
     private lateinit var wake: PowerManager.WakeLock
-    // Wi-Fi power save delivers incoming audio in ~100 ms beacon bursts.
+
     private lateinit var wifiLocks: List<WifiManager.WifiLock>
     private var foreground = false
     private var destroying = false
@@ -88,7 +84,7 @@ class SessionService : Service() {
                                 "omamic:low-latency",
                             )
                         )
-                    // No-op from Android 14; covers older releases and background use.
+
                     if (Build.VERSION.SDK_INT < 34)
                         @Suppress("DEPRECATION")
                         add(
@@ -158,8 +154,7 @@ class SessionService : Service() {
             }
             MUTE -> controller.onServiceMute()
             STOP -> {
-                // The controller runs on a process scope, so this works even
-                // after the Activity was swiped away.
+
                 controller.stop()
             }
         }
@@ -197,7 +192,6 @@ class SessionService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         else 0) or (if (s.playback) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
 
-    /** Brings the service to the foreground with the settings' types. */
     fun promote(s: Settings): Boolean {
         val types = if (Build.VERSION.SDK_INT >= 29) serviceTypes(s) else 0
         val microphone =
@@ -213,7 +207,7 @@ class SessionService : Service() {
                 if (s.playback) R.string.diagnostics_on else R.string.diagnostics_off,
             )
         return try {
-            // Android 14+ checks microphone while-in-use permissions here.
+
             if (Build.VERSION.SDK_INT >= 29 && types != 0) startForeground(NOTIFICATION, n, types)
             else startForeground(NOTIFICATION, n)
             lastNotification = n
@@ -225,10 +219,6 @@ class SessionService : Service() {
         }
     }
 
-    /**
-     * Re-posts the existing session notification so a rejected second START still satisfies the
-     * contract.
-     */
     private fun satisfyExistingForegroundContract() {
         val n =
             lastNotification
@@ -245,11 +235,6 @@ class SessionService : Service() {
             .onFailure { Log.w(TAG, "existing foreground contract re-post failed", it) }
     }
 
-    /**
-     * startForegroundService set fgRequired: a fresh START that cannot promote still has to satisfy
-     * the contract with a permission-safe notification. Only a satisfied contract may tear the
-     * service down.
-     */
     private fun satisfyFreshStartContractSafely() {
         val n =
             notification(
@@ -281,7 +266,6 @@ class SessionService : Service() {
         teardownForeground()
     }
 
-    /** Main-thread synchronous teardown: no delayed Runnables, no stuck Idle notification. */
     internal fun teardownForeground() {
         releaseLocks()
         if (!destroying) {
@@ -297,7 +281,6 @@ class SessionService : Service() {
     private fun notificationManager(): NotificationManager? =
         getSystemService(NotificationManager::class.java)
 
-    /** Held for exactly as long as audio flows; releaseLocks() ends it. */
     @SuppressLint("WakelockTimeout")
     fun holdLocks() {
         if (!wake.isHeld) wake.acquire()
@@ -309,14 +292,13 @@ class SessionService : Service() {
         if (::wifiLocks.isInitialized) wifiLocks.forEach { if (it.isHeld) it.release() }
     }
 
-    @SuppressLint("ObsoleteSdkInt") // The foss flavor still runs on Android 6.
+    @SuppressLint("ObsoleteSdkInt")
     fun removeForeground() {
         if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
         else @Suppress("DEPRECATION") stopForeground(true)
         foreground = false
     }
 
-    /** Rebuilds the ongoing notification from what the core decided. */
     internal fun notify(
         state: ServiceState,
         microphoneRunning: Boolean,
@@ -333,7 +315,7 @@ class SessionService : Service() {
                 microphoneRunning -> R.string.diagnostics_on
                 else -> R.string.diagnostics_off
             }
-        // The state leads the title; while the mic is wanted muted, Muted is the state.
+
         val word =
             if (muted && (micWanted || microphoneRunning) && !listeningRunning)
                 getString(R.string.notification_muted)
@@ -378,7 +360,7 @@ class SessionService : Service() {
         val builder =
             if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
             else @Suppress("DEPRECATION") Notification.Builder(this)
-        // The address reads as the machine's voice: monospace.
+
         val body =
             android.text.SpannableString(
                 getString(

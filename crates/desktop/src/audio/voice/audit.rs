@@ -1,4 +1,3 @@
-//! Reproducible offline quality/performance audit. Run in release, serially.
 use super::suppression;
 use super::worker::{Biquad, HIGH_PASS_HZ, Pipeline};
 use omamic_core::protocol::{
@@ -39,7 +38,6 @@ fn score(clean: &[f32], output: &[f32], delay: usize) -> f64 {
     10.0 * (signal.max(1e-20) / error.max(1e-20)).log10()
 }
 
-/// The clean speech of `scenario` and the input the microphone would hear.
 fn signals(original: &[f32], scenario: &str) -> (Vec<f32>, Vec<f32>) {
     let gain = if scenario == "quiet" { 0.1 } else { 1.0 };
     let mut clean = vec![0.0; 48000];
@@ -63,8 +61,6 @@ fn signals(original: &[f32], scenario: &str) -> (Vec<f32>, Vec<f32>) {
     (clean, input)
 }
 
-/// Runs `input` through a pipeline frame by frame. Returns the output and
-/// each frame's processing time in milliseconds, sorted.
 fn process(settings: VoiceSettings, input: &[f32]) -> (Vec<f32>, Vec<f64>) {
     let mut pipeline = Pipeline::try_new(settings).unwrap();
     let mut output = Vec::with_capacity(input.len());

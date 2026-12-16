@@ -8,14 +8,13 @@ import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.net.SocketTimeoutException
 
-/** Look up a paired desktop on the tether interface, which Android NSD may not browse. */
 internal object UsbMdns {
     fun resolve(fingerprint: String, port: Int, interfaces: List<UsbRoutes.Interface>): String? {
         if (!fingerprint.matches(FINGERPRINT) || port !in 1024..65535) return null
         val host = mdnsHost(fingerprint) ?: return null
         val question = query(host)
         for (usb in interfaces) {
-            // An interface that cannot send or receive just has no answer; try the next one.
+
             try {
                 val group = InetAddress.getByName("224.0.0.251")
                 MulticastSocket(null).use { socket ->
@@ -55,9 +54,9 @@ internal object UsbMdns {
         }
         bytes.add(0)
         bytes.add(0)
-        bytes.add(1) // A record
+        bytes.add(1)
         bytes.add(0x80.toByte())
-        bytes.add(1) // request a unicast response to the bound socket
+        bytes.add(1)
         return bytes.toByteArray()
     }
 

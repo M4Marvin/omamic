@@ -114,7 +114,7 @@ class NearbyDiscoveryTest {
             NearbyDiscovery(context, Handler(Looper.getMainLooper())) {
                 callbacks++
                 if (callbacks > 10) throw AssertionError("stop() looped discovery callbacks")
-                // Mirrors a backgrounded controller reacting to every update.
+
                 if (!visible) looping.stop()
             }
         looping.start()
@@ -123,7 +123,7 @@ class NearbyDiscoveryTest {
         drain()
         resolver(service).onServiceResolved(service)
         drain()
-        // One computer update and one empty clear, then stop becomes idempotent.
+
         assertEquals(2, callbacks)
         looping.stop()
         drain()

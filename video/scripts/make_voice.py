@@ -11,7 +11,7 @@ from omnivoice import OmniVoice
 OUT = Path(__file__).resolve().parent.parent / "media"
 INSTRUCT = "male, low pitch, american accent"
 
-# (file, start_second_in_video, text)
+
 LINES = [
     ("vo1.wav", 0.4, "Everyone's talking to their computer now."),
     ("vo2.wav", 2.5, "But your laptop mic is a mess."),

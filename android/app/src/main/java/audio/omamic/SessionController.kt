@@ -57,11 +57,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/**
- * The trust a pairing attempt carries. Only an in-app camera scan may skip the SAS comparison, and
- * only when it carries both a bounded token and a full fingerprint. A deep link never forwards its
- * token; the trusted-mode preference skips the code comparison without forwarding any token either.
- */
 internal fun pairTrust(
     fromCamera: Boolean,
     token: String?,
@@ -75,12 +70,6 @@ internal fun pairTrust(
         else -> PairTrust.RequireUserConfirm
     }
 
-/**
- * The capture source to run. Auto (0) during speaker duplex becomes VOICE_RECOGNITION (6), which
- * engages the platform echo canceller while playback keeps media routing — VoiceCommunication (7)
- * would force call audio. Mic-only or headphones keep Auto so the engine can pick UNPROCESSED when
- * the HAL offers it. An explicit choice always wins.
- */
 internal fun effectiveSource(
     requested: Int,
     mic: Boolean,
@@ -89,22 +78,15 @@ internal fun effectiveSource(
 ): Int =
     if (requested == 0 && mic && playback && !headphones) VOICE_RECOGNITION_SOURCE else requested
 
-/**
- * Reconnect discovery (holds the `omamic-nsd` multicast lock) runs only for a chosen computer, and
- * only while the UI is visible or the engine is actively reconnecting. Backgrounded in any other
- * state it must stop so Wi-Fi multicast filtering is not held idle forever.
- */
 internal fun reconnectDiscoveryWanted(
     visible: Boolean,
     selected: Boolean,
     state: SessionState?,
 ): Boolean = selected && (visible || state == SessionState.RECONNECTING)
 
-/** The Nearby (screens) list scan: foreground only, before a computer is chosen. */
 internal fun screensDiscoveryWanted(visible: Boolean, selected: Boolean): Boolean =
     visible && !selected
 
-/** AudioManager source VOICE_RECOGNITION: AEC without call routing. */
 internal const val VOICE_RECOGNITION_SOURCE = 6
 
 class SessionController
@@ -119,7 +101,6 @@ internal constructor(
         },
 ) {
 
-    /** The phone names itself: the desktop's name here would be a lie. */
     private fun phoneDisplayName(): String {
         val clean = Build.MODEL?.trim().orEmpty().filter { !it.isISOControl() }.take(64)
         return clean.ifEmpty { "Android phone" }
@@ -134,7 +115,6 @@ internal constructor(
     private val _view = MutableStateFlow(UiState())
     internal val view: StateFlow<UiState> = _view.asStateFlow()
 
-    /** One process-wide engine; switching desktops selects inside Rust instead of recreating. */
     private var engine: PhoneEngineInterface? = null
     private var collectorJob: Job? = null
     private var engineInitRunning = false
@@ -543,7 +523,6 @@ internal constructor(
         }
     }
 
-    // Compatibility facade for SessionViewModel callers; the service uses token overloads.
     fun onServiceStarted(settings: Settings) =
         onServiceStarted(pendingStart?.token ?: startToken, settings)
 
@@ -561,7 +540,6 @@ internal constructor(
         }
     }
 
-    /** Wired or wireless headphones change which capture source AEC allows. */
     fun onAudioDevicesChanged() {
         val active = engine ?: return
         val connected = headphonesPresent()
@@ -702,11 +680,6 @@ internal constructor(
         }
     }
 
-    /**
-     * A pairing link: from the in-app camera scanner or from an ACTION_VIEW deep link. Only the
-     * scanner can skip SAS; a link from chat or a browser always shows the 6-digit code (and never
-     * forwards the token).
-     */
     fun handlePairingUri(rawUri: String, fromCamera: Boolean = false) {
         if (!bootstrapComplete || engine == null) {
             pendingPairingUri = rawUri to fromCamera
@@ -727,7 +700,6 @@ internal constructor(
         )
     }
 
-    /** mDNS, manual entry and saved cards confirm the 6-digit code unless trusted mode is on. */
     fun pair(computer: Computer) {
         val trust = pairTrust(false, null, computer.fingerprint, trustedMode)
         val desktopName = computer.name.ifBlank { computer.endpoint }
@@ -902,8 +874,7 @@ internal constructor(
             return
         }
         headphonesConnected = headphonesPresent()
-        // Never start the foreground service with both directions off:
-        // startForegroundService would fail promotion and crash on Android 12+.
+
         if (!next.mic && !next.playback) {
             edit(next)
             applyGains()
@@ -1005,7 +976,6 @@ internal constructor(
     private fun currentSubnets(): List<Subnet> =
         UsbRoutes.subnets().map { Subnet(it.address.toUInt(), it.prefixLength.toUByte()) }
 
-    /** USB tether addresses win over Wi-Fi, so a cable move costs no reconnect. */
     private fun preferred(
         endpoints: List<String>,
         subnets: List<Subnet> = currentSubnets(),
@@ -1046,11 +1016,6 @@ internal constructor(
         }
     }
 
-    /**
-     * Single writer for both discoveries (and their multicast locks). Backgrounded and not
-     * reconnecting: both stop, releasing `omamic-nsd` immediately. While visible, screens discovery
-     * is left alone once a computer is chosen so explicit user scans survive.
-     */
     private fun syncDiscovery() {
         if (!hasLocalNetworkPermission()) {
             screensDiscovery.stop()
@@ -1118,7 +1083,7 @@ internal constructor(
         val subnets = UsbRoutes.subnets()
         val known =
             current.nearby.firstOrNull { it.fingerprint == fingerprint }?.endpoints.orEmpty()
-        // NSD already found a USB address; nothing to ask the tether directly.
+
         if (known.any { endpoint -> subnets.any { it.contains(endpoint) } }) return
         val resolved = UsbMdns.resolve(fingerprint, defaultPort().toInt(), interfaces) ?: return
         withContext(mainDispatcher) { onDiscovered(fingerprint, resolved) }

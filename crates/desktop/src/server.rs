@@ -272,15 +272,6 @@ fn core_voice(voice: omamic_state::types::VoiceSettings) -> omamic_core::protoco
     }
 }
 
-fn state_voice_runtime(runtime: omamic_core::protocol::VoiceRuntime) -> StateVoiceRuntime {
-    match runtime {
-        omamic_core::protocol::VoiceRuntime::Off => StateVoiceRuntime::Off,
-        omamic_core::protocol::VoiceRuntime::Active => StateVoiceRuntime::Active,
-        omamic_core::protocol::VoiceRuntime::Bypassed => StateVoiceRuntime::Bypassed,
-        omamic_core::protocol::VoiceRuntime::Recovering => StateVoiceRuntime::Recovering,
-    }
-}
-
 const CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Network {
@@ -742,12 +733,18 @@ impl RouteInstall {
 /// The live CoordinatorRuntime: owns the idle rig, the active pump,
 /// prepared workers, approval prompts, and the backend command channel.
 /// Every Mutex guard is dropped before any await.
+#[derive(Default)]
+struct WorkerRegistry {
+    session_epoch: u64,
+    in_flight: BTreeSet<OpId>,
+    pending: HashMap<OpId, crate::audio::voice::Worker>,
+}
+
 struct LiveCoordinatorRuntime {
     rig: Arc<Mutex<Option<SessionAudioRig>>>,
     pump: Arc<Mutex<Option<MediaPumpHandle>>>,
     rig_return_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<SessionAudioRig>>>>,
-    pending_workers: Arc<Mutex<HashMap<OpId, crate::audio::voice::Worker>>>,
-    installed_worker: Arc<Mutex<Option<OpId>>>,
+    workers: Arc<Mutex<WorkerRegistry>>,
     gate: Arc<Mutex<ActiveGate>>,
     backend_closed: Arc<AtomicBool>,
     resolved_watch: Arc<Mutex<Option<Resolved>>>,
@@ -770,40 +767,71 @@ struct ActiveRelease {
     force_tx: watch::Sender<bool>,
 }
 
-fn retire_worker_blocking(worker: crate::audio::voice::Worker) {
-    tokio::task::spawn_blocking(move || drop(worker));
+fn retire_worker(worker: crate::audio::voice::Worker) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(worker));
+    } else {
+        drop(worker);
+    }
 }
 
-fn install_worker_on(
+fn pump_cmd_tx(
     pump: &Mutex<Option<MediaPumpHandle>>,
-    pending: &Mutex<HashMap<OpId, crate::audio::voice::Worker>>,
-    installed: &Mutex<Option<OpId>>,
-    op: OpId,
-    worker: crate::audio::voice::Worker,
-) {
-    if lock(pump).is_some() {
-        let pumped = {
-            let slot = lock(pump);
-            match &*slot {
-                Some(handle) => {
-                    let pumped = handle.install_voice_worker(op, Some(Box::new(worker)));
-                    if pumped {
-                        *lock(installed) = Some(op);
-                    }
-                    pumped
-                }
-                None => false,
-            }
-        };
-        if !pumped {
-            warning!("voice worker install for {op:?} failed; worker dropped with the command");
-        }
-        return;
+) -> Option<mpsc::UnboundedSender<MediaPumpCmd>> {
+    lock(pump).as_ref().map(MediaPumpHandle::command_sender)
+}
+
+fn reset_worker_registry(workers: &Mutex<WorkerRegistry>) {
+    let drained: Vec<crate::audio::voice::Worker> = {
+        let mut registry = lock(workers);
+        registry.session_epoch = registry.session_epoch.wrapping_add(1);
+        registry.in_flight.clear();
+        registry.pending.drain().map(|(_, worker)| worker).collect()
+    };
+    for worker in drained {
+        retire_worker(worker);
     }
-    // No pump yet: the worker stays pending and is dropped by retire
-    // instead of leaking a thread.
-    if let Some(old) = lock(pending).insert(op, worker) {
-        retire_worker_blocking(old);
+}
+
+fn complete_worker_build(
+    workers: &Mutex<WorkerRegistry>,
+    tx: &mpsc::UnboundedSender<CoordinatorInput>,
+    build_epoch: u64,
+    op: OpId,
+    result: std::result::Result<crate::audio::voice::Worker, String>,
+) {
+    match result {
+        Ok(worker) => {
+            let retired = {
+                let mut registry = lock(workers);
+                if registry.session_epoch == build_epoch && registry.in_flight.remove(&op) {
+                    registry.pending.insert(op, worker);
+                    None
+                } else {
+                    Some(worker)
+                }
+            };
+            if let Some(worker) = retired {
+                retire_worker(worker);
+                return;
+            }
+            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerReady {
+                op,
+            }));
+        }
+        Err(error) => {
+            let live = {
+                let mut registry = lock(workers);
+                registry.session_epoch == build_epoch && registry.in_flight.remove(&op)
+            };
+            if !live {
+                return;
+            }
+            warning!("voice worker build failed ({error})");
+            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerFailed {
+                op,
+            }));
+        }
     }
 }
 
@@ -820,7 +848,7 @@ struct ReleaseParts {
     control: ActiveControl,
     route_install: RouteInstall,
     last_committed_route: Arc<Mutex<Route>>,
-    installed_worker: Arc<Mutex<Option<OpId>>>,
+    workers: Arc<Mutex<WorkerRegistry>>,
     fatal_tx: watch::Sender<u64>,
     active_release: Arc<Mutex<Option<ActiveRelease>>>,
 }
@@ -841,7 +869,7 @@ impl ReleaseParts {
             control: runtime.active_control(),
             route_install: runtime.route_install(),
             last_committed_route: runtime.last_committed_route.clone(),
-            installed_worker: runtime.installed_worker.clone(),
+            workers: runtime.workers.clone(),
             fatal_tx: runtime.fatal_tx.clone(),
             active_release: runtime.active_release.clone(),
         }
@@ -868,7 +896,7 @@ async fn release_inner(
     release_playback_gen: u64,
     release_route_gen: u64,
 ) {
-    let _ = lock(&parts.installed_worker).take();
+    reset_worker_registry(&parts.workers);
     deactivate_if_gen(&parts.control, release_playback_gen).await;
     let mut rig = None;
     let taken_pump = lock(&parts.pump).take();
@@ -994,6 +1022,10 @@ async fn release_inner(
 }
 
 impl LiveCoordinatorRuntime {
+    fn pump_cmd_tx(&self) -> Option<mpsc::UnboundedSender<MediaPumpCmd>> {
+        pump_cmd_tx(&self.pump)
+    }
+
     fn active_control(&self) -> ActiveControl {
         ActiveControl {
             gate: self.gate.clone(),
@@ -1037,16 +1069,58 @@ impl LiveCoordinatorRuntime {
         lock(&self.resolved_watch).clone()
     }
 
-    fn spawn_worker_build(
+    fn begin_worker_build(&self, op: OpId) -> u64 {
+        let mut registry = lock(&self.workers);
+        registry.in_flight.insert(op);
+        registry.session_epoch
+    }
+
+    fn prepare_voice_worker(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         voice: omamic_state::types::VoiceSettings,
-        install: bool,
     ) {
-        let pump = self.pump.clone();
-        let pending = self.pending_workers.clone();
-        let installed = self.installed_worker.clone();
+        let build_epoch = self.begin_worker_build(op);
+        let snap_rx = self.pump_cmd_tx().and_then(|pump_tx| {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            pump_tx
+                .send(MediaPumpCmd::SnapshotVoiceWarmState { reply: reply_tx })
+                .ok()
+                .map(|()| reply_rx)
+        });
+        let workers = self.workers.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let (history, level) = match snap_rx {
+                Some(rx) => match tokio::time::timeout(Duration::from_millis(150), rx).await {
+                    Ok(Ok(Some(snapshot))) => (snapshot.history, snapshot.level),
+                    _ => (std::collections::VecDeque::new(), None),
+                },
+                None => (std::collections::VecDeque::new(), None),
+            };
+            let core = core_voice(voice);
+            let built = tokio::task::spawn_blocking(move || {
+                crate::audio::voice::Worker::warm(core, history, level)
+            })
+            .await;
+            let result = match built {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            complete_worker_build(&workers, &tx, build_epoch, op, result);
+        });
+    }
+
+    fn spawn_voice_worker(
+        &self,
+        tx: &mpsc::UnboundedSender<CoordinatorInput>,
+        op: OpId,
+        voice: omamic_state::types::VoiceSettings,
+        _epoch: Epoch,
+    ) {
+        let build_epoch = self.begin_worker_build(op);
+        let workers = self.workers.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             let core = core_voice(voice);
@@ -1054,41 +1128,35 @@ impl LiveCoordinatorRuntime {
                 match crate::audio::voice::Worker::try_new(core) {
                     Ok(worker) => Ok(worker),
                     Err(error) => {
-                        warning!(
-                            "voice worker build failed ({error}); falling back to no suppression"
-                        );
-                        let mut fallback = core;
-                        fallback.suppression = omamic_core::protocol::Suppression::None;
-                        crate::audio::voice::Worker::try_new(fallback)
+                        if core.suppression != omamic_core::protocol::Suppression::None {
+                            warning!("voice worker build failed ({error}); starting bypassed");
+                            crate::audio::voice::Worker::bypassed(core)
+                        } else {
+                            Err(error)
+                        }
                     }
                 }
             })
             .await;
-            match built {
-                Ok(Ok(worker)) => {
-                    let runtime_state = state_voice_runtime(worker.runtime());
-                    if install {
-                        install_worker_on(&pump, &pending, &installed, op, worker);
-                    } else {
-                        lock(&pending).insert(op, worker);
-                    }
-                    let _ = tx.send(CoordinatorInput::Desktop(
-                        DesktopEvent::VoiceRuntimeChanged(runtime_state),
-                    ));
-                    let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerReady {
-                        op,
-                    }));
-                }
-                _ => {
-                    let _ = tx.send(CoordinatorInput::Desktop(
-                        DesktopEvent::VoiceRuntimeChanged(StateVoiceRuntime::Bypassed),
-                    ));
-                    let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicWorkerFailed {
-                        op,
-                    }));
-                }
-            }
+            let result = match built {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            complete_worker_build(&workers, &tx, build_epoch, op, result);
         });
+    }
+}
+
+impl Drop for LiveCoordinatorRuntime {
+    fn drop(&mut self) {
+        let drained: Vec<crate::audio::voice::Worker> = {
+            let mut registry = lock(&self.workers);
+            registry.in_flight.clear();
+            registry.pending.drain().map(|(_, worker)| worker).collect()
+        };
+        for worker in drained {
+            retire_worker(worker);
+        }
     }
 }
 
@@ -1098,51 +1166,60 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
         voice: omamic_state::types::VoiceSettings,
-        _epoch: Epoch,
+        epoch: Epoch,
     ) {
         // Install only: DesktopCore starts the mic stream itself via
         // StartMicStream once this worker reports MicWorkerReady.
-        self.spawn_worker_build(tx, op, voice, true);
+        LiveCoordinatorRuntime::spawn_voice_worker(self, tx, op, voice, epoch);
     }
 
     fn start_mic_stream(
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
+        worker_op: OpId,
         epoch: Epoch,
     ) {
-        let control = self.active_control();
-        let my_gen = control.bump_mic_gen();
-        let my_pump_tx = lock(&self.pump)
-            .as_ref()
-            .map(MediaPumpHandle::command_sender);
-        let tx = tx.clone();
-        let Some(my_pump_tx) = my_pump_tx else {
+        let worker = lock(&self.workers).pending.remove(&worker_op);
+        let Some(worker) = worker else {
             let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
                 op,
                 result: Err(Code::Busy),
             }));
             return;
         };
-        tokio::spawn(async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if my_pump_tx
-                .send(MediaPumpCmd::StartMic {
-                    r#gen: my_gen,
-                    epoch,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                if let Some(cleanup_gen) = control.compare_and_bump_mic_gen(my_gen) {
-                    let _ = my_pump_tx.send(MediaPumpCmd::StopMic { r#gen: cleanup_gen });
-                }
-                let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
-                    op,
-                    result: Err(Code::Busy),
-                }));
-                return;
+        let Some(my_pump_tx) = self.pump_cmd_tx() else {
+            retire_worker(worker);
+            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
+                op,
+                result: Err(Code::Busy),
+            }));
+            return;
+        };
+        let control = self.active_control();
+        let my_gen = control.bump_mic_gen();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let tx = tx.clone();
+        // Enqueue synchronously on the coordinator thread so StartMic
+        // stays FIFO with subsequent pump commands.
+        if !MediaPumpHandle::start_mic(
+            &my_pump_tx,
+            my_gen,
+            epoch,
+            worker_op,
+            Box::new(worker),
+            reply_tx,
+        ) {
+            if let Some(cleanup_gen) = control.compare_and_bump_mic_gen(my_gen) {
+                let _ = my_pump_tx.send(MediaPumpCmd::StopMic { r#gen: cleanup_gen });
             }
+            let _ = tx.send(CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted {
+                op,
+                result: Err(Code::Busy),
+            }));
+            return;
+        }
+        tokio::spawn(async move {
             let result = match tokio::time::timeout(Duration::from_secs(4), reply_rx).await {
                 Ok(Ok(Ok(()))) => {
                     if control.current_mic_gen() == my_gen {
@@ -1199,27 +1276,29 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
             ));
             return;
         };
-        tokio::spawn(async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if my_pump_tx
-                .send(MediaPumpCmd::StartPlayback {
-                    r#gen: my_gen,
-                    epoch,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                if let Some(cleanup_gen) = control.compare_and_bump_playback_gen(my_gen) {
-                    let _ = my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
-                }
-                let _ = tx.send(CoordinatorInput::Desktop(
-                    DesktopEvent::PlaybackStreamStarted {
-                        op,
-                        result: Err(Code::Busy),
-                    },
-                ));
-                return;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        // Enqueue synchronously on the coordinator thread so StartPlayback
+        // stays FIFO with subsequent pump commands.
+        if my_pump_tx
+            .send(MediaPumpCmd::StartPlayback {
+                r#gen: my_gen,
+                epoch,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            if let Some(cleanup_gen) = control.compare_and_bump_playback_gen(my_gen) {
+                let _ = my_pump_tx.send(MediaPumpCmd::StopPlayback { r#gen: cleanup_gen });
             }
+            let _ = tx.send(CoordinatorInput::Desktop(
+                DesktopEvent::PlaybackStreamStarted {
+                    op,
+                    result: Err(Code::Busy),
+                },
+            ));
+            return;
+        }
+        tokio::spawn(async move {
             match tokio::time::timeout(Duration::from_secs(4), reply_rx).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(code))) => {
@@ -1338,44 +1417,64 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         op: OpId,
         voice: omamic_state::types::VoiceSettings,
     ) {
-        self.spawn_worker_build(tx, op, voice, false);
+        LiveCoordinatorRuntime::prepare_voice_worker(self, tx, op, voice);
+    }
+
+    fn configure_voice_worker(&self, op: OpId, voice: omamic_state::types::VoiceSettings) {
+        let pump_tx = self.pump_cmd_tx();
+        {
+            let mut registry = lock(&self.workers);
+            if let Some(worker) = registry.pending.get_mut(&op) {
+                let _ = worker.configure(core_voice(voice));
+                return;
+            }
+        }
+        if let Some(pump_tx) = pump_tx {
+            let _ = pump_tx.send(MediaPumpCmd::ConfigureVoiceWorker {
+                op,
+                voice: core_voice(voice),
+            });
+        }
     }
 
     fn retire_voice_worker(&self, op: OpId) {
         // Never stop the mic stream here: DesktopCore owns stream
         // start/stop (StopMicStream arrives separately). Retiring is
         // op-aware so a stale retire cannot touch a newer worker.
-        let is_installed = lock(&self.installed_worker).as_ref() == Some(&op);
-        if is_installed {
-            let _ = lock(&self.installed_worker).take();
-            if let Some(handle) = &*lock(&self.pump) {
-                handle.retire_voice_worker(op);
-            }
-            return;
+        let removed = {
+            let mut registry = lock(&self.workers);
+            registry.in_flight.remove(&op);
+            registry.pending.remove(&op)
+        };
+        if let Some(worker) = removed {
+            retire_worker(worker);
         }
-        if let Some(worker) = lock(&self.pending_workers).remove(&op) {
-            retire_worker_blocking(worker);
+        if let Some(pump_tx) = self.pump_cmd_tx() {
+            let _ = pump_tx.send(MediaPumpCmd::RetireVoiceWorker { op });
         }
     }
 
     fn swap_voice_worker(&self, op: OpId) {
-        if lock(&self.pump).is_none() {
-            warning!("voice worker swap for {op:?} had no active media pump");
+        let worker = lock(&self.workers).pending.remove(&op);
+        let Some(worker) = worker else {
             return;
-        }
-        if let Some(worker) = lock(&self.pending_workers).remove(&op) {
-            let pumped = {
-                let slot = lock(&self.pump);
-                match &*slot {
-                    Some(handle) => handle.install_voice_worker(op, Some(Box::new(worker))),
-                    None => false,
-                }
-            };
-            if pumped {
-                *lock(&self.installed_worker) = Some(op);
-            } else {
-                warning!("voice worker swap install for {op:?} failed");
+        };
+        let Some(pump_tx) = self.pump_cmd_tx() else {
+            retire_worker(worker);
+            return;
+        };
+        if let Err(error) = pump_tx.send(MediaPumpCmd::InstallVoiceWorker {
+            op,
+            worker: Some(Box::new(worker)),
+        }) {
+            if let MediaPumpCmd::InstallVoiceWorker {
+                worker: Some(boxed),
+                ..
+            } = error.0
+            {
+                retire_worker(*boxed);
             }
+            warning!("voice worker swap install for {op:?} failed; retired");
         }
     }
 
@@ -1445,6 +1544,7 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
         session_op: OpId,
         quinn_conn: quinn::Connection,
     ) {
+        reset_worker_registry(&self.workers);
         let control = self.active_control();
         control.bump_generations();
         let _ = control.bump_route_gen();
@@ -1791,8 +1891,7 @@ async fn listen(
         rig: Arc::new(Mutex::new(Some(hardware.rig))),
         pump: Arc::new(Mutex::new(None)),
         rig_return_rx: Arc::new(Mutex::new(None)),
-        pending_workers: Arc::new(Mutex::new(HashMap::new())),
-        installed_worker: Arc::new(Mutex::new(None)),
+        workers: Arc::new(Mutex::new(WorkerRegistry::default())),
         gate: Arc::new(Mutex::new(ActiveGate::default())),
         backend_closed: hardware.backend_closed.clone(),
         resolved_watch: Arc::new(Mutex::new(initial_resolved)),
@@ -2846,8 +2945,7 @@ mod tests {
             rig: Arc::new(Mutex::new(rig)),
             pump: Arc::new(Mutex::new(None)),
             rig_return_rx: Arc::new(Mutex::new(None)),
-            pending_workers: Arc::new(Mutex::new(HashMap::new())),
-            installed_worker: Arc::new(Mutex::new(None)),
+            workers: Arc::new(Mutex::new(WorkerRegistry::default())),
             gate: Arc::new(Mutex::new(ActiveGate::default())),
             backend_closed: Arc::new(AtomicBool::new(false)),
             resolved_watch: Arc::new(Mutex::new(None)),
@@ -3023,11 +3121,8 @@ mod tests {
         let runtime = test_runtime(fake_commands(), None);
         let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
         let op = OpId(7);
-        runtime.start_mic_stream(&tx, op, Epoch::new(1).expect("epoch"));
-        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("mic event in time")
-            .expect("coordinator event");
+        runtime.start_mic_stream(&tx, op, OpId(99), Epoch::new(1).expect("epoch"));
+        let event = rx.try_recv().expect("immediate busy event");
         match event {
             CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted { op: got, result }) => {
                 assert_eq!(got, op);
@@ -3179,112 +3274,35 @@ mod tests {
 
     #[tokio::test]
     async fn stale_retire_voice_worker_does_not_stop_newer_mic_session() {
-        // Real pump over a loopback QUIC pair so stop_mic is observable
-        // through the rig reset flag (StopMic sets it; retire must not).
-        let (desktop_cert, desktop_key) = generated_identity();
-        let (phone_cert, phone_key) = generated_identity();
-        let server_config =
-            transport::server_v3(desktop_cert.clone(), desktop_key).expect("server config");
-        let server_ep =
-            transport::server_endpoint_v3(server_config, "127.0.0.1:0".parse().expect("addr"))
-                .expect("server endpoint");
-        let addr = server_ep.local_addr().expect("server addr");
-        let server_task = tokio::spawn(async move {
-            let incoming = server_ep.accept().await.expect("incoming");
-            tokio::time::timeout(Duration::from_secs(5), incoming)
-                .await
-                .expect("server connect in time")
-                .expect("server connection")
-        });
-        let mut client_ep =
-            client_endpoint_v3("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
-        client_ep.set_default_client_config(
-            client_v3(desktop_cert.clone(), phone_cert, phone_key).expect("client config"),
-        );
-        let client = client_ep
-            .connect(addr, "omamic.local")
-            .expect("connecting")
-            .await
-            .expect("client connection");
-        let server_conn = server_task.await.expect("server task");
-
-        let reset = Arc::new(TestAtomicBool::new(false));
-        let rig = test_rig(reset.clone());
-        let (rig_return_tx, rig_return_rx) = mpsc::unbounded_channel();
-        let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
-        let handle = MediaPumpHandle::spawn(MediaPumpArgs {
-            conn: server_conn,
-            session_op: OpId(1),
-            rig,
-            rig_return: rig_return_tx,
-            ui: UiState::new(true),
-            events: events_tx,
-        });
+        let (commands, _log) = recording_commands(false);
+        let (runtime, mut pump_rx) = runtime_with_fake_pump(commands, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let build_epoch = runtime.begin_worker_build(OpId(5));
         let worker =
             crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
                 .expect("worker");
-        assert!(handle.install_voice_worker(OpId(5), Some(Box::new(worker))));
-        let (reply, _reply_rx) = oneshot::channel();
-        assert!(
-            handle
-                .command_sender()
-                .send(MediaPumpCmd::StartMic {
-                    r#gen: 1,
-                    epoch: Epoch::new(1).expect("epoch"),
-                    reply,
-                })
-                .is_ok()
-        );
-        // StopMic (the bug) would set reset; wait for StartMic's own set,
-        // then clear it so the stale-retire effect is observable.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !reset.load(Ordering::Acquire) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "start_mic never set reset"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        reset.store(false, Ordering::Release);
-        let _client = client;
+        complete_worker_build(&runtime.workers, &tx, build_epoch, OpId(5), Ok(worker));
+        let _ready = rx.try_recv().expect("worker ready event");
 
-        let (commands, _log) = recording_commands(false);
-        let runtime = test_runtime(commands, None);
-        *lock(&runtime.rig_return_rx) = Some(rig_return_rx);
-        *lock(&runtime.installed_worker) = Some(OpId(5));
-        *lock(&runtime.pump) = Some(handle);
-
-        // Stale retire for an older op: must not stop the mic or clear
-        // the newer installed worker.
         runtime.retire_voice_worker(OpId(3));
-        assert_eq!(
-            *lock(&runtime.installed_worker),
-            Some(OpId(5)),
-            "stale retire must not clear the newer installed worker"
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        while tokio::time::Instant::now() < deadline {
-            assert!(
-                !reset.load(Ordering::Acquire),
-                "stale retire must not stop the mic stream"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        match pump_rx.try_recv().expect("stale retire forwarded to pump") {
+            MediaPumpCmd::RetireVoiceWorker { op } => assert_eq!(op, OpId(3)),
+            _ => panic!("expected RetireVoiceWorker op3"),
         }
+        assert!(
+            lock(&runtime.workers).pending.contains_key(&OpId(5)),
+            "stale retire must not remove the newer pending worker"
+        );
 
         runtime.retire_voice_worker(OpId(5));
-        assert_eq!(
-            *lock(&runtime.installed_worker),
-            None,
-            "exact retire clears the installed worker"
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        while tokio::time::Instant::now() < deadline {
-            assert!(
-                !reset.load(Ordering::Acquire),
-                "retire without stop must not set reset"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        match pump_rx.try_recv().expect("exact retire forwarded to pump") {
+            MediaPumpCmd::RetireVoiceWorker { op } => assert_eq!(op, OpId(5)),
+            _ => panic!("expected RetireVoiceWorker op5"),
         }
+        assert!(
+            lock(&runtime.workers).pending.is_empty(),
+            "exact retire must remove pending worker"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -4157,5 +4175,251 @@ mod tests {
             "dropping Network must mark the backend closed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn prepare_voice_worker_fails_honestly_without_fallback_or_runtime_leak() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let workers = Mutex::new(WorkerRegistry::default());
+        let build_epoch = {
+            let mut registry = lock(&workers);
+            registry.in_flight.insert(OpId(7));
+            registry.session_epoch
+        };
+        complete_worker_build(
+            &workers,
+            &tx,
+            build_epoch,
+            OpId(7),
+            Err("DeepFilterNet model not installed".into()),
+        );
+        let event = rx.try_recv().expect("MicWorkerFailed queued");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::MicWorkerFailed { op }) => {
+                assert_eq!(op, OpId(7));
+            }
+            _ => panic!("expected MicWorkerFailed"),
+        }
+        assert!(
+            lock(&workers).pending.is_empty(),
+            "failed prepare must not park a fallback worker"
+        );
+        assert!(
+            lock(&workers).in_flight.is_empty(),
+            "failed prepare must clear in-flight entry"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "failed prepare must not emit VoiceRuntimeChanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_build_emits_nothing_and_leaves_no_tombstones() {
+        let runtime = test_runtime(fake_commands(), None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let build_epoch = runtime.begin_worker_build(OpId(1));
+        runtime.retire_voice_worker(OpId(1));
+        let late =
+            crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
+                .expect("late worker");
+        complete_worker_build(&runtime.workers, &tx, build_epoch, OpId(1), Ok(late));
+        complete_worker_build(
+            &runtime.workers,
+            &tx,
+            build_epoch,
+            OpId(1),
+            Err("late failure".into()),
+        );
+        assert!(
+            lock(&runtime.workers).pending.is_empty(),
+            "cancelled build must not enter pending"
+        );
+        assert!(
+            lock(&runtime.workers).in_flight.is_empty(),
+            "cancelled build must leave no in-flight entry"
+        );
+        assert!(rx.try_recv().is_err(), "cancelled build must emit nothing");
+    }
+
+    #[tokio::test]
+    async fn reset_worker_registry_blocks_in_flight_build_from_entering_new_session() {
+        let runtime = test_runtime(fake_commands(), None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let old_epoch = runtime.begin_worker_build(OpId(1));
+        reset_worker_registry(&runtime.workers);
+        let late =
+            crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
+                .expect("old-session worker");
+        complete_worker_build(&runtime.workers, &tx, old_epoch, OpId(1), Ok(late));
+        assert!(
+            lock(&runtime.workers).pending.is_empty(),
+            "old-session build must not enter new session pending"
+        );
+        assert!(
+            lock(&runtime.workers).in_flight.is_empty(),
+            "reset must clear in-flight builds"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "old-session build must emit nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_swap_and_retire_old_leaves_registry_empty() {
+        let (commands, _log) = recording_commands(false);
+        let (runtime, mut pump_rx) = runtime_with_fake_pump(
+            commands,
+            Some(test_rig(Arc::new(TestAtomicBool::new(false)))),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let settings = omamic_core::protocol::VoiceSettings::default();
+
+        let epoch1 = runtime.begin_worker_build(OpId(1));
+        let worker1 = crate::audio::voice::Worker::try_new(settings).expect("worker1");
+        complete_worker_build(&runtime.workers, &tx, epoch1, OpId(1), Ok(worker1));
+        let _ready1 = rx.try_recv().expect("ready op1");
+        let epoch = Epoch::new(1).expect("epoch");
+        runtime.start_mic_stream(&tx, OpId(10), OpId(1), epoch);
+        let start_cmd = tokio::time::timeout(Duration::from_secs(5), pump_rx.recv())
+            .await
+            .expect("StartMic in time")
+            .expect("pump channel open");
+        match start_cmd {
+            MediaPumpCmd::StartMic {
+                r#gen,
+                worker_op,
+                reply,
+                ..
+            } => {
+                assert_eq!(r#gen, 1);
+                assert_eq!(worker_op, OpId(1));
+                let _ = reply.send(Ok(()));
+            }
+            _ => panic!("expected StartMic"),
+        }
+        let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("MicStreamStarted in time")
+            .expect("coordinator event");
+        match started {
+            CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted { op, result }) => {
+                assert_eq!(op, OpId(10));
+                assert_eq!(result, Ok(()));
+            }
+            _ => panic!("expected MicStreamStarted"),
+        }
+
+        let epoch2 = runtime.begin_worker_build(OpId(2));
+        let worker2 = crate::audio::voice::Worker::try_new(settings).expect("worker2");
+        complete_worker_build(&runtime.workers, &tx, epoch2, OpId(2), Ok(worker2));
+        let _ready2 = rx.try_recv().expect("ready op2");
+        runtime.swap_voice_worker(OpId(2));
+        match pump_rx.try_recv().expect("swap install reaches pump") {
+            MediaPumpCmd::InstallVoiceWorker { op, .. } => assert_eq!(op, OpId(2)),
+            _ => panic!("expected InstallVoiceWorker op2"),
+        }
+        runtime.retire_voice_worker(OpId(1));
+        match pump_rx.try_recv().expect("retire old reaches pump") {
+            MediaPumpCmd::RetireVoiceWorker { op } => assert_eq!(op, OpId(1)),
+            _ => panic!("expected RetireVoiceWorker op1"),
+        }
+        let registry = lock(&runtime.workers);
+        assert!(registry.in_flight.is_empty(), "in-flight must drain");
+        assert!(registry.pending.is_empty(), "pending must drain");
+    }
+
+    #[tokio::test]
+    async fn start_mic_with_closed_pump_retires_worker_and_emits_busy() {
+        let runtime = test_runtime(fake_commands(), None);
+        let (handle, pump_rx) = MediaPumpHandle::test_channel();
+        *lock(&runtime.pump) = Some(handle);
+        drop(pump_rx);
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let epoch = Epoch::new(1).expect("epoch");
+        let build_epoch = runtime.begin_worker_build(OpId(1));
+        let worker =
+            crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
+                .expect("worker");
+        complete_worker_build(&runtime.workers, &tx, build_epoch, OpId(1), Ok(worker));
+        let _ready = rx.try_recv().expect("ready op1");
+        runtime.start_mic_stream(&tx, OpId(10), OpId(1), epoch);
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("MicStreamStarted in time")
+            .expect("coordinator event");
+        match event {
+            CoordinatorInput::Desktop(DesktopEvent::MicStreamStarted { op, result }) => {
+                assert_eq!(op, OpId(10));
+                assert_eq!(result, Err(Code::Busy));
+            }
+            _ => panic!("expected MicStreamStarted Busy"),
+        }
+        assert!(
+            lock(&runtime.workers).pending.is_empty(),
+            "closed pump must retire staged worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_mic_stream_enqueues_synchronously_before_subsequent_configure_and_stop() {
+        let runtime = test_runtime(fake_commands(), None);
+        let (handle, mut pump_rx) = MediaPumpHandle::test_channel();
+        *lock(&runtime.pump) = Some(handle);
+        let op2 = OpId(2);
+        let start_op = OpId(10);
+        lock(&runtime.workers).pending.insert(
+            op2,
+            crate::audio::voice::Worker::try_new(omamic_core::protocol::VoiceSettings::default())
+                .expect("pending worker"),
+        );
+        let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        let epoch = Epoch::new(1).expect("epoch");
+        runtime.start_mic_stream(&events_tx, start_op, op2, epoch);
+        runtime.configure_voice_worker(op2, omamic_state::types::VoiceSettings::default());
+        runtime.stop_mic_stream();
+
+        match pump_rx
+            .try_recv()
+            .expect("StartMic must be queued synchronously")
+        {
+            MediaPumpCmd::StartMic { worker_op, .. } => assert_eq!(worker_op, op2),
+            _ => panic!("expected StartMic first"),
+        }
+        match pump_rx
+            .try_recv()
+            .expect("ConfigureVoiceWorker must be queued synchronously")
+        {
+            MediaPumpCmd::ConfigureVoiceWorker { op, .. } => assert_eq!(op, op2),
+            _ => panic!("expected ConfigureVoiceWorker second"),
+        }
+        match pump_rx
+            .try_recv()
+            .expect("StopMic must be queued synchronously")
+        {
+            MediaPumpCmd::StopMic { .. } => {}
+            _ => panic!("expected StopMic third"),
+        }
+        assert!(pump_rx.try_recv().is_err(), "no extra pump commands");
+    }
+
+    #[tokio::test]
+    async fn prepare_voice_worker_enqueues_snapshot_synchronously_on_coordinator_thread() {
+        let runtime = test_runtime(fake_commands(), None);
+        let (handle, mut pump_rx) = MediaPumpHandle::test_channel();
+        *lock(&runtime.pump) = Some(handle);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel::<CoordinatorInput>();
+        runtime.prepare_voice_worker(
+            &events_tx,
+            OpId(3),
+            omamic_state::types::VoiceSettings::default(),
+        );
+        match pump_rx
+            .try_recv()
+            .expect("SnapshotVoiceWarmState must be queued synchronously")
+        {
+            MediaPumpCmd::SnapshotVoiceWarmState { .. } => {}
+            _ => panic!("expected SnapshotVoiceWarmState"),
+        }
     }
 }

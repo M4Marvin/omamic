@@ -52,6 +52,11 @@ pub enum CoordinatorInput {
         resolved: Option<EndpointText>,
     },
     MicAvailabilityChanged(bool),
+    VoiceRuntimeChanged {
+        session_op: OpId,
+        worker_op: Option<OpId>,
+        runtime: omamic_state::types::VoiceRuntime,
+    },
     PumpFault {
         session_op: OpId,
         fault: crate::media_pump::PumpFault,
@@ -79,6 +84,7 @@ pub trait CoordinatorRuntime: Send + Sync {
         &self,
         tx: &mpsc::UnboundedSender<CoordinatorInput>,
         op: OpId,
+        worker_op: OpId,
         epoch: Epoch,
     );
     /// DesktopCore transitioned the mic out of Running: stop the pump
@@ -103,6 +109,8 @@ pub trait CoordinatorRuntime: Send + Sync {
         op: OpId,
         voice: VoiceSettings,
     );
+    /// Reconfigure the live voice worker in place without swapping it.
+    fn configure_voice_worker(&self, op: OpId, voice: VoiceSettings);
     /// Detach-drop the worker without joining it on this thread.
     fn retire_voice_worker(&self, op: OpId);
     /// Swap the prepared worker into the live mic chain.
@@ -491,6 +499,9 @@ impl State {
                     self.workers.insert(op);
                     self.runtime.prepare_voice_worker(&self.input_tx, op, voice);
                 }
+                DesktopEffect::ConfigureVoiceWorker { op, voice } => {
+                    self.runtime.configure_voice_worker(op, voice);
+                }
                 DesktopEffect::GenerateServerNonce { op } => match self.runtime.generate_nonce() {
                     Ok(nonce) => {
                         let _ = self.input_tx.send(CoordinatorInput::Desktop(
@@ -538,8 +549,13 @@ impl State {
                     self.runtime
                         .release_session_hardware(&self.input_tx, session_op, false);
                 }
-                DesktopEffect::StartMicStream { op, epoch } => {
-                    self.runtime.start_mic_stream(&self.input_tx, op, epoch);
+                DesktopEffect::StartMicStream {
+                    op,
+                    worker_op,
+                    epoch,
+                } => {
+                    self.runtime
+                        .start_mic_stream(&self.input_tx, op, worker_op, epoch);
                 }
                 DesktopEffect::StopMicStream => {
                     self.runtime.stop_mic_stream();
@@ -709,6 +725,17 @@ impl State {
             }
             CoordinatorInput::MicAvailabilityChanged(available) => {
                 self.step(DesktopEvent::MicAvailabilityChanged(available));
+            }
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                self.step(DesktopEvent::VoiceRuntimeChanged {
+                    session_op,
+                    worker_op,
+                    runtime,
+                });
             }
             CoordinatorInput::PumpFault { session_op, fault } => match fault {
                 crate::media_pump::PumpFault::CaptureFault => {
@@ -1115,6 +1142,8 @@ pub(crate) mod test_support {
             });
         }
 
+        fn configure_voice_worker(&self, _op: OpId, _voice: VoiceSettings) {}
+
         fn retire_voice_worker(&self, op: OpId) {
             lock(&self.records).retired.push(op);
         }
@@ -1125,6 +1154,7 @@ pub(crate) mod test_support {
             &self,
             tx: &mpsc::UnboundedSender<CoordinatorInput>,
             op: OpId,
+            _worker_op: OpId,
             epoch: Epoch,
         ) {
             lock(&self.records).mic_starts.push(epoch);

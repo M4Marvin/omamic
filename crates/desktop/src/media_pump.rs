@@ -14,10 +14,10 @@ use crate::ui_state::UiState;
 use omamic_core::media::codec::Encoder;
 use omamic_core::media::receiver::{CHUNK, Receiver};
 use omamic_core::pcm::{self, PcmProducer};
-use omamic_core::protocol::{Config, FRAME, MAX_DATAGRAM, Stream};
+use omamic_core::protocol::{Config, FRAME, MAX_DATAGRAM, Stream, VoiceSettings};
 use omamic_core::transport::MediaSender;
 use omamic_core::wake::{Wake, WakeListener};
-use omamic_state::types::{Code, Epoch, OpId};
+use omamic_state::types::{Code, Epoch, OpId, VoiceRuntime as StateVoiceRuntime};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +40,10 @@ fn retire_worker_blocking(worker: Option<Worker>) {
             Err(_) => drop(worker),
         }
     }
+}
+
+fn retire_worker(worker: Worker) {
+    retire_worker_blocking(Some(worker));
 }
 
 /// Pushes one decoded mic slice to the virtual microphone ring, zeroing
@@ -76,10 +80,26 @@ pub struct SessionAudioRig {
     pub capture: Option<CaptureRoute>,
 }
 
+pub struct VoiceWarmSnapshot {
+    pub history: std::collections::VecDeque<[f32; FRAME]>,
+    pub level: Option<(f32, f32)>,
+}
+
+fn state_voice_runtime(runtime: omamic_core::protocol::VoiceRuntime) -> StateVoiceRuntime {
+    match runtime {
+        omamic_core::protocol::VoiceRuntime::Off => StateVoiceRuntime::Off,
+        omamic_core::protocol::VoiceRuntime::Active => StateVoiceRuntime::Active,
+        omamic_core::protocol::VoiceRuntime::Bypassed => StateVoiceRuntime::Bypassed,
+        omamic_core::protocol::VoiceRuntime::Recovering => StateVoiceRuntime::Recovering,
+    }
+}
+
 pub enum MediaPumpCmd {
     StartMic {
         r#gen: u64,
         epoch: Epoch,
+        worker_op: OpId,
+        worker: Box<Worker>,
         reply: oneshot::Sender<Result<(), Code>>,
     },
     StopMic {
@@ -97,8 +117,15 @@ pub enum MediaPumpCmd {
         op: OpId,
         worker: Option<Box<Worker>>,
     },
+    ConfigureVoiceWorker {
+        op: OpId,
+        voice: VoiceSettings,
+    },
     RetireVoiceWorker {
         op: OpId,
+    },
+    SnapshotVoiceWarmState {
+        reply: oneshot::Sender<Option<VoiceWarmSnapshot>>,
     },
     SetCaptureRoute(Option<CaptureRoute>),
     Shutdown {
@@ -127,12 +154,12 @@ pub struct MediaPumpHandle {
 
 impl MediaPumpHandle {
     pub fn spawn(args: MediaPumpArgs) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         // Construct synchronously so the rig-return Drop guard already
         // owns the rig even if the task is aborted before its first poll.
-        let mut pump = Pump::new(args);
+        let mut pump = Pump::new(args, rx);
         let task = tokio::spawn(async move {
-            pump.run(&mut rx).await;
+            pump.run().await;
         });
         Self {
             tx,
@@ -148,25 +175,29 @@ impl MediaPumpHandle {
         self.tx.clone()
     }
 
-    pub fn install_voice_worker(&self, op: OpId, worker: Option<Box<Worker>>) -> bool {
-        match self
-            .tx
-            .send(MediaPumpCmd::InstallVoiceWorker { op, worker })
-        {
+    pub(crate) fn start_mic(
+        tx: &mpsc::UnboundedSender<MediaPumpCmd>,
+        r#gen: u64,
+        epoch: Epoch,
+        worker_op: OpId,
+        worker: Box<Worker>,
+        reply: oneshot::Sender<Result<(), Code>>,
+    ) -> bool {
+        match tx.send(MediaPumpCmd::StartMic {
+            r#gen,
+            epoch,
+            worker_op,
+            worker,
+            reply,
+        }) {
             Ok(()) => true,
             Err(error) => {
-                // The pump task is gone: drop the worker off-thread
-                // instead of joining its thread on this one.
-                if let MediaPumpCmd::InstallVoiceWorker { worker, .. } = error.0 {
-                    retire_worker_blocking(worker.map(|boxed| *boxed));
+                if let MediaPumpCmd::StartMic { worker, .. } = error.0 {
+                    retire_worker(*worker);
                 }
                 false
             }
         }
-    }
-
-    pub fn retire_voice_worker(&self, op: OpId) -> bool {
-        self.send(MediaPumpCmd::RetireVoiceWorker { op })
     }
 
     pub fn set_capture_route(&self, route: Option<CaptureRoute>) -> bool {
@@ -249,10 +280,12 @@ struct Pump {
     rig_return: Option<mpsc::UnboundedSender<SessionAudioRig>>,
     ui: Arc<UiState>,
     events: mpsc::UnboundedSender<CoordinatorInput>,
+    rx: mpsc::UnboundedReceiver<MediaPumpCmd>,
     receiver: Option<Receiver>,
     mic_gen: u64,
     voice: Option<Worker>,
     voice_op: Option<OpId>,
+    last_voice_runtime: (Option<OpId>, StateVoiceRuntime),
     encoder: Option<Encoder>,
     playback_gen: u64,
     capture: Option<CaptureRoute>,
@@ -274,6 +307,17 @@ struct Pump {
 
 impl Drop for Pump {
     fn drop(&mut self) {
+        self.rx.close();
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                MediaPumpCmd::StartMic { worker, .. } => retire_worker(*worker),
+                MediaPumpCmd::InstallVoiceWorker {
+                    worker: Some(worker),
+                    ..
+                } => retire_worker(*worker),
+                _ => {}
+            }
+        }
         if self.armed {
             self.reset.store(true, Ordering::Release);
             retire_worker_blocking(self.voice.take());
@@ -304,7 +348,7 @@ impl Pump {
         })
     }
 
-    fn new(args: MediaPumpArgs) -> Self {
+    fn new(args: MediaPumpArgs, rx: mpsc::UnboundedReceiver<MediaPumpCmd>) -> Self {
         let last_muted = args.ui.is_muted();
         let SessionAudioRig {
             mic,
@@ -323,10 +367,12 @@ impl Pump {
             rig_return: Some(args.rig_return),
             ui: args.ui,
             events: args.events,
+            rx,
             receiver: None,
             mic_gen: 0,
             voice: None,
             voice_op: None,
+            last_voice_runtime: (None, StateVoiceRuntime::Off),
             encoder: None,
             playback_gen: 0,
             capture,
@@ -350,7 +396,31 @@ impl Pump {
         });
     }
 
-    async fn run(&mut self, rx: &mut mpsc::UnboundedReceiver<MediaPumpCmd>) {
+    fn sync_voice_runtime(&mut self) {
+        let (worker_op, current) = match (self.receiver.is_some(), self.voice.as_ref()) {
+            (true, Some(worker)) => (self.voice_op, state_voice_runtime(worker.runtime())),
+            _ => (self.voice_op, StateVoiceRuntime::Off),
+        };
+        if current != self.last_voice_runtime.1
+            || (current != StateVoiceRuntime::Off && worker_op != self.last_voice_runtime.0)
+        {
+            self.last_voice_runtime = (worker_op, current);
+            let _ = self.events.send(CoordinatorInput::VoiceRuntimeChanged {
+                session_op: self.session_op,
+                worker_op,
+                runtime: current,
+            });
+        }
+    }
+
+    fn receiver_lost(&mut self) {
+        self.receiver = None;
+        self.mic_block.clear();
+        self.last_demand_at = None;
+        self.sync_voice_runtime();
+    }
+
+    async fn run(&mut self) {
         let Some(wake) = self.wake.clone() else {
             self.fault(PumpFault::WakeListener);
             return;
@@ -366,7 +436,7 @@ impl Pump {
         loop {
             tokio::select! {
                 biased;
-                cmd = rx.recv() => {
+                cmd = self.rx.recv() => {
                     match cmd {
                         Some(MediaPumpCmd::Shutdown { ack }) => {
                             self.receiver = None;
@@ -400,9 +470,7 @@ impl Pump {
                         Ok(packet) => self.datagram(&packet),
                         Err(error) => {
                             warning!("media datagram read failed: {error}");
-                            self.receiver = None;
-                            self.mic_block.clear();
-                            self.last_demand_at = None;
+                            self.receiver_lost();
                         }
                     }
                 }
@@ -431,13 +499,13 @@ impl Pump {
             MediaPumpCmd::StartMic {
                 r#gen,
                 epoch,
+                worker_op,
+                mut worker,
                 reply,
             } => {
-                if r#gen <= self.mic_gen {
+                if r#gen <= self.mic_gen || reply.is_closed() {
+                    retire_worker(*worker);
                     let _ = reply.send(Err(Code::Busy));
-                    return;
-                }
-                if reply.is_closed() {
                     return;
                 }
                 let config = Config {
@@ -448,32 +516,38 @@ impl Pump {
                     Ok(Ok(new_rx)) => {
                         if reply.is_closed() {
                             drop_off_thread(new_rx);
+                            retire_worker(*worker);
                             return;
                         }
                         if reply.send(Ok(())).is_err() {
                             drop_off_thread(new_rx);
+                            retire_worker(*worker);
                             return;
                         }
-                        // Commit only after the caller accepted ownership.
+                        // Atomic commit only after the caller accepted ownership.
                         self.mic_gen = r#gen;
-                        self.last_demand_at = None;
                         self.mic_block.clear();
-                        if let Some(voice) = &mut self.voice
-                            && let Err(error) = voice.reset()
-                        {
-                            warning!("voice reset on mic start failed: {error}");
+                        self.last_demand_at = None;
+                        if let Some(old_voice) = self.voice.take() {
+                            worker.transition_from(&old_voice);
+                            retire_worker(old_voice);
                         }
-                        if let Some(old) = self.receiver.replace(new_rx) {
-                            drop_off_thread(old);
+                        self.voice = Some(*worker);
+                        self.voice_op = Some(worker_op);
+                        if let Some(old_rx) = self.receiver.replace(new_rx) {
+                            drop_off_thread(old_rx);
                         }
                         self.reset.store(true, Ordering::Release);
+                        self.sync_voice_runtime();
                     }
                     Ok(Err(error)) => {
                         warning!("microphone receiver setup failed: {error}");
+                        retire_worker(*worker);
                         let _ = reply.send(Err(Code::Busy));
                     }
                     Err(error) => {
                         warning!("microphone receiver task failed: {error}");
+                        retire_worker(*worker);
                         let _ = reply.send(Err(Code::Busy));
                     }
                 }
@@ -489,6 +563,7 @@ impl Pump {
                 self.mic_block.clear();
                 self.last_demand_at = None;
                 self.reset.store(true, Ordering::Release);
+                self.sync_voice_runtime();
             }
             MediaPumpCmd::StartPlayback {
                 r#gen,
@@ -561,10 +636,31 @@ impl Pump {
                     // retire the incoming one off-thread, keep current.
                     retire_worker_blocking(worker.map(|boxed| *boxed));
                 } else {
-                    retire_worker_blocking(self.voice.take());
-                    self.voice_op = worker.is_some().then_some(op);
-                    self.voice = worker.map(|boxed| *boxed);
+                    let incoming = worker.map(|boxed| *boxed);
+                    match (self.voice.take(), incoming) {
+                        (Some(old), Some(mut next)) => {
+                            next.transition_from(&old);
+                            retire_worker_blocking(Some(old));
+                            self.voice = Some(next);
+                            self.voice_op = Some(op);
+                        }
+                        (old, new) => {
+                            retire_worker_blocking(old);
+                            self.voice_op = new.is_some().then_some(op);
+                            self.voice = new;
+                        }
+                    }
                 }
+                self.sync_voice_runtime();
+            }
+            MediaPumpCmd::ConfigureVoiceWorker { op, voice } => {
+                if self.voice_op == Some(op)
+                    && let Some(worker) = self.voice.as_mut()
+                    && let Err(error) = worker.configure(voice)
+                {
+                    warning!("live voice configure failed: {error}");
+                }
+                self.sync_voice_runtime();
             }
             MediaPumpCmd::RetireVoiceWorker { op } => {
                 // Op-aware: a stale retire must never touch a newer
@@ -573,6 +669,14 @@ impl Pump {
                     self.voice_op = None;
                     retire_worker_blocking(self.voice.take());
                 }
+                self.sync_voice_runtime();
+            }
+            MediaPumpCmd::SnapshotVoiceWarmState { reply } => {
+                let snapshot = self.voice.as_ref().map(|worker| {
+                    let (history, level) = worker.warm_snapshot();
+                    VoiceWarmSnapshot { history, level }
+                });
+                let _ = reply.send(snapshot);
             }
             MediaPumpCmd::SetCaptureRoute(route) => {
                 self.capture = route;
@@ -617,6 +721,7 @@ impl Pump {
             {
                 warning!("voice reset after receiver reset failed: {error}");
             }
+            self.sync_voice_runtime();
         }
     }
 
@@ -646,6 +751,7 @@ impl Pump {
                 {
                     warning!("voice reset on stale demand failed: {error}");
                 }
+                self.sync_voice_runtime();
             }
             if stale {
                 self.reset.store(true, Ordering::Release);
@@ -708,13 +814,17 @@ impl Pump {
                     // Flush pre-change samples from the virtual mic ring:
                     // the reset flag makes the mic consumer clear its ring.
                     self.reset.store(true, Ordering::Release);
+                    self.sync_voice_runtime();
                     // Never push the pre-reset block: loop back and
                     // re-render fresh post-reset audio instead.
                     continue;
                 }
-                if let Some(voice) = &mut self.voice
-                    && let Err(error) = voice.process(&mut self.mic_block.samples).await
-                {
+                let processed = match &mut self.voice {
+                    Some(voice) => voice.process(&mut self.mic_block.samples).await,
+                    None => Ok(()),
+                };
+                self.sync_voice_runtime();
+                if let Err(error) = processed {
                     warning!("voice processing failed; dropping mic audio ({error})");
                     self.mic_block.clear();
                     return;
@@ -1022,26 +1132,32 @@ mod tests {
         };
         let (rig_return_tx, _rig_return_rx) = mpsc::unbounded_channel();
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        let mut pump = Pump::new(MediaPumpArgs {
-            conn,
-            session_op: OpId(1),
-            rig: SessionAudioRig {
-                mic: mic_producer,
-                demand: demand_rx,
-                wake: Wake::try_new().expect("wake"),
-                reset: reset.clone(),
-                capture: Some(capture),
+        let (_pump_tx, pump_rx) = mpsc::unbounded_channel();
+        let mut pump = Pump::new(
+            MediaPumpArgs {
+                conn,
+                session_op: OpId(1),
+                rig: SessionAudioRig {
+                    mic: mic_producer,
+                    demand: demand_rx,
+                    wake: Wake::try_new().expect("wake"),
+                    reset: reset.clone(),
+                    capture: Some(capture),
+                },
+                rig_return: rig_return_tx,
+                ui: UiState::new(true),
+                events: events_tx,
             },
-            rig_return: rig_return_tx,
-            ui: UiState::new(true),
-            events: events_tx,
-        });
+            pump_rx,
+        );
         let epoch = Epoch::new(1).expect("epoch");
         let (reply, reply_rx) = oneshot::channel();
         drop(reply_rx);
         pump.command(MediaPumpCmd::StartMic {
             r#gen: 1,
             epoch,
+            worker_op: OpId(1),
+            worker: Box::new(Worker::try_new(VoiceSettings::default()).expect("closed worker")),
             reply,
         })
         .await;
@@ -1049,6 +1165,50 @@ mod tests {
         assert!(
             !reset.load(Ordering::Acquire),
             "closed StartMic reply must not set reset"
+        );
+
+        // Establish an existing stream, then verify a closed-reply restart
+        // drops the incoming worker without disturbing receiver/voice/op.
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartMic {
+            r#gen: 1,
+            epoch,
+            worker_op: OpId(1),
+            worker: Box::new(Worker::try_new(VoiceSettings::default()).expect("existing worker")),
+            reply,
+        })
+        .await;
+        assert_eq!(reply_rx.await.expect("start reply"), Ok(()));
+        assert!(pump.receiver.is_some());
+        assert_eq!(pump.voice_op, Some(OpId(1)));
+        let existing_voice = pump.voice.as_ref().map(|worker| worker as *const Worker);
+        reset.store(false, Ordering::Release);
+        let (reply, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        pump.command(MediaPumpCmd::StartMic {
+            r#gen: 2,
+            epoch,
+            worker_op: OpId(2),
+            worker: Box::new(
+                Worker::try_new(VoiceSettings::default()).expect("replacement worker"),
+            ),
+            reply,
+        })
+        .await;
+        assert!(pump.receiver.is_some(), "closed restart must keep receiver");
+        assert_eq!(
+            pump.voice_op,
+            Some(OpId(1)),
+            "closed restart must keep voice_op"
+        );
+        assert_eq!(
+            pump.voice.as_ref().map(|worker| worker as *const Worker),
+            existing_voice,
+            "closed restart must keep existing worker"
+        );
+        assert!(
+            !reset.load(Ordering::Acquire),
+            "closed restart must not set reset"
         );
         let (reply, reply_rx) = oneshot::channel();
         drop(reply_rx);
@@ -1077,25 +1237,75 @@ mod tests {
     }
 
     fn test_pump(conn: quinn::Connection, capture: CaptureRoute) -> Pump {
+        test_pump_with_events(conn, capture).0
+    }
+
+    fn test_pump_with_events(
+        conn: quinn::Connection,
+        capture: CaptureRoute,
+    ) -> (Pump, mpsc::UnboundedReceiver<CoordinatorInput>) {
         let reset = Arc::new(TestAtomicBool::new(false));
         let (mic_producer, _mic_consumer) = pcm::channel();
         let (_demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
         let (rig_return_tx, _rig_return_rx) = mpsc::unbounded_channel();
-        let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        Pump::new(MediaPumpArgs {
-            conn,
-            session_op: OpId(1),
-            rig: SessionAudioRig {
-                mic: mic_producer,
-                demand: demand_rx,
-                wake: Wake::try_new().expect("wake"),
-                reset,
-                capture: Some(capture),
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (_pump_tx, pump_rx) = mpsc::unbounded_channel();
+        (
+            Pump::new(
+                MediaPumpArgs {
+                    conn,
+                    session_op: OpId(1),
+                    rig: SessionAudioRig {
+                        mic: mic_producer,
+                        demand: demand_rx,
+                        wake: Wake::try_new().expect("wake"),
+                        reset,
+                        capture: Some(capture),
+                    },
+                    rig_return: rig_return_tx,
+                    ui: UiState::new(true),
+                    events: events_tx,
+                },
+                pump_rx,
+            ),
+            events_rx,
+        )
+    }
+
+    fn passthrough_voice_settings() -> VoiceSettings {
+        VoiceSettings {
+            suppression: omamic_core::protocol::Suppression::None,
+            voice_chain: omamic_core::protocol::VoiceChainConfig {
+                high_pass: false,
+                voice_gate_expander: false,
+                auto_leveling: false,
             },
-            rig_return: rig_return_tx,
-            ui: UiState::new(true),
-            events: events_tx,
+            ..Default::default()
+        }
+    }
+
+    async fn start_mic_with_epoch(
+        pump: &mut Pump,
+        generation: u64,
+        epoch: Epoch,
+        worker_op: OpId,
+        worker: Worker,
+    ) {
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartMic {
+            r#gen: generation,
+            epoch,
+            worker_op,
+            worker: Box::new(worker),
+            reply,
         })
+        .await;
+        assert_eq!(reply_rx.await.expect("start reply"), Ok(()));
+    }
+
+    async fn start_mic(pump: &mut Pump, generation: u64, worker_op: OpId, worker: Worker) {
+        let epoch = Epoch::new(1).expect("epoch");
+        start_mic_with_epoch(pump, generation, epoch, worker_op, worker).await;
     }
 
     #[tokio::test]
@@ -1135,15 +1345,15 @@ mod tests {
         let (capture, resolved_tx) = test_capture();
         let mut pump = test_pump(conn, capture);
         let epoch = Epoch::new(1).expect("epoch");
-        let (reply, reply_rx) = oneshot::channel();
-        pump.command(MediaPumpCmd::StartMic {
-            r#gen: 1,
-            epoch,
-            reply,
-        })
+        start_mic(
+            &mut pump,
+            1,
+            OpId(1),
+            Worker::try_new(VoiceSettings::default()).expect("mic worker"),
+        )
         .await;
-        assert_eq!(reply_rx.await.expect("mic start reply"), Ok(()));
         assert!(pump.receiver.is_some());
+        assert_eq!(pump.voice_op, Some(OpId(1)));
         assert_eq!(pump.mic_gen, 1);
         pump.reset.store(false, Ordering::Release);
         let (reply, reply_rx) = oneshot::channel();
@@ -1151,6 +1361,8 @@ mod tests {
         pump.command(MediaPumpCmd::StartMic {
             r#gen: 2,
             epoch,
+            worker_op: OpId(2),
+            worker: Box::new(Worker::try_new(VoiceSettings::default()).expect("next worker")),
             reply,
         })
         .await;
@@ -1158,6 +1370,7 @@ mod tests {
             pump.receiver.is_some(),
             "closed mic restart reply must keep the existing receiver"
         );
+        assert_eq!(pump.voice_op, Some(OpId(1)));
         assert_eq!(pump.mic_gen, 1);
         assert!(
             !pump.reset.load(Ordering::Acquire),
@@ -1190,5 +1403,308 @@ mod tests {
         assert_eq!(pump.playback_gen, 1);
         assert_eq!(pump.captured_frames, 7);
         drop(resolved_tx);
+    }
+    #[tokio::test]
+    async fn configure_voice_worker_updates_live_worker_without_replacing_it() {
+        let conn = loopback_conn().await;
+        let (capture, _resolved_tx) = test_capture();
+        let (mut pump, mut events) = test_pump_with_events(conn, capture);
+        let settings = VoiceSettings {
+            suppression: omamic_core::protocol::Suppression::None,
+            voice_chain: omamic_core::protocol::VoiceChainConfig {
+                high_pass: true,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            eq_db: [0, 0, 0],
+            ..Default::default()
+        };
+        let worker = Worker::try_new(settings).expect("worker");
+        start_mic(&mut pump, 1, OpId(1), worker).await;
+        let event = events.try_recv().expect("runtime event queued");
+        match event {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(1)));
+                assert_eq!(runtime, StateVoiceRuntime::Active);
+            }
+            _ => panic!("expected VoiceRuntimeChanged"),
+        }
+        let pointer = pump.voice.as_ref().map(|worker| worker as *const Worker);
+        let sine = |block: usize| -> [f32; FRAME] {
+            std::array::from_fn(|i| {
+                let phase = (block * FRAME + i) as f32 * std::f32::consts::TAU * 1200.0 / 48_000.0;
+                0.05 * phase.sin()
+            })
+        };
+        let rms =
+            |frame: &[f32; FRAME]| (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        let mut baseline_rms = 0.0f32;
+        for block in 0..5 {
+            let mut frame = sine(block);
+            pump.voice
+                .as_mut()
+                .expect("live worker")
+                .process(&mut frame)
+                .await
+                .expect("baseline process");
+            baseline_rms = rms(&frame);
+        }
+        let boosted = VoiceSettings {
+            eq_db: [0, 12, 0],
+            ..settings
+        };
+        pump.command(MediaPumpCmd::ConfigureVoiceWorker {
+            op: OpId(1),
+            voice: boosted,
+        })
+        .await;
+        assert_eq!(
+            pointer,
+            pump.voice.as_ref().map(|worker| worker as *const Worker),
+            "live configure must keep the same worker allocation"
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::SnapshotVoiceWarmState { reply: reply_tx })
+            .await;
+        let snapshot = reply_rx
+            .await
+            .expect("snapshot reply")
+            .expect("live snapshot");
+        assert_eq!(snapshot.history.len(), 5);
+        assert!(snapshot.level.is_some());
+        assert!(
+            matches!(
+                events.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "in-place configure must not emit a spurious runtime change"
+        );
+        let mut boosted_rms = 0.0f32;
+        for block in 5..17 {
+            let mut frame = sine(block);
+            pump.voice
+                .as_mut()
+                .expect("live worker")
+                .process(&mut frame)
+                .await
+                .expect("boosted process");
+            boosted_rms = rms(&frame);
+        }
+        assert!(
+            boosted_rms > baseline_rms * 2.0,
+            "live EQ configure did not take effect: baseline {baseline_rms} boosted {boosted_rms}"
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::SnapshotVoiceWarmState { reply: reply_tx })
+            .await;
+        let snapshot = reply_rx
+            .await
+            .expect("snapshot reply")
+            .expect("live snapshot");
+        assert_eq!(snapshot.history.len(), 17);
+        assert!(snapshot.level.is_some());
+    }
+
+    #[tokio::test]
+    async fn install_voice_worker_calls_transition_from_and_reports_runtime() {
+        let conn = loopback_conn().await;
+        let (capture, _resolved_tx) = test_capture();
+        let (mut pump, mut events) = test_pump_with_events(conn, capture);
+        let settings = passthrough_voice_settings();
+        let mut old = Worker::try_new(settings).expect("old worker");
+        let mut old_frame = [0.5; FRAME];
+        old.process(&mut old_frame).await.expect("old frame");
+        start_mic(&mut pump, 1, OpId(1), old).await;
+        let next = Worker::try_new(settings).expect("next worker");
+        pump.command(MediaPumpCmd::InstallVoiceWorker {
+            op: OpId(2),
+            worker: Some(Box::new(next)),
+        })
+        .await;
+        let mut frame = [0.0; FRAME];
+        pump.voice
+            .as_mut()
+            .expect("swapped worker")
+            .process(&mut frame)
+            .await
+            .expect("swap frame");
+        assert!(
+            frame[0] > 0.4,
+            "swap must crossfade from old last output: first {}",
+            frame[0]
+        );
+        assert_eq!(frame[FRAME - 1], 0.0);
+        let active = VoiceSettings {
+            voice_chain: omamic_core::protocol::VoiceChainConfig {
+                high_pass: true,
+                ..settings.voice_chain
+            },
+            ..settings
+        };
+        let active_worker = Worker::try_new(active).expect("active worker");
+        pump.command(MediaPumpCmd::InstallVoiceWorker {
+            op: OpId(3),
+            worker: Some(Box::new(active_worker)),
+        })
+        .await;
+        let event = events.try_recv().expect("runtime event queued");
+        match event {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(3)));
+                assert_eq!(runtime, StateVoiceRuntime::Active);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Active"),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_bypass_reports_voice_runtime_changed_from_pump() {
+        let conn = loopback_conn().await;
+        let (capture, _resolved_tx) = test_capture();
+        let (mut pump, mut events) = test_pump_with_events(conn, capture);
+        let settings = VoiceSettings {
+            suppression: omamic_core::protocol::Suppression::DeepFilterNet,
+            ..Default::default()
+        };
+        let worker = Worker::bypassed(settings).expect("bypassed worker");
+        start_mic(&mut pump, 1, OpId(1), worker).await;
+        let event = events.try_recv().expect("runtime event queued");
+        match event {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(1)));
+                assert_eq!(runtime, StateVoiceRuntime::Bypassed);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Bypassed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn datagram_read_error_syncs_voice_runtime_off() {
+        let conn = loopback_conn().await;
+        let (capture, _resolved_tx) = test_capture();
+        let (mut pump, mut events) = test_pump_with_events(conn, capture);
+        let settings = VoiceSettings {
+            suppression: omamic_core::protocol::Suppression::None,
+            voice_chain: omamic_core::protocol::VoiceChainConfig {
+                high_pass: true,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..Default::default()
+        };
+        let worker = Worker::try_new(settings).expect("worker");
+        start_mic(&mut pump, 1, OpId(1), worker).await;
+        match events.try_recv().expect("runtime Active event") {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(1)));
+                assert_eq!(runtime, StateVoiceRuntime::Active);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Active"),
+        }
+        pump.receiver_lost();
+        match events.try_recv().expect("runtime Off event") {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(1)));
+                assert_eq!(runtime, StateVoiceRuntime::Off);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Off"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mic_restart_while_running_emits_voice_runtime_on_start_mic_commit() {
+        let conn = loopback_conn().await;
+        let (capture, _resolved_tx) = test_capture();
+        let (mut pump, mut events) = test_pump_with_events(conn, capture);
+        let settings = VoiceSettings {
+            suppression: omamic_core::protocol::Suppression::None,
+            voice_chain: omamic_core::protocol::VoiceChainConfig {
+                high_pass: true,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..Default::default()
+        };
+        let epoch1 = Epoch::new(1).expect("epoch");
+        let epoch2 = Epoch::new(2).expect("epoch");
+        start_mic_with_epoch(
+            &mut pump,
+            1,
+            epoch1,
+            OpId(1),
+            Worker::try_new(settings).expect("worker1"),
+        )
+        .await;
+        match events.try_recv().expect("Active for op1") {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(1)));
+                assert_eq!(runtime, StateVoiceRuntime::Active);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Active op1"),
+        }
+        pump.command(MediaPumpCmd::RetireVoiceWorker { op: OpId(1) })
+            .await;
+        match events.try_recv().expect("Off after retire op1") {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, None);
+                assert_eq!(runtime, StateVoiceRuntime::Off);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Off after retire"),
+        }
+        start_mic_with_epoch(
+            &mut pump,
+            2,
+            epoch2,
+            OpId(2),
+            Worker::try_new(settings).expect("worker2"),
+        )
+        .await;
+        match events.try_recv().expect("Active for op2") {
+            CoordinatorInput::VoiceRuntimeChanged {
+                session_op,
+                worker_op,
+                runtime,
+            } => {
+                assert_eq!(session_op, OpId(1));
+                assert_eq!(worker_op, Some(OpId(2)));
+                assert_eq!(runtime, StateVoiceRuntime::Active);
+            }
+            _ => panic!("expected VoiceRuntimeChanged Active op2"),
+        }
     }
 }

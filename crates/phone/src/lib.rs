@@ -1,9 +1,3 @@
-//! The phone's side of omamic and the API its app calls. UniFFI generates
-//! the app's side of that API on the v3 wire (`omamic/3`).
-//!
-//! The modules are public so a Rust UI can call the same API in process;
-//! the UniFFI surface is unchanged.
-
 #[cfg(target_os = "android")]
 mod android;
 pub mod audio;
@@ -42,7 +36,6 @@ pub fn protocol_version() -> u8 {
     omamic_state::wire::VERSION
 }
 
-/// The port a computer listens on unless it advertises another.
 #[uniffi::export]
 pub fn default_port() -> u16 {
     omamic_state::wire::DEFAULT_PORT
@@ -61,12 +54,9 @@ pub struct PairingTarget {
     pub endpoint: SocketAddr,
     pub fingerprint: String,
     pub name: String,
-    /// Present only in a QR pairing URI; enables token-bound auto-approval.
     pub token: Option<String>,
 }
 
-/// Parses and validates a canonical v3 pairing URI, delegating to the
-/// single source of truth in `omamic_state::pairing_uri`.
 #[uniffi::export]
 pub fn parse_pairing_uri(raw: String) -> Option<PairingTarget> {
     let parsed = omamic_state::pairing_uri::parse(&raw).ok()?;
@@ -80,8 +70,6 @@ pub fn parse_pairing_uri(raw: String) -> Option<PairingTarget> {
     })
 }
 
-/// Whether an address could name a listening computer: a reachable unicast
-/// IPv4 address (port optional, defaulting to the protocol port).
 fn reachable(address: &SocketAddr) -> bool {
     use std::net::IpAddr;
     if address.port() == 0 {
@@ -93,8 +81,6 @@ fn reachable(address: &SocketAddr) -> bool {
     }
 }
 
-/// What a person may type to pair by address: an IPv4 address and,
-/// optionally, a port. `None` until it names a computer that could exist.
 #[uniffi::export]
 pub fn manual_endpoint(input: String) -> Option<SocketAddr> {
     fn number<T: std::str::FromStr>(digits: &str, longest: usize) -> Option<T> {

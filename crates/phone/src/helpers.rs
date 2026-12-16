@@ -1,8 +1,3 @@
-//! Stateless helpers the Android shell uses. They contain no state, no
-//! threads, and no effects. Voice conversions go through
-//! `omamic_state::types`: the state types are the single source of truth
-//! and the UniFFI records in `engine` are only the shell boundary shape.
-
 use crate::engine::{Suppression, SuppressionLevel, VoiceChainConfig, VoiceSettings};
 use omamic_state::types::{
     CustomSuppressionDb, GainDb, Suppression as StateSuppression,
@@ -51,7 +46,6 @@ pub enum VoiceField {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct VoiceDraft {
     pub suppression: Suppression,
-    /// Attenuation ceiling in dB: 9 (Light), 18 (Balanced), 100 (Max), else custom.
     pub level_db: i8,
     pub high_pass: bool,
     pub voice_gate: bool,
@@ -66,8 +60,6 @@ pub struct VoiceRebase {
 }
 
 impl Subnet {
-    /// Network mask, or `None` for a degenerate prefix: `/0` matches
-    /// nothing (fail closed) and `> 32` would underflow the shift.
     fn mask(&self) -> Option<u32> {
         match self.prefix {
             1..=32 => Some(u32::MAX << (32 - self.prefix)),
@@ -134,8 +126,6 @@ pub fn classify_link(subnets: Option<Vec<Subnet>>, endpoint: Option<String>) -> 
     if on_tether { Link::Usb } else { Link::Tethered }
 }
 
-/// The equalizer a client may hand back: always three bands, clamped to the
-/// shelf the core accepts, and never a panic on a short list.
 fn normalize_eq(eq: &[i8]) -> [i8; 3] {
     [
         eq.first().copied().unwrap_or(0).clamp(-12, 12),
@@ -164,7 +154,6 @@ fn state_level(db: i8) -> StateSuppressionLevel {
     }
 }
 
-/// UniFFI record -> state voice settings (clamped to the accepted ranges).
 pub(crate) fn state_voice(settings: &VoiceSettings) -> StateVoiceSettings {
     let eq = normalize_eq(&settings.eq_db);
     StateVoiceSettings {
@@ -183,7 +172,6 @@ pub(crate) fn state_voice(settings: &VoiceSettings) -> StateVoiceSettings {
     }
 }
 
-/// State voice settings -> UniFFI record.
 pub(crate) fn dto_voice(settings: &StateVoiceSettings) -> VoiceSettings {
     VoiceSettings {
         suppression: match settings.suppression {

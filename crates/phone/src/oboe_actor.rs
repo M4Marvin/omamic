@@ -18,14 +18,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// A poisoned lock is stale state, never a reason to abort the process.
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Live readings the engine publishes without owning the device.
 #[derive(Default)]
 pub struct OboeShared {
     pub level: AtomicU32,
@@ -38,7 +36,6 @@ pub struct OboeShared {
     pub audio_opens: AtomicU64,
 }
 
-/// Local Oboe hardware preferences (shell-owned, per app settings).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalAudioPrefs {
     pub input: i32,
@@ -81,7 +78,6 @@ pub enum OboeCmd {
 
 enum Backend {
     Real(Audio),
-    /// Synthetic device used only by host unit tests (no Oboe on host).
     #[cfg(test)]
     Null {
         source: i32,
@@ -151,9 +147,6 @@ impl Backend {
     }
 }
 
-/// Capture-source fallback chain: an explicit source wins; `0` lets the
-/// engine choose raw (`9`) when supported, then voice recognition (`6`),
-/// then the default source (`1`).
 fn capture_sources(prefs: &LocalAudioPrefs) -> Vec<i32> {
     if prefs.source == 0 {
         if prefs.raw_supported {
@@ -175,17 +168,12 @@ fn open_started(
 ) -> Option<Backend> {
     let mut audio = Audio::open(mic, playback, prefs.input, prefs.output, source, silenced).ok()?;
     if audio.start().is_err() {
-        // Dropped here, still inside the blocking open closure.
         return None;
     }
     audio.set_playback_gain(prefs.playback_gain);
     Some(Backend::Real(audio))
 }
 
-/// Opens and starts the device for the wanted directions, falling back
-/// through the capture sources and then to whichever single direction
-/// opens, reporting exactly what opened. Runs on a blocking thread; a
-/// failed start drops the opened device on that same blocking thread.
 fn open_and_start(
     prefs: LocalAudioPrefs,
     want_mic: bool,
@@ -660,7 +648,6 @@ impl Actor {
     }
 }
 
-/// Engine-side handle to the actor: command sender, shared telemetry, join.
 pub struct OboeHandle {
     tx: mpsc::UnboundedSender<OboeCmd>,
     playback: mpsc::Sender<Vec<u8>>,
@@ -740,10 +727,6 @@ impl OboeHandle {
         }
     }
 
-    pub fn silence_immediately(&self) {
-        self.silenced.store(true, Ordering::Release);
-    }
-
     pub fn silence_and_invalidate(&self) {
         self.silenced.store(true, Ordering::Release);
         self.audio_gen.fetch_add(1, Ordering::AcqRel);
@@ -755,10 +738,6 @@ impl OboeHandle {
 
     pub fn send(&self, cmd: OboeCmd) {
         let _ = self.tx.send(cmd);
-    }
-
-    pub fn cmd_sender(&self) -> mpsc::UnboundedSender<OboeCmd> {
-        self.tx.clone()
     }
 
     pub fn playback_sender(&self) -> mpsc::Sender<Vec<u8>> {
@@ -1085,25 +1064,5 @@ mod tests {
             "Open must never clear silenced"
         );
         handle.shutdown().await;
-    }
-
-    #[test]
-    fn silence_immediately_flips_atomic_flag_without_actor_turn() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let (playback, _playback_rx) = mpsc::channel(1);
-        let silenced = Arc::new(AtomicBool::new(false));
-        let handle = OboeHandle {
-            tx,
-            playback,
-            shared: Arc::new(OboeShared::default()),
-            silenced: silenced.clone(),
-            audio_gen: Arc::new(AtomicU64::new(0)),
-            latest_audio_op: Arc::new(AtomicU64::new(0)),
-            join: None,
-        };
-        assert!(!silenced.load(Ordering::Acquire));
-        handle.silence_immediately();
-        assert!(silenced.load(Ordering::Acquire));
-        assert!(handle.silenced.load(Ordering::Acquire));
     }
 }

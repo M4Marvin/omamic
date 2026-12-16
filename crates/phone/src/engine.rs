@@ -1,9 +1,3 @@
-//! Clean-slate phone engine: one process-wide `PhoneEngine` owning a
-//! single-threaded Tokio runtime thread that drives `PhoneCore`, the
-//! serialized `OboeActor`, QUIC v3 connections, and registry persistence.
-//! The engine keeps no protocol or registry state of its own: every
-//! decision is `PhoneCore`'s; this shell only moves bytes and events.
-
 use crate::audio::{AudioInfo, ListeningStats};
 use crate::failure::Failure;
 use crate::helpers::{dto_voice, state_voice};
@@ -137,14 +131,11 @@ impl Default for AudioSettings {
     }
 }
 
-/// Whether `source` is a recording mode the engine accepts; 0 lets it choose.
 #[uniffi::export]
 pub fn is_capture_source(source: i32) -> bool {
     [0, 1, 5, 6, 7, 9, 10].contains(&source)
 }
 
-/// Whether applying `next` opens, closes or restarts the phone's audio.
-/// Muting keeps the open audio and only stops or starts the mic stream.
 #[uniffi::export]
 pub fn changes_audio_path(current: AudioSettings, next: AudioSettings) -> bool {
     current.mic != next.mic
@@ -269,7 +260,6 @@ impl Default for PhoneStateSnapshot {
     }
 }
 
-/// App-provided registry persistence (encrypted at rest by the app).
 #[uniffi::export(callback_interface)]
 pub trait RegistryStorage: Send + Sync {
     fn save(&self, blob: Vec<u8>) -> Result<(), Failure>;
@@ -578,8 +568,6 @@ struct PairDial {
     phone_nonce: [u8; 32],
 }
 
-/// Monotonic incarnation per engine instance; starts at 1 so the version
-/// sequence of every process-wide engine is strictly increasing.
 static NEXT_INCARNATION: AtomicU32 = AtomicU32::new(1);
 
 #[derive(uniffi::Object)]
@@ -621,11 +609,9 @@ impl PhoneEngine {
         storage: Box<dyn RegistryStorage>,
     ) -> Result<Arc<Self>, Failure> {
         let storage: Arc<dyn RegistryStorage> = Arc::from(storage);
-        let loaded = stored_registry.as_deref().and_then(|bytes| {
-            serde_json::from_slice::<PhoneRegistry>(bytes)
-                .ok()
-                .or_else(|| PhoneRegistry::from_v2_json(bytes).ok())
-        });
+        let loaded = stored_registry
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<PhoneRegistry>(bytes).ok());
         let (registry, fresh) = match loaded {
             Some(registry) => (registry, false),
             None => {
@@ -1655,12 +1641,11 @@ mod tests {
     use omamic_state::desktop::{
         DesktopConfig, DesktopCore, DesktopEffect, DesktopEvent, PeerSourceId,
     };
-    use omamic_state::trust::{SavedPeer, TrustStore};
+    use omamic_state::trust::TrustStore;
     use omamic_state::types::{
-        CertDer as StateCertDer, DisplayName as StateDisplayName, EndpointList, EndpointText,
-        Epoch as StateEpoch, MonoMs as StateMonoMs, PairToken as StatePairToken, PersistedSettings,
-        PlatformText, SuppressionList, UnixSecs as StateUnixSecs,
-        VoiceRuntime as StateVoiceRuntime,
+        CertDer as StateCertDer, EndpointList, EndpointText, Epoch as StateEpoch,
+        MonoMs as StateMonoMs, PairToken as StatePairToken, PersistedSettings, PlatformText,
+        SuppressionList, UnixSecs as StateUnixSecs, VoiceRuntime as StateVoiceRuntime,
     };
     use omamic_state::wire::{decode_client, encode_server};
     use std::collections::VecDeque;
@@ -1954,8 +1939,6 @@ mod tests {
                                 let _ = control.write_frame(&framed[4..]).await;
                             }
                             let _ = control.send.finish();
-                            // Keep the connection open: the phone must map the
-                            // clean control-stream EOF to Ended without a close code.
                         }
                         Some(ServerCmd::TruncatedFin) => {
                             let _ = control.send.write_all(&[0u8, 0]).await;
@@ -2424,55 +2407,6 @@ mod tests {
     }
 
     #[test]
-    fn phone_engine_v3_migrates_legacy_v2_registry_and_connects() {
-        let (phone_cert, phone_key) = gen_cert();
-        let (desktop_cert, desktop_key) = gen_cert();
-        let trust = TrustStore::from_persisted(vec![SavedPeer::new(
-            StateCertDer::new(phone_cert.clone()).unwrap(),
-            StateDisplayName::new("TestPhone").unwrap(),
-            StateUnixSecs(1),
-        )])
-        .unwrap();
-        let desktop = start_desktop_with(desktop_cert.clone(), desktop_key, trust);
-        let v2 = serde_json::json!({
-            "registry_version": 1,
-            "certificate": phone_cert,
-            "private_key": phone_key,
-            "desktop": desktop_cert,
-            "endpoint": desktop.addr.to_string(),
-            "known_desktops": [{
-                "name": "TestPC",
-                "certificate": desktop_cert,
-                "endpoint": desktop.addr.to_string(),
-            }],
-        });
-        let storage = MemStorage::default();
-        let engine = PhoneEngine::new(
-            Some(serde_json::to_vec(&v2).unwrap()),
-            Box::new(storage.clone()),
-        )
-        .unwrap();
-        wait_until(
-            &engine,
-            |s| s.selected.as_deref() == Some(desktop.fp_hex.as_str()),
-            "migrated desktop selected",
-        );
-        engine.connect();
-        wait_until(
-            &engine,
-            |s| {
-                matches!(
-                    &s.connection,
-                    ConnectionView::Connected { fingerprint, .. }
-                        if fingerprint == &desktop.fp_hex
-                )
-            },
-            "migrated desktop connected over v3",
-        );
-        shutdown_bounded(&engine);
-    }
-
-    #[test]
     fn phone_engine_v3_cancel_pair_aborts_cleanly_without_disturbing_live_session() {
         let desktop_a = start_desktop(TrustStore::new());
         let desktop_b = start_desktop(TrustStore::new());
@@ -2534,7 +2468,6 @@ mod tests {
 
     #[test]
     fn phone_engine_v3_revoked_and_moved_close_codes_handled_cleanly() {
-        // Revoked: the desktop forgets the phone mid-session.
         let desktop = start_desktop(TrustStore::new());
         let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         desktop.set_qr(token);
@@ -2575,7 +2508,6 @@ mod tests {
         );
         shutdown_bounded(&engine);
 
-        // Moved: a second phone takes over the lease.
         let desktop2 = start_desktop(TrustStore::new());
         let token1 = "11111111111111111111111111111111";
         desktop2.set_qr(token1);

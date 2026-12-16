@@ -1,5 +1,3 @@
-//! What went wrong, as data. The app chooses and translates the words.
-
 use omamic_state::types::{Code as StateCode, Failure as StateFailure, Stream};
 use omamic_state::wire::PairFinalOutcome;
 use std::error::Error;

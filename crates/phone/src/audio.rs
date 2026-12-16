@@ -14,8 +14,6 @@ use std::{
 
 const BLOCK: usize = 2048;
 const PACKETS: usize = 32;
-/// How much microphone audio may wait for the engine before a callback drops
-/// its block. Sized in time, not callbacks: bursts range from 1 to 40 ms.
 const CAPTURE_MS: usize = 200;
 const CAPTURE_SAMPLES: usize = CAPTURE_MS * omamic_core::pcm::RATE as usize / 1000;
 
@@ -24,16 +22,13 @@ pub struct Captured {
     pub samples: [f32; BLOCK],
     pub len: usize,
     pub at: Instant,
-    /// Audio was dropped just before this block.
     pub gap: bool,
 }
-/// One capture callback's samples in the sample ring.
 struct Block {
     len: usize,
     at: Instant,
     gap: bool,
 }
-/// Owned by the capture callback.
 struct Capture {
     samples: Producer<f32>,
     blocks: Producer<Block>,
@@ -74,9 +69,6 @@ impl GainLimiter {
     }
 }
 
-/// Owned by the render callback. The engine hands receivers and packets over
-/// through rings and gets replaced receivers back, so nothing is allocated or
-/// freed on the realtime thread.
 struct Render {
     packets: Consumer<Packet>,
     installs: Consumer<Option<Box<Receiver>>>,
@@ -186,8 +178,6 @@ pub struct AudioInfo {
     pub output_buffer: i32,
     pub input_xruns: i32,
     pub output_xruns: i32,
-    /// Bit 0 is set once the input failed or moved to another device, bit 1
-    /// for the output.
     pub error: i32,
     pub source: i32,
 }
@@ -200,7 +190,6 @@ pub struct ListeningStats {
 }
 
 pub struct Audio {
-    // Dropped first: closing the device joins the callbacks that use `bridge`.
     device: Device,
     bridge: Box<Bridge>,
     ends: Ends,
@@ -285,7 +274,6 @@ impl Audio {
     pub fn dropped_packets(&self) -> u64 {
         self.bridge.dropped_packets.load(Ordering::Relaxed)
     }
-    /// Capture blocks dropped because the capture ring was full.
     pub fn capture_drops(&self) -> u64 {
         self.bridge.capture_drops.load(Ordering::Relaxed)
     }
@@ -333,17 +321,11 @@ pub(crate) fn callbacks() -> Callbacks {
     }
 }
 
-// What a device calls on its realtime threads with the pointer it was opened
-// with: no allocation, lock or log. Capture is 48 kHz mono and render 48 kHz
-// interleaved stereo. Calls for one direction never overlap, and none runs
-// once the device is dropped.
-/// A device reports a fault from its own error thread; the engine handles it.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_fault(_pointer: *mut c_void) {}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, frames: i32) {
-    // See omamic_fault: catch_unwind, zero allocation on the normal path.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
         let b = unsafe { &*pointer.cast::<Bridge>() };
@@ -371,7 +353,6 @@ unsafe extern "C" fn omamic_capture(pointer: *mut c_void, samples: *const f32, f
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, frames: i32) {
-    // See omamic_fault: catch_unwind, zero allocation on the normal path.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: the Bridge outlives the device, which joins its callbacks when dropped.
         let b = unsafe { &*pointer.cast::<Bridge>() };
@@ -387,10 +368,6 @@ unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, fram
         // SAFETY: render callbacks are serialized and are the only users of this field.
         let r = unsafe { &mut *b.render.get() };
         while !r.installs.is_empty() {
-            // Retiring the current receiver must never drop it on this thread:
-            // if the retired ring is full, leave the install queued for the
-            // engine thread to drain; this thread is the ring's only producer,
-            // so the non-full check makes the push below infallible.
             if r.retired.is_full() {
                 break;
             }
@@ -410,7 +387,6 @@ unsafe extern "C" fn omamic_render(pointer: *mut c_void, samples: *mut f32, fram
                         .push(&packet.data[..packet.len], packet.arrival)
                         .is_err()
                     {
-                        // Counted only; logging here would break the realtime contract.
                         b.push_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -459,6 +435,7 @@ mod tests {
 
     fn render(bridge: &mut Bridge, out: &mut [f32]) {
         // SAFETY: the live bridge has exclusive callback access; out holds stereo frames.
+        // SAFETY: the live bridge has exclusive callback access; out holds stereo frames.
         unsafe {
             omamic_render(
                 (bridge as *mut Bridge).cast(),
@@ -484,8 +461,6 @@ mod tests {
         let mut packet = [0; MAX_DATAGRAM];
         let mut heard = false;
         for _ in 0..100u32 {
-            // The encoder's own header already carries the sequence and
-            // timestamp; overwriting it would desync the redundant tail.
             let size = encoder
                 .encode(&[0.3; FRAME * 2], &mut packet, MAX_DATAGRAM)
                 .unwrap();
@@ -515,8 +490,8 @@ mod tests {
         let pointer = (&mut *bridge as *mut Bridge).cast::<c_void>();
         let burst = [0.25f32; 96];
         // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
+        // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
         let capture = || unsafe { omamic_capture(pointer, burst.as_ptr(), burst.len() as i32) };
-        // Half a second of microphone bursts while the engine reads nothing.
         for _ in 0..250 {
             capture();
         }
@@ -578,13 +553,14 @@ mod tests {
             .unwrap();
         let installs_is_empty = |bridge: &Bridge| {
             // SAFETY: no callback is running while the test inspects the bridge.
+            // SAFETY: no callback is running while the test inspects the bridge.
             unsafe { (*bridge.render.get()).installs.is_empty() }
         };
         let mut out = [0.0f32; 288 * 2];
         render(&mut bridge, &mut out);
-        // Fill the retired ring right up (its capacity is an implementation detail).
         let mut filled = 0;
         {
+            // SAFETY: the live bridge has exclusive callback access in this test.
             // SAFETY: the live bridge has exclusive callback access in this test.
             let r = unsafe { &mut *bridge.render.get() };
             while r
@@ -602,16 +578,12 @@ mod tests {
             .push(Some(Box::new(Receiver::try_new(config).unwrap())))
             .unwrap();
         render(&mut bridge, &mut out);
-        // The pending install stays queued and the current receiver is not
-        // dropped on the render path: the ring still holds exactly the fillers.
         assert!(!installs_is_empty(&bridge));
         let mut drained = 0;
         while ends.retired.pop().is_ok() {
             drained += 1;
         }
         assert_eq!(drained, filled);
-        // Drained, the next callback installs the queued receiver and
-        // retires the previous one to the (engine-side) consumer.
         render(&mut bridge, &mut out);
         assert!(installs_is_empty(&bridge));
         assert!(ends.retired.pop().is_ok());
@@ -624,6 +596,7 @@ mod tests {
         bridge.active.store(true, Ordering::Release);
         let pointer = (&mut *bridge as *mut Bridge).cast::<c_void>();
         let burst = [0.25f32; 96];
+        // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
         // SAFETY: the live bridge has exclusive callback access; burst holds 96 samples.
         let capture = || unsafe { omamic_capture(pointer, burst.as_ptr(), burst.len() as i32) };
         capture();

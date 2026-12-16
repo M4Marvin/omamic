@@ -4,7 +4,6 @@ use crate::audio::AudioInfo;
 use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
 
-/// Mirrors `omamicInfo` in `oboe_adapter.h`.
 #[repr(C)]
 #[derive(Default)]
 struct Info {
@@ -22,9 +21,6 @@ struct Info {
     source: i32,
 }
 
-/// The adapter's entry points. The adapter may live in its own shared object
-/// (`libomamic_audio.so`), so they are looked up at runtime: the process loads
-/// that object before any audio opens.
 #[repr(C)]
 struct Fns {
     open: unsafe extern "C" fn(
@@ -46,11 +42,6 @@ struct Fns {
 fn adapter() -> Option<&'static Fns> {
     static FNS: OnceLock<Option<Fns>> = OnceLock::new();
     FNS.get_or_init(|| {
-        /// Resolves one adapter entry point. A missing symbol is a build
-        /// of the shell without the audio adapter.
-        ///
-        /// # Safety
-        /// `name` must name a symbol whose real type is exactly `T`.
         unsafe fn lookup<T: Copy>(name: &'static CStr) -> Option<T> {
             // SAFETY: dlsym only reads the symbol table; RTLD_DEFAULT
             // searches the objects the process has already loaded.
@@ -86,9 +77,6 @@ fn adapter() -> Option<&'static Fns> {
 pub struct Device(*mut c_void);
 
 impl Device {
-    /// # Safety
-    /// `bridge` is what the callbacks receive: it must stay at this address
-    /// and live until the device is dropped.
     pub unsafe fn open(
         bridge: *mut c_void,
         mic: bool,
@@ -183,7 +171,6 @@ pub fn log_panics() {
     });
 }
 
-/// One warning line to logcat; called from the engine thread, never realtime.
 pub fn log_warning(message: &str) {
     unsafe extern "C" {
         fn __android_log_write(

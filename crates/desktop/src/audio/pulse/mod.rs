@@ -1,4 +1,5 @@
-use super::mic::{Backoff, Control, render};
+use super::mic::{Control, render};
+use crate::audio::supervisor::{AudioBackend, BoxError, ServeOutcome, classify_serve_outcome};
 use crate::log::warning;
 use crate::server::{
     ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, CommandTicket,
@@ -18,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod capture;
@@ -46,14 +47,19 @@ impl CommandSender {
 /// A connection to the sound server. Every request completes by running the
 /// mainloop from here, outside its callbacks, which libpulse does not allow
 /// to nest.
+#[derive(Clone)]
 pub(super) struct Server {
-    context: Context,
-    mainloop: Mainloop,
+    pub(super) inner: Rc<RefCell<ServerInner>>,
+}
+
+pub(super) struct ServerInner {
+    pub(super) context: Context,
+    pub(super) mainloop: Mainloop,
     pending: Rc<Cell<usize>>,
 }
 
 // The context must be freed before the mainloop it was created on.
-impl Drop for Server {
+impl Drop for ServerInner {
     fn drop(&mut self) {
         self.context.disconnect();
     }
@@ -83,41 +89,62 @@ impl Server {
             }
         }
         Ok(Self {
-            context,
-            mainloop,
-            pending: Rc::default(),
+            inner: Rc::new(RefCell::new(ServerInner {
+                context,
+                mainloop,
+                pending: Rc::default(),
+            })),
         })
     }
 
     fn healthy(&self) -> bool {
-        self.context.get_state() == ContextState::Ready
+        self.inner.borrow().context.get_state() == ContextState::Ready
     }
 
-    fn settle(&mut self, done: impl Fn() -> bool) -> Result<()> {
+    // No libpulse callback may borrow ServerInner or drop a Server/Microphone/Capture
+    // owner while RefMut<ServerInner> is held across mainloop.dispatch().
+    fn settle_inner(inner: &mut ServerInner, done: impl Fn() -> bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done() {
-            if !self.healthy() {
+            if inner.context.get_state() != ContextState::Ready {
                 return Err("PulseAudio connection lost".into());
             }
             if Instant::now() >= deadline {
                 return Err("PulseAudio request timeout".into());
             }
-            step(&mut self.mainloop, Some(MicroSeconds(20_000)))?;
+            step(&mut inner.mainloop, Some(MicroSeconds(20_000)))?;
         }
         Ok(())
     }
 
+    fn settle(&self, done: impl Fn() -> bool) -> Result<()> {
+        Self::settle_inner(&mut self.inner.borrow_mut(), done)
+    }
+
+    // Same borrow invariant as settle_inner: libpulse callbacks must not borrow
+    // ServerInner or drop Server/Microphone/Capture owners while dispatching.
+    fn step(&self, timeout: Option<MicroSeconds>) -> Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        step(&mut inner.mainloop, timeout)
+    }
+
     pub(super) fn wait<T: 'static>(
-        &mut self,
+        &self,
         request: impl FnOnce(&mut Context, Rc<RefCell<Option<T>>>),
     ) -> Result<T> {
         let answer = Rc::new(RefCell::new(None));
-        request(&mut self.context, answer.clone());
-        self.settle(|| answer.borrow().is_some())?;
-        Ok(answer.take().expect("settled"))
+        {
+            let mut inner = self.inner.borrow_mut();
+            request(&mut inner.context, answer.clone());
+            Self::settle_inner(&mut inner, || answer.borrow().is_some())?;
+        }
+        match answer.borrow_mut().take() {
+            Some(value) => Ok(value),
+            None => Err("PulseAudio response missing".into()),
+        }
     }
 
-    fn server_name(&mut self) -> Result<String> {
+    fn server_name(&self) -> Result<String> {
         self.wait(|context, answer| {
             context.introspect().get_server_info(move |info| {
                 *answer.borrow_mut() = Some(info.server_name.as_deref().unwrap_or("").to_owned());
@@ -125,7 +152,7 @@ impl Server {
         })
     }
 
-    pub(super) fn default_sink(&mut self) -> Result<Option<String>> {
+    pub(super) fn default_sink(&self) -> Result<Option<String>> {
         self.wait(|context, answer| {
             context.introspect().get_server_info(move |info| {
                 *answer.borrow_mut() = Some(info.default_sink_name.as_deref().map(str::to_owned));
@@ -133,7 +160,7 @@ impl Server {
         })
     }
 
-    pub(super) fn load(&mut self, module: &str, argument: &str) -> Result<u32> {
+    pub(super) fn load(&self, module: &str, argument: &str) -> Result<u32> {
         let index = self.wait(|context, answer| {
             context
                 .introspect()
@@ -148,21 +175,22 @@ impl Server {
     }
 
     /// Queues the unload; `finish` waits for every queued one.
-    pub(super) fn unload(&mut self, index: u32) {
-        let pending = self.pending.clone();
+    pub(super) fn unload(&self, index: u32) {
+        let inner = self.inner.borrow();
+        let pending = inner.pending.clone();
         pending.set(pending.get() + 1);
-        self.context.introspect().unload_module(index, move |_| {
+        inner.context.introspect().unload_module(index, move |_| {
             pending.set(pending.get() - 1);
         });
     }
 
-    fn finish(&mut self) {
-        let pending = self.pending.clone();
-        let _ = self.settle(|| pending.get() == 0);
+    fn finish(&self) -> Result<()> {
+        let pending = self.inner.borrow().pending.clone();
+        self.settle(|| pending.get() == 0)
     }
 
     /// Removes the devices a previous omamic left behind when it was killed.
-    fn remove_stale(&mut self) -> Result<()> {
+    fn remove_stale(&self) -> Result<()> {
         let stale = self.wait(|context, answer| {
             let mut found = Vec::new();
             context
@@ -179,11 +207,9 @@ impl Server {
         for index in stale {
             self.unload(index);
         }
-        self.finish();
-        Ok(())
+        self.finish()
     }
 }
-
 fn owned_by_omamic(argument: &str) -> bool {
     [MIC_SINK, MIC_SOURCE].iter().any(|name| {
         argument.starts_with(&format!("sink_name={name} "))
@@ -202,26 +228,77 @@ fn step(mainloop: &mut Mainloop, timeout: Option<MicroSeconds>) -> Result<()> {
 /// pipewire-pulse, which reports itself in its server name.
 pub fn serves_audio() -> bool {
     Server::connect()
-        .and_then(|mut server| server.server_name())
+        .and_then(|server| server.server_name())
         .is_ok_and(|name| !name.to_ascii_lowercase().contains("pipewire"))
 }
 
 /// The virtual microphone: a null sink the phone's voice is played into and
 /// a remapped source of its monitor, which applications accept as a
 /// microphone where they reject monitors.
+trait ModuleServer {
+    fn unload(&self, index: u32);
+    fn finish(&self) -> Result<()>;
+}
+
+impl ModuleServer for Server {
+    fn unload(&self, index: u32) {
+        Server::unload(self, index);
+    }
+
+    fn finish(&self) -> Result<()> {
+        Server::finish(self)
+    }
+}
+
+struct ModuleGuard<S: ModuleServer> {
+    server: S,
+    modules: Vec<u32>,
+}
+
+impl<S: ModuleServer> ModuleGuard<S> {
+    fn new(server: S) -> Self {
+        Self {
+            server,
+            modules: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, index: u32) {
+        self.modules.push(index);
+    }
+
+    fn unload_all(&mut self) {
+        for module in self.modules.drain(..).rev() {
+            self.server.unload(module);
+        }
+        if let Err(error) = self.server.finish() {
+            warning!("PulseAudio module unload failed: {error}");
+        }
+    }
+}
+
+impl<S: ModuleServer> Drop for ModuleGuard<S> {
+    fn drop(&mut self) {
+        if !self.modules.is_empty() {
+            self.unload_all();
+        }
+    }
+}
+
 struct Microphone {
     stream: Rc<RefCell<Stream>>,
-    modules: [u32; 2],
+    modules: ModuleGuard<Server>,
 }
 
 impl Microphone {
     fn open(
-        server: &mut Server,
+        server: &Server,
         consumer: pcm::PcmConsumer,
         control: Arc<Control>,
         demand: rtrb::Producer<Demand>,
         wake: Wake,
     ) -> Result<Self> {
+        let mut modules = ModuleGuard::new(server.clone());
         let sink = server.load(
             "module-null-sink",
             &format!(
@@ -230,37 +307,23 @@ impl Microphone {
                 pcm::RATE
             ),
         )?;
-        let source = match server.load(
+        modules.track(sink);
+        let source = server.load(
             "module-remap-source",
             &format!(
                 "source_name={MIC_SOURCE} master={MIC_SINK}.monitor channels=1 \
                  source_properties='device.description=\"omamic Microphone\" \
                  device.icon_name=audio-input-microphone'"
             ),
-        ) {
-            Ok(source) => source,
-            Err(error) => {
-                server.unload(sink);
-                server.finish();
-                return Err(error);
-            }
-        };
-        let modules = [sink, source];
-        match Self::feed(server, consumer, control, demand, wake) {
-            Ok(stream) => Ok(Self { stream, modules }),
-            Err(error) => {
-                for module in modules {
-                    server.unload(module);
-                }
-                server.finish();
-                Err(error)
-            }
-        }
+        )?;
+        modules.track(source);
+        let stream = Self::feed(server, consumer, control, demand, wake)?;
+        Ok(Self { stream, modules })
     }
 
     /// The playback stream that plays the phone's voice into the sink.
     fn feed(
-        server: &mut Server,
+        server: &Server,
         mut consumer: pcm::PcmConsumer,
         control: Arc<Control>,
         mut demand: rtrb::Producer<Demand>,
@@ -273,14 +336,17 @@ impl Microphone {
         };
         let mut props = Proplist::new().ok_or("PulseAudio properties")?;
         let _ = props.set_str(properties::MEDIA_ROLE, "phone");
-        let stream = Stream::new_with_proplist(
-            &mut server.context,
-            "omamic Microphone",
-            &spec,
-            None,
-            &mut props,
-        )
-        .ok_or("PulseAudio microphone stream")?;
+        let stream = {
+            let mut inner = server.inner.borrow_mut();
+            Stream::new_with_proplist(
+                &mut inner.context,
+                "omamic Microphone",
+                &spec,
+                None,
+                &mut props,
+            )
+            .ok_or("PulseAudio microphone stream")?
+        };
         let stream = Rc::new(RefCell::new(stream));
         let writer = Rc::downgrade(&stream);
         let mut bytes = [0u8; pcm::CAPACITY * 4];
@@ -330,29 +396,31 @@ impl Microphone {
     fn alive(&self) -> bool {
         self.stream.borrow().get_state().is_good()
     }
-
-    fn close(self, server: &mut Server) {
-        let mut stream = self.stream.borrow_mut();
-        stream.set_write_callback(None);
-        let _ = stream.disconnect();
-        drop(stream);
-        for module in self.modules.into_iter().rev() {
-            server.unload(module);
-        }
-    }
 }
 
+impl Drop for Microphone {
+    fn drop(&mut self) {
+        {
+            let mut stream = self.stream.borrow_mut();
+            stream.set_write_callback(None);
+            let _ = stream.disconnect();
+        }
+        self.modules.unload_all();
+    }
+}
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static STOP_WAKE: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn stop(_: libc::c_int) {
     STOPPED.store(true, Ordering::Release);
     let fd = STOP_WAKE.load(Ordering::Acquire);
-    let one = 1u64;
-    // SAFETY: write is async-signal-safe; fd is the eventfd run() keeps open
-    // for the life of the process, and the 8-byte value is on this frame.
-    unsafe {
-        libc::write(fd, (&one as *const u64).cast(), 8);
+    if fd >= 0 {
+        let one = 1u64;
+        // SAFETY: write is async-signal-safe; fd is the eventfd PulseBackend keeps
+        // open for the life of the process, and the 8-byte value is on this frame.
+        unsafe {
+            libc::write(fd, (&one as *const u64).cast(), 8);
+        }
     }
 }
 
@@ -360,49 +428,114 @@ fn stopped() -> bool {
     STOPPED.load(Ordering::Acquire)
 }
 
-pub fn run(
-    claim: &crate::server::Claim,
-    route: Option<&Route>,
+pub struct PulseBackend {
+    claim: crate::server::Claim,
+    route: Option<Route>,
     trusted: Option<bool>,
-) -> Result<()> {
-    let stop_wake = Wake::try_new()?;
-    STOP_WAKE.store(stop_wake.as_raw_fd(), Ordering::Release);
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: the handler only stores an atomic and writes to an eventfd,
-        // both async-signal-safe.
-        unsafe {
-            libc::signal(
-                signal,
-                stop as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
+    stop_wake: Wake,
+}
+
+impl PulseBackend {
+    pub fn new(
+        claim: crate::server::Claim,
+        route: Option<Route>,
+        trusted: Option<bool>,
+    ) -> Result<Self> {
+        let stop_wake = Wake::try_new()?;
+        STOPPED.store(false, Ordering::Release);
+        STOP_WAKE.store(stop_wake.as_raw_fd(), Ordering::Release);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: the handler only stores an atomic and writes to an eventfd,
+            // both async-signal-safe.
+            unsafe {
+                libc::signal(
+                    signal,
+                    stop as extern "C" fn(libc::c_int) as libc::sighandler_t,
+                );
+            }
+        }
+        Ok(Self {
+            claim,
+            route,
+            trusted,
+            stop_wake,
+        })
+    }
+}
+
+impl Drop for PulseBackend {
+    fn drop(&mut self) {
+        STOP_WAKE.store(-1, Ordering::Release);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: restoring the default disposition during backend teardown.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+            }
         }
     }
-    let mut backoff = Backoff::default();
-    loop {
-        let started = Instant::now();
-        let served = serve(claim, route, trusted, &stop_wake);
+}
+
+impl AudioBackend for PulseBackend {
+    fn name(&self) -> &'static str {
+        "PulseAudio"
+    }
+
+    fn serve_once(&mut self) -> ServeOutcome {
         if stopped() {
-            return served;
+            return ServeOutcome::CleanStop;
         }
-        if let Err(error) = served {
-            warning!("{error}");
+        match serve(
+            &self.claim,
+            self.route.as_ref(),
+            self.trusted,
+            &self.stop_wake,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => classify_serve_outcome(None, Ok(()), stopped(), Some(error)),
         }
-        if started.elapsed() >= Duration::from_secs(30) {
-            backoff = Backoff::default();
-        }
-        let delay = backoff.next();
-        warning!("reconnecting to PulseAudio in {} ms", delay.as_millis());
-        let mut stop = [libc::pollfd {
-            fd: stop_wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        // SAFETY: one pollfd for the eventfd run() keeps open for this call.
-        unsafe {
-            libc::poll(stop.as_mut_ptr(), 1, delay.as_millis() as libc::c_int);
-        }
-        if stopped() {
-            return Ok(());
+    }
+
+    fn wait_for_retry(&mut self, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        loop {
+            if stopped() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let timeout = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+            let mut stop = [libc::pollfd {
+                fd: self.stop_wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: one pollfd for the eventfd this backend keeps open for the call.
+            let rc = unsafe { libc::poll(stop.as_mut_ptr(), 1, timeout) };
+            if rc > 0 {
+                let _ = self.stop_wake.drain();
+                if stopped() {
+                    return true;
+                }
+                continue;
+            }
+            if rc == 0 {
+                return stopped();
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warning!("PulseAudio retry poll failed: {error}");
+            while !stopped() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            return stopped();
         }
     }
 }
@@ -412,55 +545,87 @@ fn serve(
     route: Option<&Route>,
     trusted: Option<bool>,
     stop_wake: &Wake,
-) -> Result<()> {
+) -> Result<ServeOutcome> {
     let saved = crate::server::load_startup_settings(claim);
     let route = route
         .cloned()
         .unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
-    let mut server = Server::connect()?;
+    let server = Server::connect()?;
     let drained = stop_wake.clone();
-    let _stop_event = server.mainloop.new_io_event(
-        stop_wake.as_raw_fd(),
-        pulse::mainloop::events::io::FlagSet::INPUT,
-        Box::new(move |_, _, _| {
-            let _ = drained.drain();
-        }),
-    );
-    serve_connected(claim, &mut server, route, saved, trusted)
+    let _stop_event = server
+        .inner
+        .borrow_mut()
+        .mainloop
+        .new_io_event(
+            stop_wake.as_raw_fd(),
+            pulse::mainloop::events::io::FlagSet::INPUT,
+            Box::new(move |_, _, _| {
+                let _ = drained.drain();
+            }),
+        )
+        .ok_or_else(|| "failed to register PulseAudio wakeup event".to_string())?;
+    let fatal_error = Arc::new(Mutex::new(None));
+    let (engine_finish, backend_err) =
+        match serve_connected(claim, &server, route, saved, trusted, &fatal_error) {
+            Ok(result) => result,
+            Err(error) => (Ok(()), Some(error)),
+        };
+    let fatal = fatal_error
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    Ok(classify_serve_outcome(
+        fatal,
+        engine_finish,
+        stopped(),
+        backend_err,
+    ))
 }
 
 fn serve_connected(
     claim: &crate::server::Claim,
-    server: &mut Server,
+    server: &Server,
     route: Route,
     saved: crate::persistence::LoadedSettings,
     trusted: Option<bool>,
-) -> Result<()> {
+    fatal_error: &Arc<Mutex<Option<String>>>,
+) -> Result<(std::result::Result<(), BoxError>, Option<BoxError>)> {
     server.remove_stale()?;
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let wake = Wake::try_new()?;
     let (demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
     let microphone = Microphone::open(server, consumer, control.clone(), demand_tx, wake.clone())?;
+    let (mut capture, opened) = match Capture::open(server, &route, wake.clone()) {
+        Ok((capture, opened)) => (Some(capture), Some(opened)),
+        Err(error) => {
+            warning!(
+                "desktop output capture unavailable at startup ({error}); playback will reject with RouteConflict until a valid route is opened"
+            );
+            (None, None)
+        }
+    };
     let (changed, outputs) = subscribe(server);
-    let (mut capture, opened) = Capture::open(server, &route, wake.clone())
-        .inspect_err(|error| warning!("capture route unavailable: {error}"))
-        .ok()
-        .unzip();
     let commands_wake = Wake::try_new()?;
     let (queue, commands) = mpsc::channel();
     let drained = commands_wake.clone();
-    let _commands_event = server.mainloop.new_io_event(
-        commands_wake.as_raw_fd(),
-        pulse::mainloop::events::io::FlagSet::INPUT,
-        Box::new(move |_, _, _| {
-            let _ = drained.drain();
-        }),
-    );
+    let _commands_event = server
+        .inner
+        .borrow_mut()
+        .mainloop
+        .new_io_event(
+            commands_wake.as_raw_fd(),
+            pulse::mainloop::events::io::FlagSet::INPUT,
+            Box::new(move |_, _, _| {
+                let _ = drained.drain();
+            }),
+        )
+        .ok_or_else(|| "failed to register PulseAudio wakeup event".to_string())?;
     let route_state = crate::server::state_route(&route);
     let label = crate::server::saved_label(&saved.settings, &route_state);
     let paired_empty = saved.paired_empty;
     let backend_closed = Arc::new(AtomicBool::new(false));
+    let failure_wake = commands_wake.clone();
     let hardware = AudioHardware {
         rig: crate::media_pump::SessionAudioRig {
             mic: producer,
@@ -470,7 +635,7 @@ fn serve_connected(
             capture: opened,
         },
         mic_available: Arc::new(AtomicBool::new(true)),
-        route: route_state.clone(),
+        route: route_state,
         label,
         outputs,
         commands: super::CommandSender::Pulse(CommandSender {
@@ -487,7 +652,11 @@ fn serve_connected(
             ui
         },
     };
-    let network = crate::server::start(claim, hardware, || stop(0))?;
+    let fatal = fatal_error.clone();
+    let network = crate::server::start(claim, hardware, move |message| {
+        *fatal.lock().unwrap_or_else(|error| error.into_inner()) = Some(message);
+        failure_wake.signal();
+    })?;
     let result = pump(
         server,
         &microphone,
@@ -495,28 +664,41 @@ fn serve_connected(
         &commands,
         &changed,
         &wake,
+        fatal_error,
     );
     backend_closed.store(true, Ordering::Release);
     drop(commands);
-    let finished = network.finish();
-    if let Some(capture) = capture {
-        capture.close();
-    }
-    microphone.close(server);
-    server.finish();
+    let engine_finish = network.finish();
     control.report();
-    finished?;
-    result
+    Ok((engine_finish, result.err()))
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultSinkAction {
+    Follow,
+    KeepLastKnown,
+    ServerDead,
+}
+
+pub(crate) fn classify_default_sink_result<T, E>(
+    result: &std::result::Result<T, E>,
+    server_healthy: bool,
+) -> DefaultSinkAction {
+    match result {
+        Ok(_) => DefaultSinkAction::Follow,
+        Err(_) if server_healthy => DefaultSinkAction::KeepLastKnown,
+        Err(_) => DefaultSinkAction::ServerDead,
+    }
 }
 
 /// Marks the returned flag on any server change and the receiver whenever a
 /// sink appears or goes away.
-fn subscribe(server: &mut Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiver<()>) {
+fn subscribe(server: &Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiver<()>) {
     use pulse::context::subscribe::{Facility, InterestMaskSet, Operation};
     let changed = Rc::new(Cell::new(false));
     let (outputs_changed, outputs) = tokio::sync::watch::channel(());
     let on_change = changed.clone();
-    server
+    let mut inner = server.inner.borrow_mut();
+    inner
         .context
         .set_subscribe_callback(Some(Box::new(move |facility, operation, _| {
             on_change.set(true);
@@ -526,24 +708,35 @@ fn subscribe(server: &mut Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiv
                 outputs_changed.send_replace(());
             }
         })));
-    server
+    inner
         .context
         .subscribe(InterestMaskSet::SERVER | InterestMaskSet::SINK, |_| {});
     (changed, outputs)
 }
 
 /// Runs the PulseAudio loop until omamic stops or the server fails.
+fn fatal_pending(fatal_error: &Mutex<Option<String>>) -> bool {
+    fatal_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
 fn pump(
-    server: &mut Server,
+    server: &Server,
     microphone: &Microphone,
     capture: &mut Option<Capture>,
     commands: &mpsc::Receiver<CaptureCommand>,
     changed: &Cell<bool>,
     wake: &Wake,
+    fatal_error: &Mutex<Option<String>>,
 ) -> Result<()> {
     let mut active_seq = ActiveSequencer::new();
-    while !stopped() {
-        step(&mut server.mainloop, None)?;
+    while !stopped() && !fatal_pending(fatal_error) {
+        server.step(None)?;
+        if fatal_pending(fatal_error) {
+            break;
+        }
         if !server.healthy() {
             return Err("PulseAudio connection lost".into());
         }
@@ -553,7 +746,24 @@ fn pump(
         if changed.replace(false)
             && let Some(capture) = capture
         {
-            capture.follow(server.default_sink()?);
+            let sink_res = server.default_sink();
+            match classify_default_sink_result(&sink_res, server.healthy()) {
+                DefaultSinkAction::Follow => {
+                    if let Ok(sink) = sink_res {
+                        capture.follow(sink);
+                    }
+                }
+                DefaultSinkAction::KeepLastKnown => {
+                    if let Err(error) = sink_res {
+                        warning!(
+                            "could not read the default output: {error}; keeping the last known route"
+                        );
+                    }
+                }
+                DefaultSinkAction::ServerDead => {
+                    sink_res?;
+                }
+            }
         }
         while let Ok((ticket, operation, _permit)) = commands.try_recv() {
             if !ticket.is_cancelled() {
@@ -568,7 +778,7 @@ fn pump(
 }
 
 fn handle(
-    server: &mut Server,
+    server: &Server,
     capture: &mut Option<Capture>,
     ticket: &CommandTicket,
     operation: CaptureOperation,
@@ -580,11 +790,10 @@ fn handle(
             let applied = match active_seq.admit(ticket) {
                 ActiveAdmit::Cancelled => None,
                 ActiveAdmit::Stale => Some(false),
-                ActiveAdmit::Apply => Some(
-                    capture
-                        .as_mut()
-                        .is_some_and(|capture| capture.set_active(server, active).is_ok()),
-                ),
+                ActiveAdmit::Apply => Some(match capture.as_mut() {
+                    Some(capture) => capture.set_active(server, active).is_ok(),
+                    None => super::active_without_capture_result(active),
+                }),
             };
             if let Some(applied) = applied {
                 let _ = reply.send(applied);
@@ -636,5 +845,82 @@ mod tests {
         assert!(!owned_by_omamic(
             "sink_name=headphones master=omamic.microphone"
         ));
+    }
+
+    #[test]
+    fn default_sink_classification_keeps_session_on_transient_failure() {
+        let ok: std::result::Result<Option<String>, &str> = Ok(Some("sink".into()));
+        assert_eq!(
+            classify_default_sink_result(&ok, true),
+            DefaultSinkAction::Follow
+        );
+        let failed: std::result::Result<Option<String>, &str> = Err("rpc timeout");
+        assert_eq!(
+            classify_default_sink_result(&failed, true),
+            DefaultSinkAction::KeepLastKnown
+        );
+        assert_eq!(
+            classify_default_sink_result(&failed, false),
+            DefaultSinkAction::ServerDead
+        );
+    }
+
+    struct MockServer {
+        events: Rc<RefCell<Vec<String>>>,
+    }
+    impl ModuleServer for MockServer {
+        fn unload(&self, index: u32) {
+            self.events.borrow_mut().push(format!("unload:{index}"));
+        }
+        fn finish(&self) -> Result<()> {
+            self.events.borrow_mut().push("finish".into());
+            Ok(())
+        }
+    }
+    fn mock(events: &Rc<RefCell<Vec<String>>>) -> MockServer {
+        MockServer {
+            events: events.clone(),
+        }
+    }
+
+    #[test]
+    fn raii_module_guard_unloads_reverse_on_normal_exit() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        {
+            let mut guard = ModuleGuard::new(mock(&events));
+            guard.track(1);
+            guard.track(2);
+        }
+        assert_eq!(&*events.borrow(), &["unload:2", "unload:1", "finish"]);
+    }
+
+    #[test]
+    fn raii_module_guard_unloads_reverse_on_early_error() {
+        fn fail() -> Result<()> {
+            Err("early".into())
+        }
+        fn open_then_fail(server: MockServer) -> Result<()> {
+            let mut guard = ModuleGuard::new(server);
+            guard.track(10);
+            guard.track(20);
+            fail()?;
+            Ok(())
+        }
+        let events = Rc::new(RefCell::new(Vec::new()));
+        assert!(open_then_fail(mock(&events)).is_err());
+        assert_eq!(&*events.borrow(), &["unload:20", "unload:10", "finish"]);
+    }
+
+    #[test]
+    fn raii_module_guard_unloads_reverse_on_panic_unwind() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = ModuleGuard::new(mock(&events));
+            guard.track(100);
+            guard.track(200);
+            panic!("panic unwind");
+        }));
+        assert!(result.is_err());
+        assert_eq!(&*events.borrow(), &["unload:200", "unload:100", "finish"]);
     }
 }

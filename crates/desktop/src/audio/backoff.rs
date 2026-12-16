@@ -2,6 +2,9 @@ use crate::log::warning;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// A serve that stayed healthy this long earns a fresh backoff.
+pub const RESET_AFTER: Duration = Duration::from_secs(30);
+
 /// Exponential reconnect delay with jitter, used by every audio backend so a
 /// dead sound server cannot be hammered in a tight loop.
 #[derive(Default)]
@@ -9,6 +12,9 @@ pub struct Backoff {
     attempt: u32,
 }
 impl Backoff {
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
     /// Pure jittered delay for `attempt`: base 250ms doubling up to attempt
     /// 5, minus a quarter, plus `jitter_sample` modulo a quarter of the base.
     /// Saturates for attempts beyond 5, so any u32 attempt is safe.

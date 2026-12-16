@@ -1,6 +1,7 @@
 mod capture;
 
-use super::mic::{Backoff, Control, render};
+use super::mic::{Control, render};
+use crate::audio::supervisor::{AudioBackend, BoxError, ServeOutcome, classify_serve_outcome};
 use crate::log::{debug, error, warning};
 use crate::server::{
     ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, Demand,
@@ -22,52 +23,178 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub fn run(
-    claim: &crate::server::Claim,
-    tone: bool,
-    route: Option<&Route>,
-    trusted: Option<bool>,
-) -> Result<()> {
-    pw::init();
-    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-    let stopped = Rc::new(Cell::new(false));
-    let on_signal = || {
-        let stopped = stopped.clone();
-        let mainloop = mainloop.clone();
-        move || {
-            stopped.set(true);
-            mainloop.quit();
+#[derive(Clone)]
+struct LoopExit {
+    stopped: Rc<Cell<bool>>,
+    fatal: Rc<RefCell<Option<String>>>,
+    core_fault: Rc<RefCell<Option<String>>>,
+    mic_fault: Rc<RefCell<Option<String>>>,
+}
+
+impl LoopExit {
+    fn new(stopped: &Rc<Cell<bool>>) -> Self {
+        Self {
+            stopped: stopped.clone(),
+            fatal: Rc::new(RefCell::new(None)),
+            core_fault: Rc::new(RefCell::new(None)),
+            mic_fault: Rc::new(RefCell::new(None)),
         }
-    };
-    let _term = mainloop
-        .loop_()
-        .add_signal_local(pw::loop_::Signal::TERM, on_signal());
-    let _int = mainloop
-        .loop_()
-        .add_signal_local(pw::loop_::Signal::INT, on_signal());
-    let mut backoff = Backoff::default();
-    while !stopped.get() {
-        let started = Instant::now();
-        let served = serve(claim, &mainloop, &stopped, tone, route, trusted);
-        if stopped.get() {
-            return served;
-        }
-        if let Err(error) = served {
-            warning!("{error}");
-        }
-        if started.elapsed() >= Duration::from_secs(30) {
-            backoff = Backoff::default();
-        }
-        let delay = backoff.next();
-        warning!("recreating PipeWire source in {} ms", delay.as_millis());
-        let timer = mainloop.loop_().add_timer({
-            let mainloop = mainloop.clone();
-            move |_| mainloop.quit()
-        });
-        timer.update_timer(Some(delay), None).into_result()?;
-        mainloop.run();
     }
-    Ok(())
+
+    fn should_run(&self) -> bool {
+        !self.stopped.get()
+            && self.fatal.borrow().is_none()
+            && self.core_fault.borrow().is_none()
+            && self.mic_fault.borrow().is_none()
+    }
+
+    fn run_if_alive(&self, mainloop: &pw::main_loop::MainLoopRc) {
+        if self.should_run() {
+            mainloop.run();
+        }
+    }
+
+    fn classify(
+        &self,
+        engine_finish: std::result::Result<(), BoxError>,
+        fallback_err: Option<BoxError>,
+    ) -> ServeOutcome {
+        let core_fault = self.core_fault.borrow_mut().take();
+        let mic_fault = self.mic_fault.borrow_mut().take();
+        let backend_err = core_fault
+            .or(mic_fault)
+            .map(|fault| -> BoxError { fault.into() })
+            .or(fallback_err);
+        classify_serve_outcome(
+            self.fatal.borrow_mut().take(),
+            engine_finish,
+            self.stopped.get(),
+            backend_err,
+        )
+    }
+}
+
+pub struct PipeWireBackend {
+    // Signals must be dropped before the loop they are registered on.
+    _signals: (
+        pw::loop_::SignalSource<'static>,
+        pw::loop_::SignalSource<'static>,
+    ),
+    mainloop: pw::main_loop::MainLoopRc,
+    stopped: Rc<Cell<bool>>,
+    claim: crate::server::Claim,
+    tone: bool,
+    route: Option<Route>,
+    trusted: Option<bool>,
+}
+
+impl PipeWireBackend {
+    pub fn new(
+        claim: crate::server::Claim,
+        tone: bool,
+        route: Option<Route>,
+        trusted: Option<bool>,
+    ) -> Result<Self> {
+        pw::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+        let stopped = Rc::new(Cell::new(false));
+        let on_signal = || {
+            let stopped = stopped.clone();
+            let mainloop = mainloop.clone();
+            move || {
+                stopped.set(true);
+                mainloop.quit();
+            }
+        };
+        let term = mainloop
+            .loop_()
+            .add_signal_local(pw::loop_::Signal::TERM, on_signal());
+        let int = mainloop
+            .loop_()
+            .add_signal_local(pw::loop_::Signal::INT, on_signal());
+        // SAFETY: the backend stores `mainloop` beside these sources and drops
+        // `_signals` first, so the loop outlives every source.
+        let term = unsafe {
+            std::mem::transmute::<pw::loop_::SignalSource<'_>, pw::loop_::SignalSource<'static>>(
+                term,
+            )
+        };
+        // SAFETY: same invariant as `term` above.
+        let int = unsafe {
+            std::mem::transmute::<pw::loop_::SignalSource<'_>, pw::loop_::SignalSource<'static>>(
+                int,
+            )
+        };
+        Ok(Self {
+            _signals: (term, int),
+            mainloop,
+            stopped,
+            claim,
+            tone,
+            route,
+            trusted,
+        })
+    }
+}
+
+impl AudioBackend for PipeWireBackend {
+    fn name(&self) -> &'static str {
+        "PipeWire"
+    }
+
+    fn serve_once(&mut self) -> ServeOutcome {
+        if self.stopped.get() {
+            return ServeOutcome::CleanStop;
+        }
+        serve(
+            &self.claim,
+            &self.mainloop,
+            &self.stopped,
+            self.tone,
+            self.route.as_ref(),
+            self.trusted,
+        )
+    }
+
+    fn wait_for_retry(&mut self, delay: Duration) -> bool {
+        if self.stopped.get() {
+            return true;
+        }
+        let deadline = Instant::now() + delay;
+        loop {
+            if self.stopped.get() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let mainloop = self.mainloop.clone();
+            let timer = mainloop.loop_().add_timer({
+                let mainloop = mainloop.clone();
+                move |_| mainloop.quit()
+            });
+            if let Err(error) = timer.update_timer(Some(remaining), None).into_result() {
+                warning!("PipeWire retry timer failed: {error}");
+                while !self.stopped.get() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                return self.stopped.get();
+            }
+            if self.stopped.get() {
+                break;
+            }
+            mainloop.run();
+            if self.stopped.get() {
+                break;
+            }
+        }
+        self.stopped.get()
+    }
 }
 
 fn serve(
@@ -77,7 +204,8 @@ fn serve(
     tone: bool,
     route: Option<&Route>,
     trusted: Option<bool>,
-) -> Result<()> {
+) -> ServeOutcome {
+    let exit = LoopExit::new(stopped);
     let saved = crate::server::load_startup_settings(claim);
     let trusted_override = trusted;
     let route = route
@@ -86,22 +214,48 @@ fn serve(
     let route_state = crate::server::state_route(&route);
     let label = crate::server::saved_label(&saved.settings, &route_state);
     let paired_empty = saved.paired_empty;
-    let context = pw::context::ContextRc::new(mainloop, None)?;
-    let core = context.connect_rc(None)?;
-    let _core_listener = watch_core(&core, mainloop);
-    let graph = Rc::new(capture::Graph::new(&core, mainloop)?);
-    let wake = Wake::try_new()?;
-    let (mut capture, opened) = capture::open(&core, &graph, &route, wake.clone())
-        .inspect_err(|error| warning!("capture route unavailable: {error}"))
-        .ok()
-        .unzip();
-    if let Some(capture) = &mut capture {
-        capture.commit_watch(&graph);
+    let context = match pw::context::ContextRc::new(mainloop, None) {
+        Ok(context) => context,
+        Err(error) => return exit.classify(Ok(()), Some(error.into())),
+    };
+    let core = match context.connect_rc(None) {
+        Ok(core) => core,
+        Err(error) => return exit.classify(Ok(()), Some(error.into())),
+    };
+    let _core_listener = watch_core(&core, mainloop, &exit);
+    let graph = match capture::Graph::new(&core, mainloop) {
+        Ok(graph) => Rc::new(graph),
+        Err(error) => return exit.classify(Ok(()), Some(error)),
+    };
+    if !exit.should_run() {
+        return exit.classify(Ok(()), None);
     }
+    let wake = match Wake::try_new() {
+        Ok(wake) => wake,
+        Err(error) => return exit.classify(Ok(()), Some(error.into())),
+    };
+    let (capture, opened) = match capture::open(&core, &graph, &route, wake.clone()) {
+        Ok((mut capture, opened)) => {
+            capture.commit_watch(&graph);
+            (Some(capture), Some(opened))
+        }
+        Err(error) => {
+            warning!(
+                "desktop output capture unavailable at startup ({error}); playback will reject with RouteConflict until a valid route is opened"
+            );
+            (None, None)
+        }
+    };
+    let capture_slot = Rc::new(RefCell::new(capture));
     let (commands, operations) = pw::channel::channel::<CaptureCommand>();
     let commands_attachment = operations.attach(
         mainloop.loop_(),
-        answer(core.clone(), graph.clone(), capture, wake.clone()),
+        answer(
+            core.clone(),
+            graph.clone(),
+            capture_slot.clone(),
+            wake.clone(),
+        ),
     );
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
@@ -130,47 +284,81 @@ fn serve(
             ui
         },
     };
-    let (failed, failure) = pw::channel::channel::<()>();
+    let (failed, failure) = pw::channel::channel::<String>();
     let _failure = failure.attach(mainloop.loop_(), {
-        let (mainloop, stopped) = (mainloop.clone(), stopped.clone());
-        move |()| {
-            stopped.set(true);
+        let (mainloop, fatal) = (mainloop.clone(), exit.fatal.clone());
+        move |message: String| {
+            *fatal.borrow_mut() = Some(message);
             mainloop.quit();
         }
     });
-    let failed = move || {
-        let _ = failed.send(());
+    let failed = move |message: String| {
+        let _ = failed.send(message);
     };
     let Started {
         network,
         fixture: _fixture,
         on_streaming,
-    } = start(claim, hardware, failed, tone)?;
-    let microphone = Microphone::open(
+    } = match start(claim, hardware, failed, tone) {
+        Ok(started) => started,
+        Err(error) => return exit.classify(Ok(()), Some(error)),
+    };
+    if !exit.should_run() {
+        backend_closed.store(true, Ordering::Release);
+        drop(commands_attachment);
+        drop(capture_slot.borrow_mut().take());
+        let finished = network.map_or(Ok(()), crate::server::Network::finish);
+        control.report();
+        return exit.classify(finished, None);
+    }
+    let microphone = match Microphone::open(
         &core,
         mainloop,
         &control,
         consumer,
         demand,
         wake,
-        on_streaming,
-    )?;
-    mainloop.run();
+        MicCallbacks {
+            exit: exit.clone(),
+            on_streaming,
+        },
+    ) {
+        Ok(microphone) => microphone,
+        Err(error) => {
+            backend_closed.store(true, Ordering::Release);
+            drop(commands_attachment);
+            drop(capture_slot.borrow_mut().take());
+            let finished = network.map_or(Ok(()), crate::server::Network::finish);
+            control.report();
+            return exit.classify(finished, Some(error));
+        }
+    };
+    exit.run_if_alive(mainloop);
     backend_closed.store(true, Ordering::Release);
     drop(commands_attachment);
+    drop(capture_slot.borrow_mut().take());
     drop(microphone);
+    let finished = network.map_or(Ok(()), crate::server::Network::finish);
     control.report();
-    network.map_or(Ok(()), crate::server::Network::finish)
+    exit.classify(
+        finished,
+        Some("PipeWire main loop exited unexpectedly".into()),
+    )
 }
-
-fn watch_core(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> pw::core::Listener {
+fn watch_core(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+    exit: &LoopExit,
+) -> pw::core::Listener {
     let mainloop = mainloop.clone();
+    let core_fault = exit.core_fault.clone();
     core.add_listener_local()
         .error(move |id, _, res, message| {
             // Route replacement can leave queued commands for a node the
             // server has already removed (ENOENT). That is not a lost core.
             if core_failure_requires_restart(id, res) {
                 error!("PipeWire core error {res}: {message}");
+                *core_fault.borrow_mut() = Some(format!("PipeWire core error {res}: {message}"));
                 mainloop.quit();
             }
         })
@@ -193,7 +381,7 @@ struct Started {
 fn start(
     claim: &crate::server::Claim,
     hardware: AudioHardware,
-    failed: impl FnOnce() + Send + 'static,
+    failed: impl FnOnce(String) + Send + 'static,
     tone: bool,
 ) -> Result<Started> {
     #[cfg(feature = "test-tone")]
@@ -218,10 +406,9 @@ fn start(
 fn answer(
     core: pw::core::CoreRc,
     graph: Rc<capture::Graph>,
-    capture: Option<capture::Capture>,
+    capture: Rc<RefCell<Option<capture::Capture>>>,
     wake: Wake,
 ) -> impl Fn(CaptureCommand) {
-    let capture = RefCell::new(capture);
     let active_seq = RefCell::new(ActiveSequencer::new());
     move |(ticket, operation, _permit)| {
         if ticket.is_cancelled() {
@@ -232,10 +419,10 @@ fn answer(
                 let applied = match active_seq.borrow_mut().admit(&ticket) {
                     ActiveAdmit::Cancelled => return,
                     ActiveAdmit::Stale => false,
-                    ActiveAdmit::Apply => capture
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|capture| capture.stream.set_active(active).is_ok()),
+                    ActiveAdmit::Apply => match capture.borrow().as_ref() {
+                        Some(capture) => capture.stream.set_active(active).is_ok(),
+                        None => super::active_without_capture_result(active),
+                    },
                 };
                 let _ = reply.send(applied);
             }
@@ -259,7 +446,7 @@ fn answer(
                             return;
                         }
                         next.commit_watch(&graph);
-                        let _old = capture.replace(Some(next));
+                        let _old = capture.borrow_mut().replace(next);
                         drop(_old);
                     }
                     Err(error) => {
@@ -270,6 +457,11 @@ fn answer(
             }
         }
     }
+}
+
+struct MicCallbacks {
+    exit: LoopExit,
+    on_streaming: Box<dyn Fn(bool)>,
 }
 
 /// The virtual source recording apps see, fed from the phone's audio.
@@ -294,7 +486,7 @@ impl<'c> Microphone<'c> {
         consumer: PcmConsumer,
         demand: rtrb::Producer<Demand>,
         wake: Wake,
-        on_streaming: impl Fn(bool) + 'static,
+        callbacks: MicCallbacks,
     ) -> Result<Self> {
         let stream = pw::stream::StreamBox::new(
             core,
@@ -314,7 +506,7 @@ impl<'c> Microphone<'c> {
                 "node.pause-on-idle" => "true",
             },
         )?;
-        let state = Self::watch(&stream, control, mainloop, on_streaming)?;
+        let state = Self::watch(&stream, control, mainloop, callbacks)?;
         let process = Self::feed(&stream, control.clone(), consumer, demand, wake)?;
         let format = format(&[spa::sys::SPA_AUDIO_CHANNEL_MONO])?;
         let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
@@ -337,8 +529,11 @@ impl<'c> Microphone<'c> {
         stream: &pw::stream::StreamBox<'c>,
         control: &Arc<Control>,
         mainloop: &pw::main_loop::MainLoopRc,
-        on_streaming: impl Fn(bool) + 'static,
+        callbacks: MicCallbacks,
     ) -> Result<pw::stream::StreamListener<()>> {
+        let MicCallbacks { exit, on_streaming } = callbacks;
+        let state_fault = exit.mic_fault.clone();
+        let param_fault = exit.mic_fault;
         let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed({
@@ -354,6 +549,8 @@ impl<'c> Microphone<'c> {
                         new,
                         pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected
                     ) {
+                        *state_fault.borrow_mut() =
+                            Some(format!("PipeWire microphone stream stopped: {new:?}"));
                         mainloop.quit();
                     }
                 }
@@ -369,6 +566,8 @@ impl<'c> Microphone<'c> {
                     control.reset.store(true, Ordering::Release);
                     if param.is_some() && !valid {
                         warning!("rejected unexpected stream format");
+                        *param_fault.borrow_mut() =
+                            Some("PipeWire rejected unexpected microphone format".into());
                         mainloop.quit();
                     }
                 }

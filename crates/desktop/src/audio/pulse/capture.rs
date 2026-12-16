@@ -19,7 +19,7 @@ struct Sink {
 }
 
 /// Every sink except omamic's own, whose monitors carry the phone's audio.
-fn sinks(server: &mut Server) -> Result<Vec<Sink>> {
+fn sinks(server: &Server) -> Result<Vec<Sink>> {
     server.wait(|context, answer| {
         let mut found = Vec::new();
         context
@@ -44,7 +44,7 @@ fn sinks(server: &mut Server) -> Result<Vec<Sink>> {
     })
 }
 
-pub fn outputs(server: &mut Server) -> Result<Vec<Endpoint>> {
+pub fn outputs(server: &Server) -> Result<Vec<Endpoint>> {
     Ok(sinks(server)?
         .into_iter()
         .map(|sink| sink.endpoint)
@@ -61,10 +61,11 @@ pub struct Capture {
     fault: Arc<AtomicBool>,
     gap: Arc<AtomicBool>,
     resolved: tokio::sync::watch::Sender<Option<String>>,
+    closed: bool,
 }
 
 impl Capture {
-    pub fn open(server: &mut Server, route: &Route, wake: Wake) -> Result<(Self, CaptureRoute)> {
+    pub fn open(server: &Server, route: &Route, wake: Wake) -> Result<(Self, CaptureRoute)> {
         let (resolved, _) = tokio::sync::watch::channel(None);
         let device = match route {
             Route::Mirror { name: None } => "@DEFAULT_MONITOR@".into(),
@@ -83,8 +84,10 @@ impl Capture {
             rate: omamic_core::pcm::RATE,
             channels: 2,
         };
-        let Some(stream) = Stream::new(&mut server.context, "omamic Playback Capture", &spec, None)
-        else {
+        let Some(stream) = ({
+            let mut inner = server.inner.borrow_mut();
+            Stream::new(&mut inner.context, "omamic Playback Capture", &spec, None)
+        }) else {
             return Err("PulseAudio capture stream".into());
         };
         let mut capture = Self {
@@ -94,6 +97,7 @@ impl Capture {
             fault: Arc::default(),
             gap: Arc::new(AtomicBool::new(false)),
             resolved,
+            closed: false,
         };
         let opened = capture.connect(server, &device, wake).and_then(|samples| {
             if follows {
@@ -112,7 +116,7 @@ impl Capture {
             }
             Err(error) => {
                 capture.close();
-                server.finish();
+                let _ = server.finish();
                 Err(error)
             }
         }
@@ -120,7 +124,7 @@ impl Capture {
 
     fn connect(
         &mut self,
-        server: &mut Server,
+        server: &Server,
         device: &str,
         wake: Wake,
     ) -> Result<rtrb::Consumer<Captured>> {
@@ -208,7 +212,7 @@ impl Capture {
         });
     }
 
-    pub fn set_active(&mut self, server: &mut Server, active: bool) -> Result<()> {
+    pub fn set_active(&mut self, server: &Server, active: bool) -> Result<()> {
         let stream = self.stream.clone();
         let applied = server.wait(move |_, answer| {
             let done = move |success| *answer.borrow_mut() = Some(success);
@@ -226,10 +230,23 @@ impl Capture {
         }
     }
 
-    pub fn close(self) {
+    pub fn close(mut self) {
         let mut stream = self.stream.borrow_mut();
         stream.set_read_callback(None);
         stream.set_state_callback(None);
         let _ = stream.disconnect();
+        drop(stream);
+        self.closed = true;
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if !self.closed {
+            let mut stream = self.stream.borrow_mut();
+            stream.set_read_callback(None);
+            stream.set_state_callback(None);
+            let _ = stream.disconnect();
+        }
     }
 }

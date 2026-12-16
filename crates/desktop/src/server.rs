@@ -144,39 +144,6 @@ pub fn route_reply_open(
     !ticket.is_cancelled() && !reply.is_closed()
 }
 
-/// Pure generation-admission state for backend route commits: stale packets
-/// from an older route generation are discarded even after a newer route has
-/// committed.
-#[cfg(any(windows, test))]
-#[derive(Debug, Default)]
-pub(crate) struct RouteGenTracker {
-    current: u64,
-}
-
-#[cfg(any(windows, test))]
-impl RouteGenTracker {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn is_newer(&self, generation: u64) -> bool {
-        generation > self.current
-    }
-
-    pub(crate) fn admit_route(&mut self, generation: u64) -> bool {
-        if generation > self.current {
-            self.current = generation;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn admit_moved(&self, generation: u64) -> bool {
-        generation == self.current
-    }
-}
-
 pub type CaptureCommand = (
     CommandTicket,
     CaptureOperation,
@@ -351,14 +318,20 @@ impl Drop for Network {
 
 /// Calls failed unless the engine exits successfully. The drop guard also
 /// runs while a panic unwinds out of Runtime::block_on.
-struct FailureCallback<F: FnOnce()> {
+struct FailureCallback<F: FnOnce(String)> {
     callback: Option<F>,
 }
 
-impl<F: FnOnce()> FailureCallback<F> {
+impl<F: FnOnce(String)> FailureCallback<F> {
     fn new(callback: F) -> Self {
         Self {
             callback: Some(callback),
+        }
+    }
+
+    fn fire(&mut self, message: String) {
+        if let Some(callback) = self.callback.take() {
+            callback(message);
         }
     }
 
@@ -367,11 +340,9 @@ impl<F: FnOnce()> FailureCallback<F> {
     }
 }
 
-impl<F: FnOnce()> Drop for FailureCallback<F> {
+impl<F: FnOnce(String)> Drop for FailureCallback<F> {
     fn drop(&mut self) {
-        if let Some(callback) = self.callback.take() {
-            callback();
-        }
+        self.fire("the secure engine panicked".into());
     }
 }
 
@@ -1661,7 +1632,7 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
 pub fn start(
     claim: &Claim,
     hardware: AudioHardware,
-    failed: impl FnOnce() + Send + 'static,
+    failed: impl FnOnce(String) + Send + 'static,
 ) -> Result<Network> {
     let store = claim.store();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1675,8 +1646,9 @@ pub fn start(
             let mut failure = FailureCallback::new(failed);
             let result = runtime.block_on(listen(store, hardware, stopped));
             runtime.shutdown_timeout(Duration::from_secs(5));
-            if result.is_ok() {
-                failure.disarm();
+            match &result {
+                Ok(()) => failure.disarm(),
+                Err(error) => failure.fire(error.to_string()),
             }
             result
         })?;
@@ -2252,7 +2224,7 @@ mod tests {
             trusted_override: Some(true),
             ui: ui.clone(),
         };
-        let network = crate::server::start(&claim, hardware, || {}).expect("server start");
+        let network = crate::server::start(&claim, hardware, |_| {}).expect("server start");
         StartedServer {
             network,
             dir,
@@ -3705,31 +3677,6 @@ mod tests {
             }) => assert_eq!(got, op),
             _other => panic!("expected RouteOpened RouteConflict"),
         }
-    }
-
-    #[test]
-    fn route_gen_tracker_discards_stale_moved_after_route_commit() {
-        let mut tracker = RouteGenTracker::new();
-        assert!(tracker.admit_moved(0), "generation 0 is current initially");
-        assert!(tracker.admit_route(1), "route B commits at generation 1");
-        assert!(
-            !tracker.admit_moved(0),
-            "stale Ready::Moved(0) after route gen 1 must be discarded"
-        );
-        assert!(
-            tracker.admit_moved(1),
-            "Moved for committed generation 1 is accepted"
-        );
-        assert!(tracker.is_newer(2), "route C reaches generation 2");
-        // Route C is rejected before admission; current generation stays 1.
-        assert!(
-            tracker.admit_moved(1),
-            "rejected route C must leave current generation at 1"
-        );
-        assert!(
-            !tracker.admit_moved(2),
-            "rejected route C must not advance current generation"
-        );
     }
 
     #[cfg(target_os = "linux")]

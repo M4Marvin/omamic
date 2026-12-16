@@ -2,7 +2,7 @@ use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::{Rc, Weak},
     sync::{
@@ -17,9 +17,48 @@ use omamic_core::wake::Wake;
 
 use super::Result;
 use crate::audio::{CAPACITY, Captured};
+use crate::log::warning;
 use crate::server::CaptureRoute;
 
 const MAX_SINKS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureStreamPhase {
+    /// Newly created, never left Unconnected yet.
+    Initial,
+    /// Reached Connecting, Paused, or Streaming at least once.
+    Connected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureStreamTransition {
+    Unconnected,
+    Connecting,
+    Paused,
+    Streaming,
+    Error,
+}
+
+/// Returns `true` iff this state transition indicates an unexpected capture stream fault.
+pub(crate) fn classify_capture_state_change(
+    phase: &mut CaptureStreamPhase,
+    closing: bool,
+    next: CaptureStreamTransition,
+) -> bool {
+    if closing {
+        return false;
+    }
+    match next {
+        CaptureStreamTransition::Error => true,
+        CaptureStreamTransition::Unconnected => matches!(*phase, CaptureStreamPhase::Connected),
+        CaptureStreamTransition::Connecting
+        | CaptureStreamTransition::Paused
+        | CaptureStreamTransition::Streaming => {
+            *phase = CaptureStreamPhase::Connected;
+            false
+        }
+    }
+}
 
 /// omamic's own nodes carry the phone's audio, so capturing them echoes it.
 fn ours(name: &str) -> bool {
@@ -268,6 +307,7 @@ pub struct Capture {
     _listener: pw::stream::StreamListener<rtrb::Producer<Captured>>,
     pub stream: pw::stream::StreamRc,
     pending_watch: Option<Watched>,
+    closing: Rc<Cell<bool>>,
 }
 
 impl Capture {
@@ -283,6 +323,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.closing.set(true);
         let _ = self.stream.disconnect();
     }
 }
@@ -299,7 +340,15 @@ pub fn open(
     let fault = Arc::new(AtomicBool::new(false));
     let gap = Arc::new(AtomicBool::new(false));
     let (producer, samples) = rtrb::RingBuffer::new(CAPACITY);
-    let listener = listen(&stream, producer, fault.clone(), gap.clone(), wake.clone())?;
+    let closing = Rc::new(Cell::new(false));
+    let listener = listen(
+        &stream,
+        producer,
+        fault.clone(),
+        gap.clone(),
+        wake.clone(),
+        closing.clone(),
+    )?;
     let flags = pw::stream::StreamFlags::MAP_BUFFERS
         | pw::stream::StreamFlags::RT_PROCESS
         | pw::stream::StreamFlags::INACTIVE
@@ -321,6 +370,7 @@ pub fn open(
         _listener: listener,
         stream,
         pending_watch: Some(pending_watch),
+        closing,
     };
     let route = CaptureRoute {
         samples,
@@ -362,12 +412,31 @@ fn listen(
     fault: Arc<AtomicBool>,
     gap: Arc<AtomicBool>,
     wake: Wake,
+    closing: Rc<Cell<bool>>,
 ) -> Result<pw::stream::StreamListener<rtrb::Producer<Captured>>> {
     let ready = Arc::new(AtomicBool::new(false));
     let accepted = ready.clone();
     let signal = wake.clone();
+    let format_fault = fault.clone();
+    let state_fault = fault.clone();
+    let state_wake = wake.clone();
+    let mut phase = CaptureStreamPhase::Initial;
     let listener = stream
         .add_local_listener_with_user_data(producer)
+        .state_changed(move |_, _, _, next| {
+            let transition = match &next {
+                pw::stream::StreamState::Unconnected => CaptureStreamTransition::Unconnected,
+                pw::stream::StreamState::Connecting => CaptureStreamTransition::Connecting,
+                pw::stream::StreamState::Paused => CaptureStreamTransition::Paused,
+                pw::stream::StreamState::Streaming => CaptureStreamTransition::Streaming,
+                pw::stream::StreamState::Error(_) => CaptureStreamTransition::Error,
+            };
+            if classify_capture_state_change(&mut phase, closing.get(), transition) {
+                warning!("capture stream state faulted: {next:?}");
+                state_fault.store(true, Ordering::Release);
+                state_wake.signal();
+            }
+        })
         .param_changed(move |_, _, id, param| {
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
@@ -375,7 +444,7 @@ fn listen(
             let valid = param.is_some_and(|pod| super::accepts(pod, 2));
             accepted.store(valid, Ordering::Release);
             if param.is_some() && !valid {
-                fault.store(true, Ordering::Release);
+                format_fault.store(true, Ordering::Release);
                 signal.signal();
             }
         })
@@ -413,4 +482,70 @@ fn listen(
         })
         .register()?;
     Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_and_connected_transitions_do_not_fault() {
+        let mut phase = CaptureStreamPhase::Initial;
+        assert!(!classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Unconnected
+        ));
+        let mut phase = CaptureStreamPhase::Initial;
+        assert!(!classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Connecting
+        ));
+        assert!(!classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Paused
+        ));
+        assert!(!classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Streaming
+        ));
+        assert_eq!(phase, CaptureStreamPhase::Connected);
+    }
+
+    #[test]
+    fn lost_connected_stream_faults_unless_closing() {
+        let mut phase = CaptureStreamPhase::Connected;
+        assert!(classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Unconnected
+        ));
+        let mut phase = CaptureStreamPhase::Connected;
+        assert!(classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Error
+        ));
+        let mut phase = CaptureStreamPhase::Initial;
+        assert!(classify_capture_state_change(
+            &mut phase,
+            false,
+            CaptureStreamTransition::Error
+        ));
+        let mut phase = CaptureStreamPhase::Connected;
+        assert!(!classify_capture_state_change(
+            &mut phase,
+            true,
+            CaptureStreamTransition::Unconnected
+        ));
+        let mut phase = CaptureStreamPhase::Connected;
+        assert!(!classify_capture_state_change(
+            &mut phase,
+            true,
+            CaptureStreamTransition::Error
+        ));
+    }
 }

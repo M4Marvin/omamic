@@ -5,6 +5,7 @@ mod mic;
 pub mod pipewire;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod supervisor;
 #[cfg(all(feature = "test-tone", target_os = "linux"))]
 mod tone;
 pub mod voice;
@@ -41,19 +42,32 @@ pub fn run(
     {
         if !tone && pulse::serves_audio() {
             crate::log::info!("using PulseAudio");
-            return pulse::run(&claim, route.as_ref(), trusted);
+            let mut backend = pulse::PulseBackend::new(claim, route, trusted)?;
+            return supervisor::run(&mut backend);
         }
         crate::log::info!("using PipeWire");
-        pipewire::run(&claim, tone, route.as_ref(), trusted)
+        let mut backend = pipewire::PipeWireBackend::new(claim, tone, route, trusted)?;
+        supervisor::run(&mut backend)
     }
     #[cfg(windows)]
-    wasapi::run(&claim, tone, route, trusted)
+    {
+        let mut backend = wasapi::WasapiBackend::new(claim, tone, route, trusted)?;
+        supervisor::run(&mut backend)
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub const PLATFORM: &str = "Linux";
 #[cfg(windows)]
 pub const PLATFORM: &str = "Windows";
+
+/// Pure truth rule for backend capture availability and `Active` replies:
+/// - A `CaptureRoute` exists ONLY when an actual capture stream is open (`has_capture == true`).
+/// - `Active(true)` and `Active(false)` both fail (`false`) when no capture stream is open,
+///   matching the existing PipeWire and PulseAudio behavior.
+pub(crate) fn active_without_capture_result(_active: bool) -> bool {
+    false
+}
 
 /// Frames a capture route may hold for the network loop.
 pub const CAPACITY: usize = 2048;
@@ -114,6 +128,12 @@ mod tests {
             Captured::new([f32::INFINITY, f32::NEG_INFINITY], at, gap).samples,
             [0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn active_without_capture_is_rejected_in_both_directions() {
+        assert!(!active_without_capture_result(true));
+        assert!(!active_without_capture_result(false));
     }
 
     #[test]

@@ -13,7 +13,6 @@ fail() {
 [ "$(uname -s)" = Linux ] || fail "this script is for Linux; on Windows use the installer"
 case $(uname -m) in
   x86_64 | amd64) arch=x86_64 ;;
-  aarch64 | arm64) arch=aarch64 ;;
   *) fail "unsupported architecture $(uname -m)" ;;
 esac
 for tool in curl tar sha256sum systemctl; do
@@ -36,6 +35,10 @@ tar -C "$work" -xzf "$work/$name.tar.gz"
 
 systemctl --user stop omamic.service 2>/dev/null || true
 cp -R "$work/$name/." "$HOME/.local/"
+mkdir -p "$HOME/.config/systemd/user"
+sed "s|^ExecStart=.*|ExecStart=$HOME/.local/bin/omamic|" \
+  "$work/$name/lib/systemd/user/omamic.service" > "$HOME/.config/systemd/user/omamic.service"
+rm -rf "$HOME/.local/lib/systemd/user/omamic.service"
 systemctl --user daemon-reload
 systemctl --user enable --now omamic.service
 

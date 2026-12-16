@@ -4,7 +4,7 @@ import math, random, struct, wave
 from pathlib import Path
 
 SR = 48000
-OUT = Path("/home/marvin/src/omamic/video/media")
+OUT = Path(__file__).resolve().parent.parent / "media"
 random.seed(2601)
 
 

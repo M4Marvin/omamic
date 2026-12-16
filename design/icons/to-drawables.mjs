@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Converts the built icon SVGs (design/icons/*.svg, produced by `icons.js build`)
+ * Converts the built icon SVGs (design/icons/*.svg)
  * into Android vector drawables in the app's res/drawable folder.
  *
  *   node design/icons/to-drawables.mjs

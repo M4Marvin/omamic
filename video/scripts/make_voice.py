@@ -8,7 +8,7 @@ import torch
 
 from omnivoice import OmniVoice
 
-OUT = Path("/home/marvin/src/omamic/video/media")
+OUT = Path(__file__).resolve().parent.parent / "media"
 INSTRUCT = "male, low pitch, american accent"
 
 # (file, start_second_in_video, text)

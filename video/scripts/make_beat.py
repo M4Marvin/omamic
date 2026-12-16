@@ -4,6 +4,8 @@
 A minor, four-bar loop (Am | F | C | G). Sections build with the scenes:
 kick -> hats -> clap -> arp, pad+boom outro at the end card.
 """
+from pathlib import Path
+
 import numpy as np
 import wave
 
@@ -134,7 +136,7 @@ mix = np.tanh(mix * 1.2)
 mix *= 10 ** (-6 / 20) / max(1e-9, np.abs(mix).max())
 pcm = (mix * 32000).astype("<i2")
 
-with wave.open("/home/marvin/src/omamic/video/media/beat.wav", "w") as w:
+with wave.open(str(Path(__file__).resolve().parent.parent / "media" / "beat.wav"), "w") as w:
     w.setnchannels(1)
     w.setsampwidth(2)
     w.setframerate(SR)

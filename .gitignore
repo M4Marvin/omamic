@@ -1,6 +1,7 @@
 /target/
 /result
 /dist/
+/build/
 /.direnv/
 /android/.gradle/
 /android/.kotlin/

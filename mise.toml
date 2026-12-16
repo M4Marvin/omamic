@@ -1,3 +1,4 @@
 [tools]
 rust = { version = "1.99.0", mr_boxington = true }
 mr-boxington = "latest"
+cargo-deny = "0.22.3"

@@ -17,16 +17,11 @@ quinn.workspace = true
 rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 uniffi.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "=0.2.191"
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-proptest = "=1.12.0"
 
 [lints]
 workspace = true

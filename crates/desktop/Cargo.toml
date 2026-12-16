@@ -6,9 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[features]
-test-tone = []
-
 [dependencies]
 omamic-core = { path = "../core" }
 omamic-state = { path = "../state" }
@@ -43,22 +40,16 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_NetworkManagement_Dns",
     "Win32_Networking_WinHttp",
-    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
-    "Win32_System_IO",
     "Win32_System_LibraryLoader",
-    "Win32_System_Power",
     "Win32_System_Registry",
-    "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -43,7 +43,7 @@ pub(super) struct Algorithm {
     pub suppression: Suppression,
     /// Runs on the background worker thread (thread-affine engine state).
     pub background: bool,
-    /// Added pipeline delay in samples at 48 kHz, for offline scoring.
+    /// Algorithmic delay in samples at 48 kHz, for offline scoring.
     #[allow(dead_code)]
     pub delay_samples: usize,
     /// Model locator; `None` means the algorithm needs no model file.
@@ -51,23 +51,23 @@ pub(super) struct Algorithm {
 }
 
 pub(super) const ALGORITHMS: &[Algorithm] = &[
-    // Delays include the expander's one-frame lookahead (voice gate on).
+    // Denoiser-only algorithmic delay; the expander adds no lookahead.
     Algorithm {
         suppression: Suppression::None,
         background: false,
-        delay_samples: FRAME,
+        delay_samples: 0,
         model: None,
     },
     Algorithm {
         suppression: Suppression::Rnnoise,
         background: false,
-        delay_samples: 2 * FRAME,
+        delay_samples: FRAME,
         model: None,
     },
     Algorithm {
         suppression: Suppression::DeepFilterNet,
         background: true,
-        delay_samples: 4 * FRAME,
+        delay_samples: 3 * FRAME,
         model: Some(deep_filter_model),
     },
     // DPDFNet is parked: Tract's bidirectional-GRU lowering diverges from

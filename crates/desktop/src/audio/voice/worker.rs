@@ -120,11 +120,9 @@ fn compression(power: f32) -> f32 {
 
 /// VAD-driven downward expander: opens on voice activity, holds briefly so
 /// word tails survive, then settles at an -18 dB floor (natural room tone,
-/// no dead-air pumping). Output is delayed one frame so the gain move for a
-/// new onset lands on the *previous* frame's audio, not mid-word.
+/// no dead-air pumping). VAD is computed on the current frame, so the gain
+/// applies in place with zero lookahead latency.
 struct Expander {
-    previous: [f32; FRAME],
-    ready: bool,
     open: bool,
     gain: f32,
     hold: u8,
@@ -132,10 +130,8 @@ struct Expander {
 impl Default for Expander {
     fn default() -> Self {
         Self {
-            previous: [0.0; FRAME],
-            ready: false,
             open: false,
-            gain: EXPANDER_FLOOR,
+            gain: 1.0,
             hold: 0,
         }
     }
@@ -144,7 +140,6 @@ impl Expander {
     /// Returns whether speech is considered active after this frame.
     fn process(&mut self, samples: &mut [f32; FRAME], vad: f32, enabled: bool) -> bool {
         if !enabled {
-            *self = Self::default();
             return true;
         }
         if vad >= 0.55 {
@@ -154,14 +149,6 @@ impl Expander {
             self.hold = self.hold.saturating_sub(1);
             self.open = self.hold != 0;
         }
-        let current = *samples;
-        if self.ready {
-            *samples = self.previous;
-        } else {
-            samples.fill(0.0);
-        }
-        self.previous = current;
-        self.ready = true;
         let release = EXPANDER_FLOOR.powf(1.0 / (0.200 * 48_000.0));
         for sample in samples.iter_mut() {
             if self.open {
@@ -174,6 +161,7 @@ impl Expander {
         self.open
     }
 }
+const TOGGLE_MIX_STEP: f32 = 1.0 / 240.0;
 pub(super) struct Biquad {
     b: [f64; 3],
     a: [f64; 2],
@@ -261,6 +249,8 @@ pub(super) struct Effects {
     settings: VoiceSettings,
     eq_target: [Biquad; 3],
     settling: usize,
+    hp_mix: f32,
+    expander_mix: f32,
 }
 fn equalizer(db: [i8; 3]) -> [Biquad; 3] {
     [
@@ -270,10 +260,23 @@ fn equalizer(db: [i8; 3]) -> [Biquad; 3] {
     ]
 }
 impl Effects {
+    fn bypassed(&self) -> bool {
+        !self.settings.enabled()
+            && self.settling == 0
+            && self.level.gain_db == 0.0
+            && self.hp_mix == 0.0
+            && self.expander_mix == 0.0
+    }
     fn configure(&mut self, settings: VoiceSettings) {
         if settings.eq_db != self.settings.eq_db {
             self.eq_target = equalizer(settings.eq_db);
             self.settling = 2400; // 50 ms coefficient ramp; retain delay state.
+        }
+        if settings.voice_chain.high_pass && self.hp_mix == 0.0 {
+            self.high_pass.z = [0.0; 2];
+        }
+        if settings.voice_chain.voice_gate_expander && self.expander_mix == 0.0 {
+            self.expander = Expander::default();
         }
         self.level.automatic = settings.voice_chain.auto_leveling;
         self.settings = settings;
@@ -281,6 +284,16 @@ impl Effects {
     fn reset(&mut self, settings: VoiceSettings) {
         self.settings = settings;
         self.settling = 0;
+        self.hp_mix = if settings.voice_chain.high_pass {
+            1.0
+        } else {
+            0.0
+        };
+        self.expander_mix = if settings.voice_chain.voice_gate_expander {
+            1.0
+        } else {
+            0.0
+        };
         self.high_pass = Biquad::high_pass(HIGH_PASS_HZ);
         self.eq_target = equalizer(settings.eq_db);
         self.eq = equalizer(settings.eq_db);
@@ -290,6 +303,16 @@ impl Effects {
     }
     fn try_new(settings: VoiceSettings) -> Self {
         Self {
+            hp_mix: if settings.voice_chain.high_pass {
+                1.0
+            } else {
+                0.0
+            },
+            expander_mix: if settings.voice_chain.voice_gate_expander {
+                1.0
+            } else {
+                0.0
+            },
             settings,
             settling: 0,
             high_pass: Biquad::high_pass(HIGH_PASS_HZ),
@@ -308,14 +331,29 @@ impl Effects {
         if samples.iter().any(|s| !s.is_finite() || s.abs() > 16.0) {
             return Err("Invalid microphone PCM".into());
         }
-        if !self.settings.enabled() && self.settling == 0 && self.level.gain_db == 0.0 {
+        if self.bypassed() {
             self.high_pass.z = [0.0; 2];
             return Ok(());
         }
-        if self.settings.voice_chain.high_pass {
+        let hp_target = if self.settings.voice_chain.high_pass {
+            1.0
+        } else {
+            0.0
+        };
+        if hp_target > 0.0 || self.hp_mix > 0.0 {
             for sample in samples.iter_mut() {
-                *sample = self.high_pass.process(*sample);
+                let dry = *sample;
+                let filtered = self.high_pass.process(dry);
+                if self.hp_mix < hp_target {
+                    self.hp_mix = (self.hp_mix + TOGGLE_MIX_STEP).min(hp_target);
+                } else if self.hp_mix > hp_target {
+                    self.hp_mix = (self.hp_mix - TOGGLE_MIX_STEP).max(hp_target);
+                }
+                *sample = dry + (filtered - dry) * self.hp_mix;
             }
+        }
+        if hp_target == 0.0 && self.hp_mix == 0.0 {
+            self.high_pass.z = [0.0; 2];
         }
         let input = *samples;
         let denoiser_vad = noise(samples)?;
@@ -339,22 +377,38 @@ impl Effects {
                 }
             }
         }
+        let expander_on = self.settings.voice_chain.voice_gate_expander;
+        let exp_target = if expander_on { 1.0 } else { 0.0 };
+        let expander_active = exp_target > 0.0 || self.expander_mix > 0.0;
         let vad = if self.settings.suppression == Suppression::Rnnoise {
             denoiser_vad
-        } else if self.settings.voice_chain.voice_gate_expander {
+        } else if expander_active {
             let scaled = input.map(|sample| sample * 32768.0);
             let mut scratch = [0.0; FRAME];
             self.vad_state.process_frame(&mut scratch, &scaled)
         } else {
             0.0
         };
-        let open =
-            self.expander
-                .process(samples, vad, self.settings.voice_chain.voice_gate_expander);
-        self.level.process(
-            samples,
-            !self.settings.voice_chain.voice_gate_expander || open,
-        );
+        let open = if expander_active {
+            let dry_expander = *samples;
+            let mut wet = dry_expander;
+            let open = self.expander.process(&mut wet, vad, true);
+            for i in 0..FRAME {
+                if self.expander_mix < exp_target {
+                    self.expander_mix = (self.expander_mix + TOGGLE_MIX_STEP).min(exp_target);
+                } else if self.expander_mix > exp_target {
+                    self.expander_mix = (self.expander_mix - TOGGLE_MIX_STEP).max(exp_target);
+                }
+                samples[i] = dry_expander[i] + (wet[i] - dry_expander[i]) * self.expander_mix;
+            }
+            open
+        } else {
+            false
+        };
+        if exp_target == 0.0 && self.expander_mix == 0.0 {
+            self.expander = Expander::default();
+        }
+        self.level.process(samples, !expander_on || open);
         if samples.iter().any(|s| !s.is_finite()) {
             return Err("Voice processor produced invalid PCM".into());
         }
@@ -549,6 +603,7 @@ impl Voice {
 }
 
 const VOICE_RING: usize = 8;
+const RETRY_BASE: Duration = Duration::from_secs(2);
 
 struct Background {
     input: rtrb::Producer<Job>,
@@ -575,6 +630,7 @@ impl Background {
 enum Engine {
     Inline(Box<InlinePipeline>),
     Background(Background),
+    Bypassed,
 }
 
 pub struct Worker {
@@ -604,6 +660,40 @@ impl Worker {
     /// Call from spawn_blocking before acknowledging a new microphone epoch.
     pub fn try_new(settings: VoiceSettings) -> Result<Self> {
         Self::warm(settings, VecDeque::new(), None)
+    }
+    /// Build a live dry-passthrough worker when a configured model is
+    /// unavailable; it reports Bypassed and retries with backoff.
+    pub fn bypassed(settings: VoiceSettings) -> Result<Self> {
+        Ok(Self {
+            settings,
+            history: VecDeque::new(),
+            engine: Engine::Bypassed,
+            generation: 0,
+            applied_generation: 0,
+            last_reply_generation: 0,
+            next_seq: 0,
+            disabled: true,
+            retry_at: Instant::now() + RETRY_BASE,
+            retry_attempt: 0,
+            restarting: None,
+            level: None,
+            last_output: None,
+            transition: false,
+            warmed_at: None,
+            wake_listener: None,
+        })
+    }
+    /// Reconfigure non-suppression settings on the live worker in place.
+    pub fn configure(&mut self, settings: VoiceSettings) -> Result<()> {
+        if settings.suppression != self.settings.suppression {
+            return Err("voice suppression change requires worker swap".into());
+        }
+        self.settings = settings;
+        match &mut self.engine {
+            Engine::Inline(pipeline) => pipeline.configure(settings),
+            Engine::Background(_) | Engine::Bypassed => {}
+        }
+        Ok(())
     }
     pub fn runtime(&self) -> omamic_core::protocol::VoiceRuntime {
         use omamic_core::protocol::VoiceRuntime;
@@ -635,6 +725,9 @@ impl Worker {
     }
     pub fn level(&self) -> Option<(f32, f32)> {
         self.level.map(|level| (level.gain_db, level.limiter))
+    }
+    pub fn warm_snapshot(&self) -> (VecDeque<[f32; FRAME]>, Option<(f32, f32)>) {
+        (self.history.clone(), self.level())
     }
     pub fn warm(
         settings: VoiceSettings,
@@ -820,9 +913,15 @@ impl Worker {
         self.last_output = None;
         self.transition = false;
         self.warmed_at = None;
-        if let Some(restarting) = self.restarting.take() {
+        let aborted = self.restarting.take().is_some_and(|restarting| {
             restarting.abort();
+            true
+        });
+        if aborted || matches!(self.engine, Engine::Bypassed) {
             self.back_off();
+        }
+        if matches!(self.engine, Engine::Bypassed) {
+            return Ok(());
         }
         self.generation = self
             .generation
@@ -840,24 +939,16 @@ impl Worker {
             self.reset()?;
             return Ok(());
         }
-        // With every effect off, keep the PCM on this task. No worker or
-        // lookahead is needed when the signal is an exact bypass.
-        if !self.settings.enabled() {
-            self.remember(samples);
-            self.finish(samples);
-            return Ok(());
+        if self.disabled
+            && let Some(task) = self.restarting.take_if(|task| task.is_finished())
+        {
+            if let Ok(Ok(next)) = task.await {
+                self.apply_recovered(next);
+            } else {
+                self.back_off();
+            }
         }
         if self.disabled {
-            if let Some(task) = self.restarting.take_if(|task| task.is_finished()) {
-                if let Ok(Ok(mut next)) = task.await {
-                    next.transition_from(self);
-                    next.history = self.history.clone();
-                    let old = std::mem::replace(self, next);
-                    tokio::task::spawn_blocking(move || drop(old));
-                } else {
-                    self.back_off();
-                }
-            }
             if self.restarting.is_none() && Instant::now() >= self.retry_at && self.alive() {
                 self.disabled = false;
                 self.advance_generation();
@@ -875,6 +966,19 @@ impl Worker {
                 self.finish(samples);
                 return Ok(());
             }
+        }
+        // With every effect off and no transition ramp pending, keep the
+        // PCM on this task. No worker or lookahead is needed for an exact
+        // bypass.
+        let bypassed = match &self.engine {
+            Engine::Inline(pipeline) => pipeline.effects.bypassed(),
+            Engine::Background(_) => !self.settings.enabled(),
+            Engine::Bypassed => true,
+        };
+        if bypassed {
+            self.remember(samples);
+            self.finish(samples);
+            return Ok(());
         }
         let dry = *samples;
         let result = if self.is_background() {
@@ -894,6 +998,30 @@ impl Worker {
         self.finish(samples);
         Ok(())
     }
+    fn apply_recovered(&mut self, mut next: Worker) {
+        if next.settings != self.settings {
+            let _ = next.configure(self.settings);
+        }
+        next.transition_from(self);
+        next.history = self.history.clone();
+        let old = std::mem::replace(self, next);
+        tokio::task::spawn_blocking(move || drop(old));
+    }
+
+    #[cfg(test)]
+    async fn finish_recovery_for_test(&mut self) -> bool {
+        let Some(task) = self.restarting.take() else {
+            return false;
+        };
+        if let Ok(Ok(next)) = task.await {
+            self.apply_recovered(next);
+            true
+        } else {
+            self.back_off();
+            false
+        }
+    }
+
     fn process_inline(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
         let at = Instant::now();
         self.remember(samples);
@@ -932,7 +1060,7 @@ impl Worker {
         if self.wake_listener.is_none() {
             let wake = match &self.engine {
                 Engine::Background(background) => background.reply_wake.clone(),
-                Engine::Inline(_) => return Err("background voice state".into()),
+                Engine::Inline(_) | Engine::Bypassed => return Err("background voice state".into()),
             };
             self.wake_listener =
                 Some(WakeListener::try_new(wake).map_err(|error| error.to_string())?);
@@ -1020,6 +1148,7 @@ impl Worker {
         match &self.engine {
             Engine::Inline(_) => true,
             Engine::Background(background) => background.alive(),
+            Engine::Bypassed => false,
         }
     }
     fn publish_generation(&mut self) {
@@ -1040,7 +1169,8 @@ impl Worker {
         }
     }
     fn back_off(&mut self) {
-        self.retry_at = Instant::now() + Duration::from_secs(2u64 << self.retry_attempt);
+        self.retry_at =
+            Instant::now() + Duration::from_secs(RETRY_BASE.as_secs() << self.retry_attempt);
         self.retry_attempt = (self.retry_attempt + 1).min(4);
     }
     fn remember(&mut self, samples: &[f32; FRAME]) {
@@ -1069,11 +1199,9 @@ mod tests {
     #[test]
     fn expander_holds_short_pauses_and_floors_at_minus_18db() {
         let mut expander = Expander::default();
-        // First frame primes the lookahead delay with silence.
         let mut frame = [0.1; FRAME];
         assert!(expander.process(&mut frame, 0.9, true));
-        assert_eq!(frame, [0.0; FRAME]);
-        // Speech opens; the previous frame's audio passes at rising gain.
+        assert!(frame.iter().all(|sample| *sample > 0.05));
         let mut frame = [0.1; FRAME];
         assert!(expander.process(&mut frame, 0.9, true));
         assert!(frame.iter().all(|sample| *sample > 0.05));
@@ -1092,7 +1220,7 @@ mod tests {
             expander.process(&mut pause, 0.0, true);
         }
         assert!((expander.gain - EXPANDER_FLOOR).abs() < 0.01);
-        // Disabled: exact passthrough with no lookahead delay.
+        // Disabled: exact passthrough.
         let mut dry = [0.2; FRAME];
         assert!(expander.process(&mut dry, 0.0, false));
         assert_eq!(dry, [0.2; FRAME]);
@@ -1668,6 +1796,430 @@ mod tests {
         assert_eq!(
             worker.runtime(),
             omamic_core::protocol::VoiceRuntime::Active
+        );
+    }
+    fn sine_frame(block: usize, dc: f32) -> [f32; FRAME] {
+        std::array::from_fn(|i| {
+            let phase = (block * FRAME + i) as f32 * std::f32::consts::TAU * 440.0 / 48_000.0;
+            0.25 * phase.sin() + dc
+        })
+    }
+    fn max_step(previous: &mut f32, frame: &[f32; FRAME]) -> f32 {
+        let mut worst = 0.0f32;
+        for sample in frame {
+            worst = worst.max((*sample - *previous).abs());
+            *previous = *sample;
+        }
+        worst
+    }
+    fn isolated_settings() -> VoiceSettings {
+        VoiceSettings {
+            suppression: Suppression::None,
+            voice_chain: VoiceChainConfig {
+                high_pass: false,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..Default::default()
+        }
+    }
+    #[tokio::test]
+    async fn worker_configure_eq_in_place_ramps_without_click() {
+        let mut worker = Worker::try_new(isolated_settings()).unwrap();
+        let mut previous = 0.0f32;
+        for block in 0..20 {
+            let mut frame = sine_frame(block, 0.0);
+            worker.process(&mut frame).await.unwrap();
+            let _ = max_step(&mut previous, &frame);
+        }
+        let before_z = match &worker.engine {
+            Engine::Inline(pipeline) => pipeline.eq[0].z,
+            Engine::Background(_) | Engine::Bypassed => panic!("expected inline"),
+        };
+        worker
+            .configure(VoiceSettings {
+                eq_db: [12, 0, -12],
+                ..isolated_settings()
+            })
+            .unwrap();
+        let after_z = match &worker.engine {
+            Engine::Inline(pipeline) => {
+                assert_eq!(pipeline.settling, 2400);
+                pipeline.eq[0].z
+            }
+            Engine::Background(_) | Engine::Bypassed => panic!("expected inline"),
+        };
+        assert_eq!(before_z, after_z, "EQ history must be retained");
+        let mut worst = 0.0f32;
+        for block in 20..40 {
+            let mut frame = sine_frame(block, 0.0);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        assert!(worst < 0.15, "live EQ edit clicked: max step {worst}");
+    }
+    #[tokio::test]
+    async fn worker_configure_high_pass_toggle_has_no_stale_pop() {
+        let mut worker = Worker::try_new(isolated_settings()).unwrap();
+        let mut previous = 0.0f32;
+        let mut worst = 0.0f32;
+        for block in 0..12 {
+            let mut frame = sine_frame(block, 0.08);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        let enabled = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                high_pass: true,
+                ..isolated_settings().voice_chain
+            },
+            ..isolated_settings()
+        };
+        worker.configure(enabled).unwrap();
+        for block in 12..24 {
+            let mut frame = sine_frame(block, 0.08);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        worker.configure(isolated_settings()).unwrap();
+        for block in 24..36 {
+            let mut frame = sine_frame(block, 0.08);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        worker.configure(enabled).unwrap();
+        for block in 36..48 {
+            let mut frame = sine_frame(block, 0.08);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        assert!(worst < 0.15, "high_pass toggle popped: max step {worst}");
+    }
+    #[tokio::test]
+    async fn worker_configure_expander_toggle_has_no_silent_dropout_or_click() {
+        let mut worker = Worker::try_new(isolated_settings()).unwrap();
+        let mut previous = 0.0f32;
+        let mut worst = 0.0f32;
+        for block in 0..12 {
+            let mut frame = sine_frame(block, 0.0);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        let enabled = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                voice_gate_expander: true,
+                ..isolated_settings().voice_chain
+            },
+            ..isolated_settings()
+        };
+        worker.configure(enabled).unwrap();
+        for block in 12..24 {
+            let mut frame = sine_frame(block, 0.0);
+            worker.process(&mut frame).await.unwrap();
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+            assert!(
+                rms > 0.04,
+                "expander enable dropped audio at block {block}: rms {rms}"
+            );
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        worker.configure(isolated_settings()).unwrap();
+        for block in 24..36 {
+            let mut frame = sine_frame(block, 0.0);
+            worker.process(&mut frame).await.unwrap();
+            worst = worst.max(max_step(&mut previous, &frame));
+        }
+        assert!(worst < 0.15, "expander toggle clicked: max step {worst}");
+    }
+    #[test]
+    fn worker_configure_rejects_suppression_algorithm_change() {
+        let mut worker = Worker::try_new(isolated_settings()).unwrap();
+        assert!(
+            worker
+                .configure(VoiceSettings {
+                    suppression: Suppression::Rnnoise,
+                    ..isolated_settings()
+                })
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn worker_warm_swap_with_transition_from_crossfades_cleanly() {
+        let settings = isolated_settings();
+        let mut old = Worker::try_new(settings).unwrap();
+        let mut old_frame = [0.5; FRAME];
+        old.process(&mut old_frame).await.unwrap();
+        let previous_last = old.last_output.expect("old worker output");
+        let (history, level) = old.warm_snapshot();
+        let mut faded = Worker::warm(settings, history.clone(), level).unwrap();
+        faded.transition_from(&old);
+        let mut cold = Worker::warm(settings, history, level).unwrap();
+        let mut faded_frame = [-0.5; FRAME];
+        faded.process(&mut faded_frame).await.unwrap();
+        let mut cold_frame = [-0.5; FRAME];
+        cold.process(&mut cold_frame).await.unwrap();
+        let step_with_fade = (faded_frame[0] - previous_last).abs();
+        let step_without_fade = (cold_frame[0] - previous_last).abs();
+        assert!(
+            step_with_fade < step_without_fade * 0.25,
+            "transition_from did not crossfade: with={step_with_fade} without={step_without_fade}"
+        );
+        assert!(
+            step_with_fade < 0.02,
+            "cold swap boundary step too large: {step_with_fade}"
+        );
+        let max_step = faded_frame
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(step_with_fade, f32::max);
+        assert!(max_step < 0.02, "warm swap clicked: max step {max_step}");
+    }
+    #[tokio::test]
+    async fn worker_bypassed_reports_bypassed_configures_resets_and_spawns_warm_recovery() {
+        let all_off = VoiceChainConfig {
+            high_pass: false,
+            voice_gate_expander: false,
+            auto_leveling: false,
+        };
+        let cases = [
+            VoiceSettings {
+                suppression: Suppression::DeepFilterNet,
+                voice_chain: all_off,
+                ..Default::default()
+            },
+            VoiceSettings {
+                suppression: Suppression::DeepFilterNet,
+                ..Default::default()
+            },
+        ];
+        for settings in cases {
+            let mut worker = Worker::bypassed(settings).unwrap();
+            assert_eq!(
+                worker.runtime(),
+                omamic_core::protocol::VoiceRuntime::Bypassed
+            );
+            assert!(!worker.alive());
+            let original = sine_frame(0, 0.0);
+            let mut frame = original;
+            worker.process(&mut frame).await.unwrap();
+            assert_eq!(frame, original, "bypassed worker must pass dry audio");
+            worker
+                .configure(VoiceSettings {
+                    eq_db: [6, 0, -6],
+                    ..settings
+                })
+                .unwrap();
+            assert_eq!(
+                worker.runtime(),
+                omamic_core::protocol::VoiceRuntime::Bypassed
+            );
+            worker.reset().unwrap();
+            assert_eq!(
+                worker.runtime(),
+                omamic_core::protocol::VoiceRuntime::Bypassed
+            );
+            assert!(worker.history.is_empty());
+            assert!(worker.disabled);
+            worker.retry_at = Instant::now();
+            let mut frame = [0.1; FRAME];
+            worker.process(&mut frame).await.unwrap();
+            assert_eq!(
+                worker.runtime(),
+                omamic_core::protocol::VoiceRuntime::Recovering
+            );
+            assert!(
+                worker.restarting.is_some(),
+                "bypassed retry must spawn warm recovery"
+            );
+            if let Some(task) = worker.restarting.take() {
+                task.abort();
+            }
+        }
+    }
+    #[tokio::test]
+    async fn worker_back_to_back_configure_toggles_keep_steady_state_without_click() {
+        let hp_settings = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                high_pass: true,
+                voice_gate_expander: false,
+                auto_leveling: false,
+            },
+            ..isolated_settings()
+        };
+        let hp_off = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                high_pass: false,
+                ..hp_settings.voice_chain
+            },
+            ..hp_settings
+        };
+        let mut worker = Worker::try_new(hp_settings).unwrap();
+        let mut previous = 0.0f32;
+        for block in 0..12 {
+            let mut frame = sine_frame(block, 0.3);
+            worker.process(&mut frame).await.unwrap();
+            previous = frame[FRAME - 1];
+        }
+        let z_before = match &worker.engine {
+            Engine::Inline(pipeline) => {
+                assert_eq!(pipeline.effects.hp_mix, 1.0);
+                pipeline.effects.high_pass.z
+            }
+            _ => panic!("expected inline"),
+        };
+        worker.configure(hp_off).unwrap();
+        worker.configure(hp_settings).unwrap();
+        let (z_after, hp_mix) = match &worker.engine {
+            Engine::Inline(pipeline) => (pipeline.effects.high_pass.z, pipeline.effects.hp_mix),
+            _ => panic!("expected inline"),
+        };
+        assert_eq!(
+            z_after, z_before,
+            "back-to-back toggle must keep filter state"
+        );
+        assert_eq!(hp_mix, 1.0, "back-to-back toggle must keep steady mix");
+        let mut frame = sine_frame(12, 0.3);
+        worker.process(&mut frame).await.unwrap();
+        let step = max_step(&mut previous, &frame);
+        assert!(step < 0.05, "back-to-back high-pass toggle clicked: {step}");
+
+        let exp_settings = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                high_pass: false,
+                voice_gate_expander: true,
+                auto_leveling: false,
+            },
+            ..isolated_settings()
+        };
+        let exp_off = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                voice_gate_expander: false,
+                ..exp_settings.voice_chain
+            },
+            ..exp_settings
+        };
+        let mut worker = Worker::try_new(exp_settings).unwrap();
+        if let Engine::Inline(pipeline) = &mut worker.engine {
+            pipeline.effects.expander.gain = EXPANDER_FLOOR;
+            pipeline.effects.expander.open = false;
+        } else {
+            panic!("expected inline");
+        }
+        worker.configure(exp_off).unwrap();
+        worker.configure(exp_settings).unwrap();
+        let (gain, mix) = match &worker.engine {
+            Engine::Inline(pipeline) => (
+                pipeline.effects.expander.gain,
+                pipeline.effects.expander_mix,
+            ),
+            _ => panic!("expected inline"),
+        };
+        assert_eq!(mix, 1.0, "back-to-back toggle must keep expander mix");
+        assert!(
+            (gain - EXPANDER_FLOOR).abs() < 1e-6,
+            "back-to-back toggle reset expander gain from floor to {gain}"
+        );
+        let mut frame = [0.01; FRAME];
+        worker.process(&mut frame).await.unwrap();
+        assert!(
+            frame[0].abs() < 0.003,
+            "expander jumped +18 dB after back-to-back toggle: {}",
+            frame[0]
+        );
+    }
+    fn chirp_frame(block: usize) -> [f32; FRAME] {
+        std::array::from_fn(|i| {
+            let n = (block * FRAME + i) as f32 / 48_000.0;
+            let phase = std::f32::consts::TAU * (220.0 * n + 350.0 * n * n);
+            0.25 * phase.sin()
+        })
+    }
+    #[tokio::test]
+    async fn worker_configure_expander_toggle_has_no_frame_repeat_or_dropout() {
+        let mut worker = Worker::try_new(isolated_settings()).unwrap();
+        let mut previous_sample = 0.0f32;
+        for block in 0..4 {
+            let mut frame = chirp_frame(block);
+            worker.process(&mut frame).await.unwrap();
+            previous_sample = frame[FRAME - 1];
+        }
+        let enabled = VoiceSettings {
+            voice_chain: VoiceChainConfig {
+                voice_gate_expander: true,
+                ..isolated_settings().voice_chain
+            },
+            ..isolated_settings()
+        };
+        worker.configure(enabled).unwrap();
+        let mut previous_frame: Option<[f32; FRAME]> = None;
+        for block in 4..28 {
+            let input = chirp_frame(block);
+            let mut frame = input;
+            worker.process(&mut frame).await.unwrap();
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+            assert!(rms > 0.01, "expander dropped frame {block}: rms {rms}");
+            let step = max_step(&mut previous_sample, &frame);
+            assert!(
+                step < 0.1,
+                "expander chirp clicked at block {block}: {step}"
+            );
+            let dot: f32 = frame.iter().zip(&input).map(|(a, b)| a * b).sum();
+            let norm_f = frame.iter().map(|a| a * a).sum::<f32>().sqrt();
+            let norm_i = input.iter().map(|b| b * b).sum::<f32>().sqrt();
+            let correlation = dot / (norm_f * norm_i).max(1e-9);
+            assert!(
+                correlation > 0.9,
+                "expander frame {block} did not track current input: corr {correlation}"
+            );
+            if let Some(previous) = &previous_frame {
+                assert_ne!(&frame, previous, "expander repeated frame {block}");
+            }
+            previous_frame = Some(frame);
+        }
+    }
+    #[tokio::test]
+    async fn worker_bypassed_recovery_swaps_live_worker_and_preserves_mid_recovery_configure() {
+        let flat = VoiceSettings {
+            suppression: Suppression::Rnnoise,
+            eq_db: [0, 0, 0],
+            ..Default::default()
+        };
+        let boosted = VoiceSettings {
+            eq_db: [6, 0, -6],
+            ..flat
+        };
+        let mut worker = Worker::bypassed(flat).unwrap();
+        worker.retry_at = Instant::now();
+        let mut dry = [0.0; FRAME];
+        worker.process(&mut dry).await.unwrap();
+        assert_eq!(
+            worker.runtime(),
+            omamic_core::protocol::VoiceRuntime::Recovering
+        );
+        assert!(worker.restarting.is_some());
+        worker.configure(boosted).unwrap();
+        assert_eq!(
+            worker.runtime(),
+            omamic_core::protocol::VoiceRuntime::Recovering
+        );
+        assert!(worker.finish_recovery_for_test().await);
+        assert_eq!(
+            worker.runtime(),
+            omamic_core::protocol::VoiceRuntime::Active
+        );
+        assert!(worker.alive());
+        assert_eq!(worker.settings.eq_db, boosted.eq_db);
+
+        let history = worker.history.clone();
+        let input = sine_frame(20, 0.0);
+        let mut boosted_frame = input;
+        worker.process(&mut boosted_frame).await.unwrap();
+        let mut flat_worker = Worker::warm(flat, history, None).unwrap();
+        let mut flat_frame = input;
+        flat_worker.process(&mut flat_frame).await.unwrap();
+        assert_ne!(
+            boosted_frame, flat_frame,
+            "mid-recovery EQ configure was lost on recovered worker"
         );
     }
 }

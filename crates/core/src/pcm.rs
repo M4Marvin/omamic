@@ -25,9 +25,6 @@ impl PcmProducer {
 }
 
 impl PcmConsumer {
-    /// Write little-endian f32 samples into a byte buffer of any length.
-    /// Missing samples and trailing bytes become silence. Returns how many
-    /// ring samples were written.
     pub fn render(&mut self, bytes: &mut [u8]) -> usize {
         if self.0.is_abandoned() {
             self.clear();
@@ -51,7 +48,6 @@ impl PcmConsumer {
         count
     }
 
-    /// Discard currently queued samples. Call from the audio callback after a reset.
     pub fn clear(&mut self) {
         loop {
             let slots = self.0.slots();

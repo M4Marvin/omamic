@@ -1,4 +1,4 @@
-use crate::protocol::{ALPN, MAX_CONTROL, MAX_DATAGRAM, Record};
+use crate::protocol::{ALPN, MAX_CONTROL, MAX_DATAGRAM};
 use rustls::{
     CertificateError, RootCertStore,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -10,15 +10,10 @@ use std::{sync::Arc, time::Duration};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Control-stream read classification: distinguishes a clean peer FIN at a
-/// record boundary from truncation mid-record and protocol/framing faults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
-    /// Clean stream FIN at a record boundary (`filled == 0`).
     Closed,
-    /// Stream FIN mid-record (`filled > 0`: truncated length prefix or payload).
     Truncated,
-    /// Rate limit or framing error.
     Protocol(&'static str),
 }
 
@@ -84,8 +79,6 @@ fn endpoint(
     )?)
 }
 
-/// Binds a media UDP socket: dual-stack for IPv6 wildcards, DSCP EF for the
-/// Wi-Fi voice queue, and non-blocking for the async runtime.
 pub fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let is_ipv6 = address.is_ipv6();
     let socket = bind(address)?;
@@ -94,9 +87,6 @@ pub fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpS
     Ok(socket)
 }
 
-/// Binds the listening socket. An IPv6 wildcard is explicitly dual-stack so
-/// IPv4 phones reach the same listener, and a host that refuses dual-stack
-/// still gets an IPv4 listener rather than no listener at all.
 fn bind(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let bind_with = |address: std::net::SocketAddr| -> std::io::Result<std::net::UdpSocket> {
         let domain = if address.is_ipv6() {
@@ -129,11 +119,8 @@ fn bind(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mark_media_socket(socket: &std::net::UdpSocket, is_ipv6: bool) {
     use std::os::fd::AsRawFd;
-    // DSCP EF (46) in the six leftmost bits of the traffic-class field.
     const DSCP_EF: libc::c_int = 46 << 2;
     let value = DSCP_EF;
-    // IP_TOS returns ENOPROTOOPT on an AF_INET6 socket; the dual-stack
-    // listener carries its QoS in IPV6_TCLASS instead.
     let (level, option) = if is_ipv6 {
         (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
     } else {
@@ -180,13 +167,6 @@ fn limits() -> Arc<quinn::TransportConfig> {
     Arc::new(c)
 }
 
-/// Whether a certificate rejection is a wall-clock disagreement between the
-/// peers rather than a cryptographic one. Pairing pins the exact certificate
-/// bytes, so a certificate's notBefore and notAfter carry no trust of their
-/// own: a peer whose clock is wrong by hours must still be able to connect,
-/// and the expiry of a self-signed certificate says nothing about whether it
-/// is the pinned one. Signature possession is still verified by the
-/// handshake itself.
 fn clamped_clock_time(error: &rustls::Error) -> Option<UnixTime> {
     match error {
         rustls::Error::InvalidCertificate(CertificateError::ExpiredContext {
@@ -345,12 +325,6 @@ pub fn provisional_client_v3(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::Clien
     quic_client_with_alpn(tls, ALPN)
 }
 
-/// Trusts exactly the pinned desktop certificate and nothing else. The bytes
-/// were pinned when pairing was approved, so no chain, name or wall-clock
-/// check can add anything: a certificate with a perfect validity window is
-/// still not the peer, and the pinned one is still the peer however the
-/// clocks disagree. The handshake proves possession of the certificate's
-/// private key.
 #[derive(Debug)]
 struct PinnedDesktopVerifier {
     pinned: Vec<u8>,
@@ -428,16 +402,12 @@ pub fn peer_certificate(c: &quinn::Connection) -> Result<Vec<u8>> {
 
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether the first (handshake) record has been read yet. The first
-/// record carries a bounded wait-for-first-byte deadline; later records
-/// are idle-safe until their first byte arrives.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadPhase {
     FirstRecord,
     Streaming,
 }
 
-/// One stream, one outstanding request; 32 incoming records/second, no pipelining.
 pub struct Control {
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
@@ -468,15 +438,6 @@ impl Control {
         self.filled = 0;
         self.started = None;
     }
-    pub async fn write(&mut self, record: &Record) -> Result<()> {
-        // `Record::encode` already applies the length prefix and the
-        // MAX_CONTROL bound; delegate to the generic frame writer.
-        let framed = record.encode()?;
-        self.write_frame(&framed[4..]).await
-    }
-
-    /// Writes one length-prefixed raw frame (the v3 seam): payloads over
-    /// `MAX_CONTROL` are rejected locally before anything is written.
     pub async fn write_frame(&mut self, payload: &[u8]) -> Result<()> {
         if self.poisoned {
             return Err(Box::new(ControlError::Protocol("control stream poisoned")));
@@ -500,44 +461,12 @@ impl Control {
         }
     }
 
-    pub async fn read(&mut self) -> Result<Record> {
-        let payload = self.read_frame().await?;
-        match Record::decode(&payload) {
-            Ok(record) => Ok(record),
-            Err(error) => {
-                self.poison();
-                Err(error.into())
-            }
-        }
-    }
-
-    /// Reads one length-prefixed raw frame (the v3 seam), enforcing the
-    /// same MAX_CONTROL bound, rate limit, and poison rules as `read`.
     pub async fn read_frame(&mut self) -> Result<Vec<u8>> {
-        // The first record is the handshake/RPC that establishes the
-        // session: bound the wait before its first byte, but leave later
-        // reads idle-safe (a connected phone may say nothing for minutes).
         let first_byte = match self.phase {
             ReadPhase::FirstRecord => Some(tokio::time::Instant::now() + CONTROL_READ_TIMEOUT),
             ReadPhase::Streaming => None,
         };
         self.read_frame_before(first_byte).await
-    }
-
-    /// Reads one record with a deadline that also covers the arrival of its
-    /// first byte. Once any byte arrives, the rest of the record shares that
-    /// same deadline.
-    pub async fn read_with_timeout(&mut self, timeout: Duration) -> Result<Record> {
-        let payload = self
-            .read_frame_before(Some(tokio::time::Instant::now() + timeout))
-            .await?;
-        match Record::decode(&payload) {
-            Ok(record) => Ok(record),
-            Err(error) => {
-                self.poison();
-                Err(error.into())
-            }
-        }
     }
 
     async fn read_frame_before(
@@ -547,8 +476,6 @@ impl Control {
         if self.poisoned {
             return Err(Box::new(ControlError::Protocol("control stream poisoned")));
         }
-        // Preserve partial input across select! cancellation (read_exact would
-        // otherwise lose partial framing when media/destination demand wins).
         self.fill_to(4, first_byte).await?;
         let size =
             u32::from_be_bytes(self.input[..4].try_into().expect("four-byte prefix")) as usize;
@@ -585,8 +512,6 @@ impl Control {
             };
             let n = match outcome {
                 Err(elapsed) => {
-                    // Any read timeout poisons: the peer's framing cadence
-                    // can no longer be trusted within this stream.
                     self.poison();
                     return Err(elapsed.into());
                 }
@@ -606,9 +531,6 @@ impl Control {
                 Ok(Ok(Some(n))) => n,
             };
             if n > 0 && self.started.is_none() {
-                // First byte of a new record: anchor the rate-limit window
-                // here, not at record completion, so byte-trickling across
-                // a window boundary cannot bypass the 32 records/s limit.
                 let now = tokio::time::Instant::now();
                 if now.duration_since(self.window) >= Duration::from_secs(1) {
                     self.window = now;
@@ -640,8 +562,6 @@ struct MediaSlot {
     buffer: Arc<bytes::BytesMut>,
 }
 
-/// Fixed-capacity datagram sender. Each slot owns one preallocated buffer and
-/// is reusable as soon as Quinn releases its last view of that buffer.
 pub struct MediaSender {
     slots: [MediaSlot; MEDIA_SLOTS],
     dropped: u64,
@@ -663,19 +583,14 @@ impl Default for MediaSender {
     }
 }
 impl MediaSender {
-    /// Frames not submitted because every preallocated slot was still in flight.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
-    /// Packets dropped for exceeding the path datagram limit.
     pub fn oversized(&self) -> u64 {
         self.oversized
     }
 
-    /// Records a frame dropped before `send` because the path limit cannot
-    /// carry even the smallest encode (see `Encoder::fits`). Counted exactly
-    /// like an oversize drop inside `send`, so telemetry/adaptation react.
     pub fn note_oversized(&mut self) {
         self.dropped = self.dropped.saturating_add(1);
         self.oversized = self.oversized.saturating_add(1);
@@ -688,29 +603,19 @@ impl MediaSender {
                 .unwrap_or(0)
                 .min(MAX_DATAGRAM)
         {
-            // Oversize for the current path is congestion, not a fatal
-            // transport error: drop the frame and let encoder.adapt react.
             self.dropped = self.dropped.saturating_add(1);
             self.oversized = self.oversized.saturating_add(1);
             return Ok(false);
-        }
-        // Capture callbacks can contain several codec frames. On a single-thread
-        // runtime the connection driver cannot drain the first slots until we
-        // yield; treating that scheduling delay as congestion drops clean audio.
-        if self
-            .slots
-            .iter()
-            .all(|slot| Arc::strong_count(&slot.buffer) != 1)
-        {
-            tokio::task::yield_now().await;
         }
         let Some(slot) = self
             .slots
             .iter_mut()
             .find(|slot| Arc::strong_count(&slot.buffer) == 1)
         else {
-            self.dropped = self.dropped.saturating_add(1);
-            return Ok(false);
+            connection
+                .send_datagram_wait(bytes::Bytes::copy_from_slice(packet))
+                .await?;
+            return Ok(true);
         };
         let buffer = Arc::get_mut(&mut slot.buffer).expect("slot has no outstanding views");
         buffer[..packet.len()].copy_from_slice(packet);
@@ -729,8 +634,6 @@ mod tests {
         let socket = bind_udp("[::]:0".parse().unwrap()).unwrap();
         let port = socket.local_addr().unwrap().port();
         let phone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        // A dual-stack listener accepts an IPv4 datagram; the reply proves the
-        // peer address maps back to the sending socket.
         phone
             .send_to(b"omamic", ("127.0.0.1", port))
             .expect("ipv4 reachable through the ipv6 wildcard");

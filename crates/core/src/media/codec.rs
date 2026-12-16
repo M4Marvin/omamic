@@ -5,9 +5,6 @@ use std::time::{Duration, Instant};
 /// Decoder complexity at which libopus 1.6 uses the DNN-based packet loss
 /// concealment instead of the old fallback synthesizer.
 const DEEP_PLC_COMPLEXITY: u8 = 5;
-/// A redundant tail carries a two-byte length. It may be any frame that
-/// fits a datagram: stereo frames at high bitrate pass 255 bytes, so one
-/// byte is not enough.
 const MAX_TAIL: usize = MAX_DATAGRAM - HEADER;
 
 fn channels(stream: Stream) -> Channels {
@@ -17,9 +14,6 @@ fn channels(stream: Stream) -> Channels {
     }
 }
 
-/// Splits a media payload into its primary frame and, when the header said
-/// the packet carries one, the redundant copy of the previous frame.
-/// Layout: `[primary frame][previous frame][previous length as u16]`.
 pub fn payload_parts(
     payload: &[u8],
     redundant: bool,
@@ -46,15 +40,12 @@ pub struct Encoder {
     timestamp: u64,
     bitrate: i32,
     adapted_at: Instant,
-    /// The previous frame's payload, sent again with the next packet.
     previous: Option<(usize, [u8; MAX_TAIL])>,
 }
 impl Encoder {
     pub fn try_new(config: Config) -> Result<Self, &'static str> {
         Self::try_new_at(config, Instant::now())
     }
-    /// Creates an encoder whose adaptation clock starts at `now`, so tests
-    /// can drive `adapt` deterministically.
     pub fn try_new_at(config: Config, now: Instant) -> Result<Self, &'static str> {
         // CELT-only: these bitrates never select SILK, and the other
         // applications add 4 ms of encoder lookahead for mode switching.
@@ -86,8 +77,6 @@ impl Encoder {
             previous: None,
         })
     }
-    /// Follows congestion: a packet the transport dropped lowers the bitrate
-    /// at most once a second, and ten seconds without drops raise it again.
     pub fn adapt(&mut self, sent: bool, now: Instant) -> Result<(), &'static str> {
         let since = now
             .checked_duration_since(self.adapted_at)
@@ -118,22 +107,14 @@ impl Encoder {
         self.bitrate = next;
         Ok(())
     }
-    /// Smallest datagram `encode` can take at the current bitrate: header
-    /// plus one second of media at `bitrate` bits/s over 8000 (10 ms frames).
     pub fn min_frame_bytes(&self) -> usize {
         HEADER + self.bitrate as usize / 800
     }
 
-    /// Whether `limit` can carry even the smallest frame right now. A
-    /// transiently tight path limit fails this check: callers drop the frame
-    /// and step the bitrate down instead of failing the session.
     pub fn fits(&self, limit: usize) -> bool {
         limit >= self.min_frame_bytes()
     }
 
-    /// Encodes one frame into `[header][primary][previous length][previous]`,
-    /// repeating the last frame so a single lost datagram costs nothing. A
-    /// tail too long or a path too small simply ships without it.
     pub fn encode(
         &mut self,
         pcm: &[f32],
@@ -290,9 +271,6 @@ mod tests {
             let pcm = [0.0; FRAME * 2];
             let pcm = &pcm[..FRAME * config.channels()];
             let mut packet = [0; MAX_DATAGRAM];
-            // A zero/tight path MTU cannot carry any frame, at any bitrate:
-            // callers use fits() to drop the frame gracefully (step the
-            // bitrate down) rather than letting encode's Err kill the session.
             assert!(!encoder.fits(0));
             assert!(!encoder.fits(50));
             assert!(encoder.encode(pcm, &mut packet, 0).is_err());
@@ -316,7 +294,6 @@ mod tests {
         let (header, _) = Header::parse(&packet[..first], config, MAX_DATAGRAM).unwrap();
         assert!(!header.redundant, "the first packet has no previous frame");
 
-        // Second packet: primary frame 1 plus a redundant copy of frame 0.
         let second = encoder.encode(&pcm, &mut packet, MAX_DATAGRAM).unwrap();
         let (header, payload) = Header::parse(&packet[..second], config, MAX_DATAGRAM).unwrap();
         assert!(header.redundant);
@@ -324,7 +301,6 @@ mod tests {
         let tail = tail.expect("flagged packets carry a tail");
         assert!(primary.len() < payload.len());
 
-        // Both parts decode to whole frames.
         let mut out = [0.0; FRAME];
         decoder.decode(primary, &mut out).unwrap();
         decoder.decode(tail, &mut out).unwrap();
@@ -341,7 +317,6 @@ mod tests {
         encoder.encode(&pcm, &mut packet, MAX_DATAGRAM).unwrap();
         let plain = encoder.encode(&pcm, &mut packet, MAX_DATAGRAM).unwrap();
         assert!(plain > HEADER);
-        // Just enough for one frame at the floor bitrate, no room for a tail.
         let tight = HEADER + encoder.bitrate as usize / 800 + 40;
         let size = encoder.encode(&pcm, &mut packet, tight).unwrap();
         let (header, payload) = Header::parse(&packet[..size], config, tight).unwrap();
@@ -355,24 +330,16 @@ mod tests {
     }
     #[test]
     fn malformed_redundant_payload_is_rejected() {
-        // Too short to carry a tail length.
         assert!(payload_parts(&[1, 2, 3], true).is_err());
-        // Tail length corrupt: zero.
         assert!(payload_parts(&[1, 2, 3, 4, 0, 0], true).is_err());
-        // Tail length corrupt: claims more than the payload holds.
         let mut corrupt = vec![1u8; 10];
         corrupt[8..].copy_from_slice(&100u16.to_be_bytes());
         assert!(payload_parts(&corrupt, true).is_err());
-        // Non-redundant payloads pass through untouched either way.
         assert_eq!(payload_parts(&[1, 2, 3], false).unwrap().0, [1, 2, 3]);
     }
 
     #[test]
     fn plc_decode_after_history_runs_cleanly_without_fec_signaling() {
-        // CELT-only encoding emits no in-band FEC redundancy (removed as a
-        // no-op in 1C); loss recovery is the redundant tail plus libopus
-        // DNN PLC on empty decode. Pin that PLC after real history runs
-        // cleanly and is not silent.
         let config = Config {
             stream: Stream::Mic,
             epoch: NonZeroU32::MIN,
@@ -410,7 +377,6 @@ mod tests {
         let started = Instant::now();
         let mut encoder = Encoder::try_new_at(config, started).unwrap();
         let ceiling = encoder.bitrate;
-        // Reduction requires strictly more than one second without a send.
         encoder
             .adapt(false, started + Duration::from_millis(999))
             .unwrap();
@@ -423,7 +389,6 @@ mod tests {
         encoder.adapt(false, dropped_at).unwrap();
         let reduced = encoder.bitrate;
         assert!(reduced < ceiling);
-        // Recovery requires strictly more than ten clean seconds.
         encoder
             .adapt(true, dropped_at + Duration::from_millis(9_999))
             .unwrap();

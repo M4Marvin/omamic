@@ -3,9 +3,17 @@ use omamic_core::{
         codec::Encoder,
         receiver::{CHUNK, Receiver},
     },
-    protocol::*,
-    session::{Session, Trust},
+    protocol::{Config, FRAME, MAX_CONTROL, MAX_DATAGRAM, Stream},
     transport::{self, Control, Result},
+};
+use omamic_state::{
+    session::StreamSession,
+    trust::{SavedPeer, TrustStore},
+    types::{CertDer, Code, DisplayName, Epoch, ReqId, Revision, Stream as StateStream, UnixSecs},
+    wire::{
+        ClientMessage, ClientRecord, ServerRecord, ServerReply, decode_client, decode_server,
+        encode_client, encode_server,
+    },
 };
 use std::{
     num::NonZeroU32,
@@ -18,8 +26,6 @@ fn identity() -> (Vec<u8>, Vec<u8>) {
     (id.cert.der().to_vec(), id.signing_key.serialize_der())
 }
 
-/// A phone clock fast by two hours mints a certificate that starts in the
-/// desktop's future; the handshake must survive the disagreement.
 #[tokio::test(flavor = "current_thread")]
 async fn phone_clock_drift_does_not_break_the_handshake() -> Result<()> {
     let mut phone = rcgen::CertificateParams::new(vec!["omamic.local".into()])?;
@@ -37,8 +43,6 @@ async fn phone_clock_drift_does_not_break_the_handshake() -> Result<()> {
     round_trip(server, &mut client).await
 }
 
-/// An expired pinned desktop certificate is still the pinned one; the
-/// validity window must not break a reconnecting phone.
 #[tokio::test(flavor = "current_thread")]
 async fn expired_pinned_desktop_does_not_break_the_handshake() -> Result<()> {
     let mut desktop = rcgen::CertificateParams::new(vec!["omamic.local".into()])?;
@@ -56,11 +60,6 @@ async fn expired_pinned_desktop_does_not_break_the_handshake() -> Result<()> {
     round_trip(server, &mut client).await
 }
 
-/// Connects `client` to `server` and requires a datagram round trip. The
-/// server verifies the client cert only after both sides' TLS is done, so a
-/// rejection lands after connect() has already returned; a server that
-/// rejected the certificate closes the connection first, and the echo never
-/// comes.
 async fn round_trip(server: quinn::Endpoint, client: &mut quinn::Endpoint) -> Result<()> {
     let echo = server.clone();
     let server_task = tokio::spawn(async move {
@@ -72,8 +71,6 @@ async fn round_trip(server: quinn::Endpoint, client: &mut quinn::Endpoint) -> Re
             .expect("the server completes the handshake");
         let frame = connection.read_datagram().await.expect("the server reads");
         let _ = connection.send_datagram(frame);
-        // Dropping the connection closes it; hold it open until the client
-        // confirms the echo arrived.
         let _ = connection.read_datagram().await;
     });
     let address = server.local_addr()?;
@@ -138,13 +135,22 @@ async fn connect(
     let control = Control::new(c.open_bi().await?);
     Ok((c, control))
 }
-async fn rpc(control: &mut Control, id: u32, message: Message) -> Result<Message> {
-    control.write(&Record::new(id, message)).await?;
-    Ok(control.read().await?.message)
+async fn rpc(control: &mut Control, id: u32, message: ClientMessage) -> Result<ServerReply> {
+    let record = ClientRecord::new(ReqId::new(id).unwrap(), message);
+    let framed = encode_client(&record).map_err(|e| -> transport::Error { e.into() })?;
+    control.write_frame(&framed[4..]).await?;
+    let payload = control.read_frame().await?;
+    let mut framed = Vec::with_capacity(payload.len() + 4);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    match decode_server(&framed).map_err(|e| -> transport::Error { e.into() })? {
+        ServerRecord::Reply { message, .. } => Ok(message),
+        _ => panic!("expected reply"),
+    }
 }
 
-async fn open_session(control: &mut Control) -> Result<Message> {
-    rpc(control, 1, Message::GetState {}).await
+async fn open_session(control: &mut Control) -> Result<ServerReply> {
+    rpc(control, 1, ClientMessage::GetState {}).await
 }
 
 async fn control_pair() -> Result<(
@@ -172,29 +178,26 @@ async fn control_pair() -> Result<(
     let incoming = incoming?;
     let outgoing = outgoing?;
     let client_control = Control::new(outgoing.open_bi().await?);
-    // An opened-but-idle stream is invisible to accept_bi until the first
-    // data arrives, so accepting eagerly here deadlocks against the test's
-    // first write. Spawn the accept; tests await it after writing.
     let incoming_for_accept = incoming.clone();
     let server_accept = tokio::spawn(async move { incoming_for_accept.accept_bi().await });
     Ok(((outgoing, client_control), (incoming, server_accept)))
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn control_read_with_timeout_caps_after_first_byte() -> Result<()> {
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn control_first_record_times_out_and_poisons() -> Result<()> {
     let ((_client_connection, mut client), (_server_connection, server_accept)) =
         control_pair().await?;
     client.send.write_all(&[0]).await?;
     let mut server_control = Control::new(server_accept.await??);
-    let start = std::time::Instant::now();
-    let result = server_control
-        .read_with_timeout(Duration::from_millis(80))
-        .await;
-    assert!(result.is_err(), "stalled record must time out");
+    let error = server_control.read_frame().await.unwrap_err();
     assert!(
-        start.elapsed() < Duration::from_millis(250),
-        "took {:?}",
-        start.elapsed()
+        error.to_string().contains("timed out") || error.to_string().contains("elapsed"),
+        "first record timeout must surface, got: {error}"
+    );
+    let error = server_control.read_frame().await.unwrap_err();
+    assert!(
+        error.to_string().contains("poisoned"),
+        "timeout must poison the stream, got: {error}"
     );
     Ok(())
 }
@@ -205,8 +208,8 @@ async fn control_poisoned_after_bad_length_does_not_replay() -> Result<()> {
         control_pair().await?;
     client.send.write_all(&u32::MAX.to_be_bytes()).await?;
     let mut server_control = Control::new(server_accept.await??);
-    assert!(server_control.read().await.is_err());
-    let error = server_control.read().await.unwrap_err();
+    assert!(server_control.read_frame().await.is_err());
+    let error = server_control.read_frame().await.unwrap_err();
     assert!(
         error.to_string().contains("poisoned"),
         "second read must fail as poisoned, got: {error}"
@@ -220,22 +223,12 @@ async fn control_byte_trickle_times_out_and_poisons_paused() -> Result<()> {
         control_pair().await?;
     client.send.write_all(&[0]).await?;
     let mut server_control = Control::new(server_accept.await??);
-    let start = tokio::time::Instant::now();
-    let error = server_control
-        .read_with_timeout(Duration::from_millis(100))
-        .await
-        .unwrap_err();
-    assert!(
-        start.elapsed() < Duration::from_millis(250),
-        "took {:?}",
-        start.elapsed()
-    );
+    let error = server_control.read_frame().await.unwrap_err();
     assert!(
         error.to_string().contains("timed out") || error.to_string().contains("elapsed"),
         "trickle timeout must be the cause, got: {error}"
     );
-    client.send.write_all(&[0, 0, 1, b'x']).await?;
-    let error = server_control.read().await.unwrap_err();
+    let error = server_control.read_frame().await.unwrap_err();
     assert!(
         error.to_string().contains("poisoned"),
         "read after trickle timeout must stay poisoned, got: {error}"
@@ -286,12 +279,12 @@ async fn control_bad_length_poisons_paused() -> Result<()> {
         .write_all(&((MAX_CONTROL as u32 + 1).to_be_bytes()))
         .await?;
     let mut server_control = Control::new(server_accept.await??);
-    let error = server_control.read().await.unwrap_err();
+    let error = server_control.read_frame().await.unwrap_err();
     assert!(
         error.to_string().contains("length"),
         "oversize length prefix must be rejected, got: {error}"
     );
-    let error = server_control.read().await.unwrap_err();
+    let error = server_control.read_frame().await.unwrap_err();
     assert!(
         error.to_string().contains("poisoned"),
         "bad length must poison, got: {error}"
@@ -381,22 +374,40 @@ const PLAYBACK: Config = Config {
     epoch: NonZeroU32::MIN,
 };
 
-/// Ends a connection with `code`, after the phone has read it.
-async fn refuse(control: &mut Control, code: Code) -> Result<()> {
-    control
-        .write(&Record::new(1, Message::Error { code }))
-        .await?;
+fn state_stream(stream: Stream) -> StateStream {
+    match stream {
+        Stream::Mic => StateStream::Mic,
+        Stream::Playback => StateStream::Playback,
+    }
+}
+
+fn state_epoch(epoch: NonZeroU32) -> Epoch {
+    Epoch::new(epoch.get()).expect("nonzero epoch")
+}
+
+fn framed_payload(payload: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(payload.len() + 4);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(payload);
+    framed
+}
+
+async fn refuse(control: &mut Control, id: ReqId, code: Code) -> Result<()> {
+    let record = ServerRecord::Reply {
+        id,
+        message: ServerReply::Error { code },
+    };
+    let encoded = encode_server(&record).map_err(|e| -> transport::Error { e.into() })?;
+    control.write_frame(&encoded[4..]).await?;
     control.send.finish()?;
     let _ = control.send.stopped().await;
     Ok(())
 }
 
-/// Serves one phone at a time: strangers are unauthorized and a second
-/// trusted phone is busy.
 fn listen(
     server: quinn::Endpoint,
-    trust: Arc<RwLock<Trust>>,
-    session: Arc<tokio::sync::Mutex<Session>>,
+    trust: Arc<RwLock<TrustStore>>,
+    session: Arc<tokio::sync::Mutex<StreamSession>>,
 ) -> tokio::task::JoinHandle<()> {
     let occupied = Arc::new(tokio::sync::Mutex::new(false));
     tokio::spawn(async move {
@@ -416,18 +427,33 @@ fn listen(
                 };
                 let result = async {
                     let mut control = Control::new(c.accept_bi().await?);
-                    let request = control.read().await?;
-                    assert!(matches!(request.message, Message::GetState {}));
-                    let cert = transport::peer_certificate(&c)?;
+                    let payload = control.read_frame().await?;
+                    let request = decode_client(&framed_payload(&payload))
+                        .map_err(|e| -> transport::Error { e.into() })?;
+                    assert!(matches!(request.message, ClientMessage::GetState {}));
+                    let cert =
+                        CertDer::new(transport::peer_certificate(&c)?).ok_or("peer certificate")?;
                     if !trust.read().unwrap().contains(&cert) {
-                        return refuse(&mut control, Code::Unauthorized).await;
+                        return refuse(&mut control, request.id, Code::Unauthorized).await;
                     }
                     if std::mem::replace(&mut *occupied.lock().await, true) {
-                        return refuse(&mut control, Code::Busy).await;
+                        return refuse(&mut control, request.id, Code::Busy).await;
                     }
+                    let owner = session.lock().await;
+                    let reply = ServerRecord::Reply {
+                        id: request.id,
+                        message: ServerReply::Status {
+                            revision: owner.revision(),
+                            running: owner.running(),
+                        },
+                    };
+                    drop(owner);
+                    let encoded =
+                        encode_server(&reply).map_err(|e| -> transport::Error { e.into() })?;
+                    control.write_frame(&encoded[4..]).await?;
                     let result = serve(&c, &mut control, &session).await;
                     *occupied.lock().await = false;
-                    *session.lock().await = Session::new(0);
+                    *session.lock().await = StreamSession::new(Revision(0));
                     result
                 }
                 .await;
@@ -449,8 +475,6 @@ fn phone_client(desktop: &[u8], phone: Vec<u8>, key: Vec<u8>) -> Result<quinn::E
     Ok(endpoint)
 }
 
-/// Sends the phone's microphone for 2.2 s while it listens to the computer.
-/// Returns the packets it received and the energy it rendered from them.
 async fn duplex(c: &quinn::Connection) -> Result<(u32, f64)> {
     let mut encoder = Encoder::try_new(MIC)?;
     let mut sender = transport::MediaSender::default();
@@ -486,56 +510,79 @@ async fn exercise() -> Result<()> {
     let (cert, key) = identity();
     let (phone, phone_key) = identity();
     let trust = Arc::new(RwLock::new(
-        Trust::default().approve(&phone, "Phone", 0, None).unwrap(),
+        TrustStore::from_persisted(vec![SavedPeer::new(
+            CertDer::new(phone.clone()).expect("phone cert"),
+            DisplayName::new("Phone").expect("phone name"),
+            UnixSecs(0),
+        )])
+        .expect("trust store"),
     ));
     let server = transport::server_endpoint_v3(
         transport::server_v3(cert.clone(), key)?,
         "127.0.0.1:0".parse()?,
     )?;
     let addr = server.local_addr()?;
-    let session = Arc::new(tokio::sync::Mutex::new(Session::new(0)));
+    let session = Arc::new(tokio::sync::Mutex::new(StreamSession::new(Revision(0))));
     let accept = listen(server.clone(), trust.clone(), session);
     let client = phone_client(&cert, phone.clone(), phone_key)?;
     let (c, mut control) = connect(&client, addr).await?;
     assert!(matches!(
         open_session(&mut control).await?,
-        Message::Status { .. }
+        ServerReply::Status { .. }
     ));
-    assert!(trust.read().unwrap().contains(&phone));
+    assert!(
+        trust
+            .read()
+            .unwrap()
+            .contains(&CertDer::new(phone.clone()).expect("phone cert"))
+    );
     let (stranger, stranger_key) = identity();
     let stranger_client = phone_client(&cert, stranger, stranger_key)?;
     let (_stranger_connection, mut stranger_control) = connect(&stranger_client, addr).await?;
     assert!(matches!(
         open_session(&mut stranger_control).await?,
-        Message::Error {
+        ServerReply::Error {
             code: Code::Unauthorized
         }
     ));
-    let routes = rpc(&mut control, 3, Message::Capabilities { desktop: None }).await?;
-    assert!(matches!(routes, Message::Capabilities { desktop: None }));
+    let routes = rpc(&mut control, 3, ClientMessage::Capabilities {}).await?;
+    assert!(matches!(
+        routes,
+        ServerReply::Capabilities { desktop: None }
+    ));
     let (second, mut second_control) = connect(&client, addr).await?;
     assert!(matches!(
         open_session(&mut second_control).await?,
-        Message::Error { code: Code::Busy }
+        ServerReply::Error { code: Code::Busy }
     ));
     second.close(0u8.into(), b"done");
     for config in [MIC, PLAYBACK] {
-        let started = rpc(&mut control, 4, Message::Start(config)).await?;
-        assert!(
-            matches!(started, Message::Status { running, .. } if running[config.index()] == Some(config))
-        );
+        let started = rpc(
+            &mut control,
+            4,
+            ClientMessage::Start {
+                stream: state_stream(config.stream),
+                epoch: state_epoch(config.epoch),
+            },
+        )
+        .await?;
+        assert!(matches!(
+            started,
+            ServerReply::Status { running, .. }
+                if running.epoch(state_stream(config.stream)) == Some(state_epoch(config.epoch))
+        ));
     }
     let (received, energy) = duplex(&c).await?;
     assert!(
         received > 180 && energy > 10.0,
         "{received} packets, energy {energy}"
     );
-    let stop = Message::Stop {
-        stream: Stream::Mic,
+    let stop = ClientMessage::Stop {
+        stream: StateStream::Mic,
     };
     assert!(matches!(
         rpc(&mut control, 5, stop).await?,
-        Message::Status { .. }
+        ServerReply::Status { .. }
     ));
     c.close(0u8.into(), b"done");
     server.close(0u8.into(), b"done");
@@ -546,17 +593,8 @@ async fn exercise() -> Result<()> {
 async fn serve(
     c: &quinn::Connection,
     control: &mut Control,
-    session: &tokio::sync::Mutex<Session>,
+    session: &tokio::sync::Mutex<StreamSession>,
 ) -> Result<()> {
-    control
-        .write(&Record::new(
-            1,
-            Message::Status {
-                revision: 0,
-                running: [None; 2],
-            },
-        ))
-        .await?;
     let mut receiver = Receiver::try_new(MIC)?;
     let mut encoder = Encoder::try_new(PLAYBACK)?;
     let mut sender = transport::MediaSender::default();
@@ -569,35 +607,52 @@ async fn serve(
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            request = control.read() => {
-                let request = request?;
+            request = control.read_frame() => {
+                let payload = request?;
+                let request = decode_client(&framed_payload(&payload))
+                    .map_err(|e| -> transport::Error { e.into() })?;
                 let mut owner = session.lock().await;
                 let message = match request.message {
-                    Message::Capabilities { .. } => Message::Capabilities { desktop: None },
-                    Message::Start(config) => { owner.start(config).map_err(|_| "start")?; Message::Status { revision:0,running:owner.running } }
-                    Message::Stop { stream } => {
-                        assert!(energy > 10.0); owner.stop(stream);
-                        receiver.clear(); Message::Status { revision:0,running:owner.running }
+                    ClientMessage::Capabilities {} => ServerReply::Capabilities { desktop: None },
+                    ClientMessage::Start { stream, epoch } => match owner.start(stream, epoch) {
+                        Ok(()) => ServerReply::Status {
+                            revision: owner.revision(),
+                            running: owner.running(),
+                        },
+                        Err(code) => ServerReply::Error { code },
+                    },
+                    ClientMessage::Stop { stream } => {
+                        assert!(energy > 10.0);
+                        owner.stop(stream);
+                        ServerReply::Status {
+                            revision: owner.revision(),
+                            running: owner.running(),
+                        }
                     }
-                    _ => Message::Error { code:Code::Unsupported },
+                    _ => ServerReply::Error { code: Code::Unsupported },
                 };
-                drop(owner); control.write(&Record::new(request.request_id,message)).await?;
+                drop(owner);
+                let record = ServerRecord::Reply { id: request.id, message };
+                let encoded = encode_server(&record).map_err(|e| -> transport::Error { e.into() })?;
+                control.write_frame(&encoded[4..]).await?;
             }
             packet = c.read_datagram() => {
                 let packet = packet?;
-                if session.lock().await.running[0].is_some() { receiver.push(&packet,start.elapsed().as_secs_f64())?; }
+                if session.lock().await.running().mic.is_some() {
+                    receiver.push(&packet, start.elapsed().as_secs_f64())?;
+                }
             }
             _ = clock.tick() => {
                 let owner = session.lock().await;
-                if owner.running[0].is_some() {
+                if owner.running().mic.is_some() {
                     for _ in 0..FRAME / CHUNK {
                         receiver.render(start.elapsed().as_secs_f64(), &mut out)?;
                         energy += out.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
                     }
                 }
-                if owner.running[1].is_some() {
-                    let size = encoder.encode(&signal,&mut packet,c.max_datagram_size().unwrap_or(0))?;
-                    sender.send(c,&packet[..size]).await?;
+                if owner.running().playback.is_some() {
+                    let size = encoder.encode(&signal, &mut packet, c.max_datagram_size().unwrap_or(0))?;
+                    sender.send(c, &packet[..size]).await?;
                 }
             }
         }

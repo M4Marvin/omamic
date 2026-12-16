@@ -1,17 +1,7 @@
-//! Symmetric output sanitizer + soft limiter shared by every receiver
-//! output path. Allocation-free and stateless by design: `reset()` is a
-//! no-op, so a fresh instance is indistinguishable from a reset one and no
-//! stale gain state can survive a stream reset.
-/// Soft-clip knee: samples up to this pass through untouched.
 pub const KNEE: f32 = 0.95;
-/// Absolute ceiling enforced on every output sample.
 pub const CEILING: f32 = 1.0;
-/// Pre-ASRC spike clamp bound.
 pub const PRE_ASRC_CLAMP: f32 = 4.0;
 
-/// Sanitizes one sample before it enters the resampler: non-finite values
-/// become silence and extreme spikes are clamped, so a single bad frame can
-/// never poison the ASRC sinc history.
 pub fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() {
         sample.clamp(-PRE_ASRC_CLAMP, PRE_ASRC_CLAMP)
@@ -27,10 +17,7 @@ impl OutputLimiter {
     pub fn new() -> Self {
         Self
     }
-    /// Stateless by construction; reset equals a fresh instance.
     pub fn reset(&self) {}
-    /// One sample through the sanitizer + soft clipper. The result is
-    /// always finite and within `[-CEILING, CEILING]`.
     pub fn process(&self, sample: f32) -> f32 {
         if !sample.is_finite() {
             return 0.0;

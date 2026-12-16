@@ -1,5 +1,3 @@
-//! Real-time-safe wakeup from an audio callback; signals coalesce.
-
 use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -81,7 +79,6 @@ impl Wake {
     }
 }
 
-/// Must be created inside a Tokio runtime.
 pub struct WakeListener {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fd: tokio::io::unix::AsyncFd<Wake>,

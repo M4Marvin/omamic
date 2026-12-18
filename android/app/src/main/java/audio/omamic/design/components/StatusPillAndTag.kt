@@ -24,6 +24,7 @@ enum class StatusPillTone {
     POSITIVE,
     WARNING,
     DANGER,
+    ACCENT,
 }
 
 @Composable
@@ -41,9 +42,15 @@ fun StatusPill(
             StatusPillTone.POSITIVE -> colors.status.positive to colors.status.positiveSubtle
             StatusPillTone.WARNING -> colors.status.warning to colors.status.warningSubtle
             StatusPillTone.DANGER -> colors.status.danger to colors.status.dangerSubtle
+            StatusPillTone.ACCENT -> colors.accent.onSubtle to colors.accent.subtle
         }
     val shape = RoundedCornerShape(GeometryTokens.radius.full)
     val contentColor = disabledColor(foreground, enabled)
+    val dotColor =
+        disabledColor(
+            if (tone == StatusPillTone.ACCENT) colors.accent.primary else foreground,
+            enabled,
+        )
     Row(
         modifier =
             modifier
@@ -59,12 +66,12 @@ fun StatusPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(GeometryTokens.space.step1),
     ) {
-        if (showDot && tone == StatusPillTone.POSITIVE) {
+        if (showDot) {
             Box(
                 modifier =
                     Modifier.size(GeometryTokens.size.statusDot)
                         .clip(CircleShape)
-                        .background(contentColor)
+                        .background(dotColor)
             )
         }
         Text(text = label, style = TypeTokens.monoLabel, color = contentColor)

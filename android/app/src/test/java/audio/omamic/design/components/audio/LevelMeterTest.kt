@@ -1,5 +1,7 @@
 package audio.omamic.design.components.audio
 
+import audio.omamic.design.tokens.MotionTokens
+import kotlin.math.exp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -82,5 +84,50 @@ class LevelMeterTest {
 
         ballistics.update(-0.2f, 2100L)
         assertTrue(ballistics.clipLatched)
+    }
+
+    @Test
+    fun clipThresholdMatchesMotionTokensHalfDbBelowZero() {
+        val ballistics = MeterBallistics()
+        ballistics.update(MotionTokens.meterClipThresholdDb - 0.01f, 0L)
+        assertFalse(ballistics.clipLatched)
+
+        ballistics.update(MotionTokens.meterClipThresholdDb, 100L)
+        assertTrue(ballistics.clipLatched)
+    }
+
+    @Test
+    fun attackAndReleaseFollowExponentialBallistics() {
+        val attack = MeterBallistics()
+        attack.updateNanos(-40f, 0L)
+        assertEquals(-40f, attack.levelDbfs, 0.001f)
+
+        attack.updateNanos(-10f, 18_000_000L)
+        val oneTimeConstant = 1f - exp(-1f)
+        assertEquals(-40f + 30f * oneTimeConstant, attack.levelDbfs, 0.01f)
+
+        val release = MeterBallistics()
+        release.updateNanos(-10f, 0L)
+        release.updateNanos(-40f, 18_000_000L)
+        val fastReleaseDelta = -10f - release.levelDbfs
+        assertTrue(fastReleaseDelta < 5f)
+
+        val releaseTc = MeterBallistics()
+        releaseTc.updateNanos(-10f, 0L)
+        releaseTc.updateNanos(-40f, 180_000_000L)
+        assertEquals(-10f - 30f * oneTimeConstant, releaseTc.levelDbfs, 0.01f)
+    }
+
+    @Test
+    fun nullInputResetsLevelPeakAndClip() {
+        val ballistics = MeterBallistics()
+        ballistics.updateNanos(-0.2f, 1_000_000L)
+        assertTrue(ballistics.clipLatched)
+        assertEquals(-0.2f, ballistics.levelDbfs, 0.001f)
+
+        ballistics.updateNanos(null, 2_000_000L)
+        assertEquals(METER_MIN_DBFS, ballistics.levelDbfs, 0f)
+        assertEquals(METER_MIN_DBFS, ballistics.peakDbfs, 0f)
+        assertFalse(ballistics.clipLatched)
     }
 }

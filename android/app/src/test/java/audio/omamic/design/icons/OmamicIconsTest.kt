@@ -24,11 +24,12 @@ class OmamicIconsTest {
             "Check" to { OmamicIcons.Check },
             "Warning" to { OmamicIcons.Warning },
             "Desktop" to { OmamicIcons.Desktop },
+            "Usb" to { OmamicIcons.Usb },
         )
 
     @Test
     fun allIconsHaveExpectedViewportSizeNodesAndCachedInstances() {
-        assertEquals(14, allIcons.size)
+        assertEquals(15, allIcons.size)
 
         for ((name, provider) in allIcons) {
             val first = provider()

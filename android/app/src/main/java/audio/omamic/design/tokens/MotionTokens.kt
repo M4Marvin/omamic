@@ -17,6 +17,10 @@ object MotionTokens {
     const val meterClipThresholdDb: Float = -0.5f
     const val meterReadoutIntervalMillis: Long = 100L
     const val meterTraceSampleIntervalMillis: Long = 30L
+    const val meterAttackMillis: Float = 18f
+    const val meterReleaseMillis: Float = 180f
+    const val clockTickMillis: Long = 1000L
+    const val copiedBannerMillis: Long = 2000L
     const val faderDetentDeadband: Float = 0.03f
 
     val focusRingWidth = 2.dp

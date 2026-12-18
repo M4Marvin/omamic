@@ -54,12 +54,12 @@ fun PrimaryButton(
         size = size,
         fillWidth = fillWidth,
         interactionSource = interactionSource,
-        container = if (enabled) colors.accent.primary else colors.bg.surfaceSubtle,
+        container = if (enabled) colors.accent.primary else colors.component.disabledContainer,
         contentColor =
             if (enabled) {
                 colors.accent.onPrimary
             } else {
-                colors.fg.primary.copy(alpha = MotionTokens.disabledAlpha)
+                colors.component.disabledForeground
             },
         focusRingColor = colors.accent.onPrimary,
         borderColor = if (enabled) Color.Transparent else colors.border.subtle,

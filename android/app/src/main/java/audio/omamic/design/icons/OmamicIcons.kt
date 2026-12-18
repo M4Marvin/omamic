@@ -1695,4 +1695,176 @@ object OmamicIcons {
         }
 
     private var _desktop: ImageVector? = null
+
+    val Usb: ImageVector
+        get() {
+            if (_usb != null) return _usb!!
+            _usb =
+                ImageVector.Builder(
+                        name = "Usb",
+                        defaultWidth = GeometryTokens.size.iconLg,
+                        defaultHeight = GeometryTokens.size.iconLg,
+                        viewportWidth = 256f,
+                        viewportHeight = 256f,
+                    )
+                    .apply {
+                        path(fill = SolidColor(Color.Black)) {
+                            moveTo(252.44f, 121.34f)
+                            lineToRelative(-48f, -32f)
+                            arcTo(
+                                8f,
+                                8f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                192f,
+                                96f,
+                            )
+                            verticalLineToRelative(24f)
+                            horizontalLineTo(72f)
+                            verticalLineTo(72f)
+                            horizontalLineToRelative(33f)
+                            arcToRelative(
+                                32f,
+                                32f,
+                                0f,
+                                isMoreThanHalf = true,
+                                isPositiveArc = false,
+                                0f,
+                                -16f,
+                            )
+                            horizontalLineTo(72f)
+                            arcTo(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                56f,
+                                72f,
+                            )
+                            verticalLineToRelative(48f)
+                            horizontalLineTo(8f)
+                            arcToRelative(
+                                8f,
+                                8f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                0f,
+                                16f,
+                            )
+                            horizontalLineTo(56f)
+                            verticalLineToRelative(48f)
+                            arcToRelative(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                16f,
+                                16f,
+                            )
+                            horizontalLineToRelative(32f)
+                            verticalLineToRelative(8f)
+                            arcToRelative(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                16f,
+                                16f,
+                            )
+                            horizontalLineToRelative(32f)
+                            arcToRelative(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                16f,
+                                -16f,
+                            )
+                            verticalLineTo(176f)
+                            arcToRelative(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                -16f,
+                                -16f,
+                            )
+                            horizontalLineTo(120f)
+                            arcToRelative(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                -16f,
+                                16f,
+                            )
+                            verticalLineToRelative(8f)
+                            horizontalLineTo(72f)
+                            verticalLineTo(136f)
+                            horizontalLineTo(192f)
+                            verticalLineToRelative(24f)
+                            arcToRelative(
+                                8f,
+                                8f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                12.44f,
+                                6.66f,
+                            )
+                            lineToRelative(48f, -32f)
+                            arcToRelative(
+                                8f,
+                                8f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = false,
+                                0f,
+                                -13.32f,
+                            )
+                            close()
+                            moveTo(136f, 48f)
+                            arcToRelative(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = true,
+                                isPositiveArc = true,
+                                -16f,
+                                16f,
+                            )
+                            arcTo(
+                                16f,
+                                16f,
+                                0f,
+                                isMoreThanHalf = false,
+                                isPositiveArc = true,
+                                136f,
+                                48f,
+                            )
+                            close()
+                            moveTo(120f, 176f)
+                            horizontalLineToRelative(32f)
+                            verticalLineToRelative(32f)
+                            horizontalLineTo(120f)
+                            close()
+                            moveToRelative(88f, -30.95f)
+                            verticalLineTo(111f)
+                            lineToRelative(25.58f, 17f)
+                            close()
+                        }
+                    }
+                    .build()
+            return _usb!!
+        }
+
+    private var _usb: ImageVector? = null
 }

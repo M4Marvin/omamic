@@ -63,11 +63,12 @@ fun ListRow(
     val shape = RoundedCornerShape(GeometryTokens.radius.md)
     val container =
         when {
-            selected -> colors.accent.subtle
+            selected -> disabledColor(colors.component.selectedContainer, enabled)
             drawStandalone -> colors.bg.surface
             else -> Color.Transparent
         }
-    val borderColor = if (selected) colors.accent.primary else colors.border.subtle
+    val borderColor =
+        if (selected) disabledColor(colors.accent.primary, enabled) else colors.border.subtle
     val borderWidth = if (selected) GeometryTokens.stroke.active else GeometryTokens.stroke.hairline
     val clickModifier =
         if (onClick != null) {
@@ -108,7 +109,10 @@ fun ListRow(
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
-                        .padding(horizontal = GeometryTokens.space.step4)
+                        .padding(
+                            horizontal = GeometryTokens.space.step4,
+                            vertical = GeometryTokens.space.step2,
+                        )
                         .graphicsLayer { alpha = if (enabled) 1f else MotionTokens.disabledAlpha },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(GeometryTokens.space.step3),

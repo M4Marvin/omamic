@@ -5,22 +5,29 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import audio.omamic.R
 import audio.omamic.SessionController
 import audio.omamic.UiState
@@ -31,17 +38,22 @@ import audio.omamic.design.components.OmamicBottomSheet
 import audio.omamic.design.components.OmamicSwitch
 import audio.omamic.design.components.SegmentOption
 import audio.omamic.design.components.SegmentedControl
+import audio.omamic.design.components.SurfaceCard
 import audio.omamic.design.components.audio.LevelMeter
 import audio.omamic.design.components.audio.LevelMeterVariant
 import audio.omamic.design.components.audio.PrecisionFader
+import audio.omamic.design.icons.OmamicIcons
 import audio.omamic.design.theme.LocalThemeColors
 import audio.omamic.design.tokens.GeometryTokens
 import audio.omamic.design.tokens.TypeTokens
 import audio.omamic.native.Suppression
 import audio.omamic.native.VoiceDraft
 import audio.omamic.native.VoiceEdit
+import audio.omamic.ui.captureSourceLabel
 import audio.omamic.ui.captureSourceOptions
 import audio.omamic.ui.console.MeterController
+import audio.omamic.ui.console.MicChannelState
+import audio.omamic.ui.console.micState
 import audio.omamic.ui.suppressionLabel
 import audio.omamic.ui.voiceRuntimeIsWarning
 import audio.omamic.ui.voiceRuntimeLabel
@@ -60,7 +72,6 @@ internal fun VoiceDspSheet(
     LaunchedEffect(visible) { if (visible) controller.refreshRoutes() }
     val colors = LocalThemeColors.current
     val draft = ui.voiceDraft
-    val routes = ui.snapshot?.desktopRoutes
     OmamicBottomSheet(
         visible = visible,
         title = stringResource(R.string.voice_title),
@@ -81,6 +92,7 @@ internal fun VoiceDspSheet(
                     hapticsEnabled = hapticsEnabled,
                 )
             }
+            PhoneInputModeSection(ui = ui, controller = controller, enabled = !ui.inUse)
         },
     )
 }
@@ -94,6 +106,7 @@ private fun VoiceControls(
     hapticsEnabled: Boolean,
 ) {
     val colors = LocalThemeColors.current
+    val resources = LocalResources.current
     val routes = ui.snapshot?.desktopRoutes
     val controlEnabled = ui.connected && !ui.inUse
     val algorithms = routes?.suppressionAlgorithms.orEmpty()
@@ -106,26 +119,49 @@ private fun VoiceControls(
                     controlEnabled && (value == Suppression.NONE || algorithms.contains(value)),
             )
         }
-    Row(
+    val micLive = micState(ui) == MicChannelState.LIVE
+    val peakText =
+        if (micLive) {
+            String.format(Locale.US, "%.1f", meter.readoutDbfs())
+        } else {
+            stringResource(R.string.console_peak_placeholder)
+        }
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(GeometryTokens.space.step2),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(GeometryTokens.space.step1),
     ) {
-        Text(
-            text = stringResource(R.string.voice_input_meter),
-            style = TypeTokens.monoMicro,
-            color = colors.fg.muted,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.voice_input_meter).uppercase(),
+                style = TypeTokens.monoMicro,
+                color = colors.fg.muted,
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(GeometryTokens.space.step1),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(text = peakText, style = TypeTokens.monoLabel, color = colors.fg.primary)
+                Text(
+                    text = stringResource(R.string.console_db),
+                    style = TypeTokens.monoMicro,
+                    color = colors.fg.muted,
+                )
+            }
+        }
         LevelMeter(
             levelDbfsProvider = meter::levelDbfs,
             peakDbfsProvider = meter::peakDbfs,
             variant = LevelMeterVariant.COMPACT,
             muted = ui.settings.muted,
-            clipLatched = false,
-            onClearClip = null,
+            clipLatched = meter.clipLatched,
+            onClearClip = meter::clearClip,
             hapticsEnabled = hapticsEnabled,
-            showClipBadge = false,
-            modifier = Modifier.weight(1f),
+            showClipBadge = true,
+            modifier = Modifier.fillMaxWidth(),
         )
     }
     Text(
@@ -140,24 +176,20 @@ private fun VoiceControls(
         enabled = controlEnabled,
     )
     val runtime = routes?.voiceRuntime
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(GeometryTokens.space.step3),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = stringResource(R.string.voice_runtime),
-            style = TypeTokens.bodySmall,
-            color = colors.fg.secondary,
-        )
-        Text(
-            text = voiceRuntimeLabel(runtime),
-            style = TypeTokens.monoLabel,
-            color =
-                if (voiceRuntimeIsWarning(runtime)) colors.status.warning else colors.fg.secondary,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f),
-        )
+    if (voiceRuntimeIsWarning(runtime)) {
+        SurfaceCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = GeometryTokens.radius.sm,
+            contentPadding = PaddingValues(GeometryTokens.space.step3),
+            containerColor = colors.status.warningSubtle,
+            borderColor = colors.status.warning,
+        ) {
+            Text(
+                text = voiceRuntimeLabel(runtime),
+                style = TypeTokens.bodySmall,
+                color = colors.status.warning,
+            )
+        }
     }
     if (ui.voicePending.isNotEmpty()) {
         Text(
@@ -231,7 +263,9 @@ private fun VoiceControls(
                     )
                 )
             },
-            valueFormatter = { formatSignedDb(it) },
+            valueFormatter = {
+                resources.getString(R.string.voice_eq_db_value, formatSignedDbValue(it))
+            },
             minValue = -12f,
             maxValue = 12f,
             defaultValue = 0f,
@@ -241,25 +275,44 @@ private fun VoiceControls(
             hapticsEnabled = hapticsEnabled,
         )
     }
-    Text(
-        text = stringResource(R.string.voice_input_mode).uppercase(),
-        style = TypeTokens.monoMicro,
-        color = colors.fg.muted,
-    )
-    GroupedListContainer {
-        captureSourceOptions.forEachIndexed { index, option ->
-            ListRow(
-                title = stringResource(option.title),
-                subline = stringResource(option.description),
-                doubleLine = true,
-                selected = ui.settings.source == option.value,
-                onClick = {
-                    val current = controller.view.value
-                    controller.edit(current.settings.copy(source = option.value))
-                    controller.applyGains()
-                },
+}
+
+@Composable
+private fun PhoneInputModeSection(ui: UiState, controller: SessionController, enabled: Boolean) {
+    val colors = LocalThemeColors.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    ListRow(
+        title = stringResource(R.string.voice_input_advanced),
+        subline = captureSourceLabel(ui.settings.source),
+        doubleLine = true,
+        standalone = true,
+        onClick = { expanded = !expanded },
+        trailing = {
+            Icon(
+                imageVector = if (expanded) OmamicIcons.CaretUp else OmamicIcons.CaretDown,
+                contentDescription = null,
+                modifier = Modifier.size(GeometryTokens.size.iconSm),
+                tint = colors.fg.secondary,
             )
-            if (index < captureSourceOptions.lastIndex) GroupedListDivider()
+        },
+    )
+    if (expanded) {
+        GroupedListContainer {
+            captureSourceOptions.forEachIndexed { index, option ->
+                ListRow(
+                    title = stringResource(option.title),
+                    subline = stringResource(option.description),
+                    doubleLine = true,
+                    selected = ui.settings.source == option.value,
+                    enabled = enabled,
+                    onClick = {
+                        val current = controller.view.value
+                        controller.edit(current.settings.copy(source = option.value))
+                        controller.applyGains()
+                    },
+                )
+                if (index < captureSourceOptions.lastIndex) GroupedListDivider()
+            }
         }
     }
 }
@@ -287,6 +340,7 @@ private fun EqCurve(gains: List<Int>, modifier: Modifier = Modifier) {
             val height = size.height
             val centerY = height / 2f
             val hairline = GeometryTokens.stroke.hairline.toPx()
+            val activeStroke = GeometryTokens.stroke.active.toPx()
             val verticalPadding = GeometryTokens.space.step1.toPx()
             drawLine(
                 color = colors.border.default,
@@ -317,7 +371,7 @@ private fun EqCurve(gains: List<Int>, modifier: Modifier = Modifier) {
             drawPath(
                 path = path,
                 color = if (flat) colors.border.default else colors.accent.primary,
-                style = Stroke(width = hairline),
+                style = Stroke(width = activeStroke),
             )
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -340,8 +394,8 @@ private fun EqCurve(gains: List<Int>, modifier: Modifier = Modifier) {
     }
 }
 
-private fun formatSignedDb(value: Float): String {
+private fun formatSignedDbValue(value: Float): String {
     val rounded = (value * 10f).roundToInt() / 10f
     val sign = if (rounded > 0f) "+" else ""
-    return "$sign${String.format(Locale.US, "%.1f", rounded)} dB"
+    return "$sign${String.format(Locale.US, "%.1f", rounded)}"
 }

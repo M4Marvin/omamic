@@ -12,7 +12,9 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
+import audio.omamic.design.tokens.MotionTokens
 import audio.omamic.native.AudioIntentView
 import audio.omamic.native.AudioSettings
 import audio.omamic.native.ConnectionView
@@ -144,9 +146,28 @@ internal constructor(
     private var userChangedTrusted = false
     private var pendingPairingUri: Pair<String, Boolean>? = null
     private var coldLaunchConnectAttempted = false
+    private var sessionStartedAtElapsedMs: Long? = null
     @Volatile
     internal var bootstrapComplete: Boolean = false
         private set
+
+    private fun elapsedRealtimeMs(): Long =
+        try {
+            SystemClock.elapsedRealtime()
+        } catch (_: RuntimeException) {
+            System.nanoTime() / 1_000_000L
+        }
+
+    private fun updateSessionStart(snapshot: PhoneStateSnapshot): Long? {
+        val running = snapshot.mic == DirectionView.RUNNING
+        sessionStartedAtElapsedMs =
+            when {
+                running && sessionStartedAtElapsedMs == null -> elapsedRealtimeMs()
+                !running -> null
+                else -> sessionStartedAtElapsedMs
+            }
+        return sessionStartedAtElapsedMs
+    }
 
     private val nsdThread = HandlerThread("omamic-nsd").apply { start() }
     private val nsdHandler = Handler(nsdThread.looper)
@@ -385,6 +406,7 @@ internal constructor(
                             awaitingActiveSnapshot = false
                             startToken++
                             service?.teardownForeground()
+                            sessionStartedAtElapsedMs = null
                             _view.value =
                                 _view.value.copy(
                                     settings =
@@ -395,6 +417,7 @@ internal constructor(
                                         ),
                                     message = UiText(R.string.identity_unavailable),
                                     messageKind = NoteKind.ERROR_TEXT,
+                                    sessionStartedAtElapsedMs = null,
                                 )
                         }
                     }
@@ -413,14 +436,21 @@ internal constructor(
     private fun project(snapshot: PhoneStateSnapshot, telemetryOnly: Boolean = false) {
         val previous = _view.value
         if (snapshot.version < previous.version) return
+        val startedAt = updateSessionStart(snapshot)
         if (snapshot.version == previous.version) {
             if (!telemetryOnly) return
-            _view.value = previous.copy(snapshot = snapshot)
+            _view.value = previous.copy(snapshot = snapshot, sessionStartedAtElapsedMs = startedAt)
             return
         }
         val connected = snapshot.connection is ConnectionView.Connected
         val selectionChanged = previous.snapshot?.selected != snapshot.selected
-        var next = previous.copy(version = snapshot.version, snapshot = snapshot, ready = true)
+        var next =
+            previous.copy(
+                version = snapshot.version,
+                snapshot = snapshot,
+                ready = true,
+                sessionStartedAtElapsedMs = startedAt,
+            )
         if (!connected || selectionChanged) {
             next = next.copy(voiceDraft = null, voicePending = emptyList())
         }
@@ -870,7 +900,8 @@ internal constructor(
         awaitingActiveSnapshot = false
         val current = _view.value.settings
         val stopped = current.copy(mic = false, playback = false, muted = false)
-        _view.value = _view.value.copy(settings = stopped)
+        sessionStartedAtElapsedMs = null
+        _view.value = _view.value.copy(settings = stopped, sessionStartedAtElapsedMs = null)
         lastSent = null
         engine?.stop()
         service?.teardownForeground()
@@ -888,6 +919,28 @@ internal constructor(
                 previousUiSettings = _view.value.settings,
             )
         serviceStart(routedNext, token)
+    }
+
+    fun start(
+        mic: Boolean = _view.value.settings.mic,
+        playback: Boolean = _view.value.settings.playback,
+        takeover: ULong? = null,
+    ) {
+        val current = _view.value
+        val nextMuted =
+            when {
+                !mic -> false
+                !current.settings.mic -> false
+                else -> current.settings.muted
+            }
+        val next =
+            current.settings.copy(
+                mic = mic,
+                playback = playback,
+                muted = nextMuted,
+                takeover = takeover,
+            )
+        authorize(next)
     }
 
     fun authorize(settings: Settings?) {
@@ -950,33 +1003,43 @@ internal constructor(
         beginServiceStart(next)
     }
 
+    fun forget(fingerprint: String) {
+        if (fingerprint.isBlank()) return
+        val activeEngine = engine
+        val isSelected = fingerprint == _view.value.selected
+        if (isSelected) {
+            val current = _view.value.settings
+            val active =
+                current.mic ||
+                    current.playback ||
+                    _view.value.microphoneRunning ||
+                    _view.value.listeningRunning ||
+                    lastSent?.let { it.mic || it.playback } == true
+            startToken++
+            pendingStart = null
+            awaitingActiveSnapshot = false
+            sessionStartedAtElapsedMs = null
+            _view.value =
+                _view.value.copy(
+                    settings = current.copy(mic = false, playback = false, muted = false),
+                    pairingComputer = null,
+                    voiceDraft = null,
+                    voicePending = emptyList(),
+                    usb = UsbView(),
+                    link = Link.NONE,
+                    sessionStartedAtElapsedMs = null,
+                )
+            lastSent = null
+            if (active) activeEngine?.stop()
+            service?.teardownForeground()
+        }
+        activeEngine?.forgetDesktop(fingerprint)
+        if (isSelected) syncDiscovery()
+    }
+
     fun forget() {
         val selected = _view.value.selected ?: return
-        val activeEngine = engine
-        activeEngine?.forgetDesktop(selected)
-        val current = _view.value.settings
-        val active =
-            current.mic ||
-                current.playback ||
-                _view.value.microphoneRunning ||
-                _view.value.listeningRunning ||
-                lastSent?.let { it.mic || it.playback } == true
-        startToken++
-        pendingStart = null
-        awaitingActiveSnapshot = false
-        _view.value =
-            _view.value.copy(
-                settings = current.copy(mic = false, playback = false, muted = false),
-                pairingComputer = null,
-                voiceDraft = null,
-                voicePending = emptyList(),
-                usb = UsbView(),
-                link = Link.NONE,
-            )
-        lastSent = null
-        if (active) activeEngine?.stop()
-        service?.teardownForeground()
-        syncDiscovery()
+        forget(selected)
     }
 
     fun refreshReadings() {
@@ -1094,7 +1157,7 @@ internal constructor(
                 Log.w("OmamicVM", "USB discovery check failed", e)
             }
             usbChecks.receive()
-            delay(1000)
+            delay(MotionTokens.clockTickMillis)
         }
     }
 

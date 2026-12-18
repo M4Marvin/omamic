@@ -1,9 +1,10 @@
 package audio.omamic.ui.sheets
 
-import android.content.Context
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -23,6 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -45,12 +48,12 @@ import audio.omamic.design.components.GroupedListDivider
 import audio.omamic.design.components.ListRow
 import audio.omamic.design.components.OmamicBottomSheet
 import audio.omamic.design.components.OmamicDialog
+import audio.omamic.design.components.OmamicMark
 import audio.omamic.design.components.PrimaryButton
 import audio.omamic.design.components.SecondaryButton
 import audio.omamic.design.components.SurfaceCard
-import audio.omamic.design.components.Tag
 import audio.omamic.design.components.TextInput
-import audio.omamic.design.components.audio.performDetentHaptic
+import audio.omamic.design.components.audio.performConfirmHaptic
 import audio.omamic.design.components.focusRing
 import audio.omamic.design.icons.OmamicIcons
 import audio.omamic.design.theme.LocalThemeColors
@@ -106,13 +109,14 @@ internal fun HostPairingSheet(
             stringResource(
                 if (pairing) R.string.pairing_sheet_title else R.string.hosts_sheet_title
             ),
+        titleLeading = { OmamicMark(size = GeometryTokens.size.brandMarkSm) },
         onDismissRequest = onDismiss,
         content = {
             if (message != null && !pairing) {
                 Text(text = message, style = TypeTokens.bodySmall, color = messageTone)
             }
             if (pairing) {
-                PairingVerification(ui = ui, context = context)
+                PairingVerification(ui = ui, message = message, messageTone = messageTone)
             } else {
                 val selected = ui.selected
                 val connected = ui.connected
@@ -140,9 +144,18 @@ internal fun HostPairingSheet(
                     GroupedListContainer {
                         saved.forEachIndexed { index, desktop ->
                             val isSelected = desktop.fingerprint == selected
+                            val statusSubline =
+                                stringResource(
+                                    when {
+                                        isSelected && connected -> R.string.hosts_connected
+                                        isSelected -> R.string.hosts_connect
+                                        else -> R.string.hosts_saved
+                                    }
+                                )
                             ListRow(
                                 title = desktop.name,
-                                subline = desktop.endpoint,
+                                subline = statusSubline,
+                                doubleLine = true,
                                 selected = isSelected,
                                 onClick = {
                                     if (!isSelected || !connected) {
@@ -152,20 +165,15 @@ internal fun HostPairingSheet(
                                     onDismiss()
                                 },
                                 trailing = {
-                                    if (isSelected && connected) {
-                                        Tag(stringResource(R.string.hosts_connected))
-                                    }
-                                    if (isSelected) {
-                                        IconAction(
-                                            icon = OmamicIcons.X,
-                                            contentDescription =
-                                                stringResource(
-                                                    R.string.hosts_forget_desc,
-                                                    desktop.name,
-                                                ),
-                                            onClick = { pendingForget = desktop },
-                                        )
-                                    }
+                                    IconAction(
+                                        icon = OmamicIcons.X,
+                                        contentDescription =
+                                            stringResource(
+                                                R.string.hosts_forget_desc,
+                                                desktop.name,
+                                            ),
+                                        onClick = { pendingForget = desktop },
+                                    )
                                 },
                             )
                             if (index < saved.lastIndex) GroupedListDivider()
@@ -207,7 +215,8 @@ internal fun HostPairingSheet(
                             first = false
                             ListRow(
                                 title = computer.name,
-                                subline = computer.endpoint,
+                                subline = stringResource(R.string.nearby_tap_to_pair),
+                                doubleLine = true,
                                 onClick = { controller.pair(computer) },
                                 trailing = {
                                     Icon(
@@ -254,7 +263,7 @@ internal fun HostPairingSheet(
                         text = stringResource(R.string.action_trust_pair),
                         onClick = {
                             if (ui.pairingConfirm) {
-                                if (hapticsEnabled) view.performDetentHaptic()
+                                if (hapticsEnabled) view.performConfirmHaptic()
                                 controller.confirmPair()
                             }
                         },
@@ -313,7 +322,7 @@ internal fun HostPairingSheet(
                     text = stringResource(R.string.action_forget),
                     onClick = {
                         pendingForget = null
-                        controller.forget()
+                        controller.forget(forgetTarget.fingerprint)
                     },
                     destructiveConfirm = true,
                     fillWidth = false,
@@ -324,7 +333,7 @@ internal fun HostPairingSheet(
 }
 
 @Composable
-private fun PairingVerification(ui: UiState, context: Context) {
+private fun PairingVerification(ui: UiState, message: String?, messageTone: Color) {
     val colors = LocalThemeColors.current
     val name = ui.pairingName ?: ""
     val code = ui.pairingCode
@@ -362,7 +371,7 @@ private fun PairingVerification(ui: UiState, context: Context) {
                     )
                     Text(
                         text = formatPairingCode(code),
-                        style = TypeTokens.monoHero,
+                        style = TypeTokens.monoMetric,
                         color = colors.fg.primary,
                         textAlign = TextAlign.Center,
                     )
@@ -386,12 +395,11 @@ private fun PairingVerification(ui: UiState, context: Context) {
                 textAlign = TextAlign.Center,
             )
         }
-        val detail = ui.message?.resolve(context)
-        if (detail != null) {
+        if (message != null) {
             Text(
-                text = detail,
+                text = message,
                 style = TypeTokens.bodySmall,
-                color = messageColor(ui.messageKind),
+                color = messageTone,
                 textAlign = TextAlign.Center,
             )
         }
@@ -466,11 +474,13 @@ private fun ManualPairEntry(
 private fun IconAction(icon: ImageVector, contentDescription: String, onClick: () -> Unit) {
     val colors = LocalThemeColors.current
     val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
     val focused by source.collectIsFocusedAsState()
     Box(
         modifier =
             Modifier.size(GeometryTokens.size.hitMin)
                 .focusRing(focused, GeometryTokens.radius.full, colors.state.focusRing)
+                .clip(CircleShape)
                 .clickable(
                     interactionSource = source,
                     indication = null,
@@ -480,6 +490,9 @@ private fun IconAction(icon: ImageVector, contentDescription: String, onClick: (
                 .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
+        if (pressed) {
+            Box(Modifier.matchParentSize().background(colors.state.pressed))
+        }
         Icon(
             imageVector = icon,
             contentDescription = null,

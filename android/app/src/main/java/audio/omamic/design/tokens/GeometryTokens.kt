@@ -44,6 +44,7 @@ data class SizeTokens(
     val iconLg: Dp = 24.dp,
     val iconDot: Dp = 8.dp,
     val statusDot: Dp = 6.dp,
+    val statusDotLg: Dp = 10.dp,
     val switchTrackWidth: Dp = 52.dp,
     val switchTrackHeight: Dp = 32.dp,
     val switchThumb: Dp = 24.dp,
@@ -53,9 +54,18 @@ data class SizeTokens(
     val meterHeightPrimary: Dp = 32.dp,
     val meterHeightCompact: Dp = 12.dp,
     val meterHistoryHeight: Dp = 96.dp,
+    val meterScaleWidth: Dp = 28.dp,
+    val meterScaleMinGap: Dp = 2.dp,
+    val meterScopeMinHeight: Dp = 76.dp,
+    val meterScopeCompactHeight: Dp = 64.dp,
     val meterSegmentGap: Dp = 2.dp,
     val meterSegmentGapCompact: Dp = 1.dp,
     val meterScaleTickHeight: Dp = 6.dp,
+    val pcStripPadHeight: Dp = 44.dp,
+    val deckStopKeyHeight: Dp = 40.dp,
+    val telemetryFooterHeight: Dp = 44.dp,
+    val patchPillHeight: Dp = 26.dp,
+    val clipSlotWidth: Dp = 48.dp,
     val faderTrackHeight: Dp = 6.dp,
     val faderThumbWidth: Dp = 12.dp,
     val faderThumbHeight: Dp = 28.dp,
@@ -84,6 +94,9 @@ data class SizeTokens(
     val schematicBridgeGap: Dp = 10.dp,
     val schematicInset: Dp = 6.dp,
     val schematicNotchInset: Dp = 5.dp,
+    val brandMarkSm: Dp = 20.dp,
+    val brandMarkMd: Dp = 24.dp,
+    val brandMarkHero: Dp = 48.dp,
 )
 
 object GeometryTokens {
@@ -91,6 +104,8 @@ object GeometryTokens {
     val radius = RadiusTokens()
     val stroke = StrokeTokens()
     val size = SizeTokens()
+
+    const val offlineDeckAlpha: Float = 0.45f
 
     fun concentricRadius(outerRadius: Dp, innerPadding: Dp): Dp =
         maxOf(radius.xs, outerRadius - innerPadding)

@@ -70,6 +70,19 @@ internal class FaderModel(
         return abs(clamp(value) - detent) <= range * detentDeadband
     }
 
+    fun crossesDetent(previousRaw: Float, nextRaw: Float): Boolean {
+        val detent = detentValue ?: return false
+        val prev = clamp(previousRaw)
+        val next = clamp(nextRaw)
+        return prev != next && (prev - detent) * (next - detent) <= 0f
+    }
+
+    fun shouldTriggerDetentHaptic(
+        previousRaw: Float,
+        nextRaw: Float,
+        wasInDetent: Boolean,
+    ): Boolean = !wasInDetent && (isInDetent(nextRaw) || crossesDetent(previousRaw, nextRaw))
+
     fun snap(value: Float): Float {
         val clamped = clamp(value)
         val detent = detentValue ?: return clamped
@@ -87,6 +100,7 @@ private fun updateFaderFromPosition(
     density: Density,
     model: FaderModel,
     wasInDetent: BooleanArray,
+    lastRawValue: FloatArray,
     hapticsEnabled: Boolean,
     view: View,
     onValueChange: (Float) -> Unit,
@@ -96,8 +110,11 @@ private fun updateFaderFromPosition(
     val fraction = ((x - thumbHalf) / usable).coerceIn(0f, 1f)
     val raw = model.minValue + fraction * (model.maxValue - model.minValue)
     val inside = model.isInDetent(raw)
-    if (inside && !wasInDetent[0] && hapticsEnabled) view.performDetentHaptic()
+    if (model.shouldTriggerDetentHaptic(lastRawValue[0], raw, wasInDetent[0]) && hapticsEnabled) {
+        view.performDetentHaptic()
+    }
     wasInDetent[0] = inside
+    lastRawValue[0] = raw
     onValueChange(model.valueAtFraction(fraction))
 }
 
@@ -120,6 +137,7 @@ fun PrecisionFader(
     fillColor: Color? = null,
     labelStyle: TextStyle? = null,
     labelColor: Color? = null,
+    showValue: Boolean = true,
 ) {
     val colors = LocalThemeColors.current
     val view = LocalView.current
@@ -137,10 +155,12 @@ fun PrecisionFader(
         }
     val displayValue = model.clamp(value)
     val formattedValue = valueFormatter(displayValue)
+    val currentDisplayValue = rememberUpdatedState(displayValue)
     val currentOnValueChange = rememberUpdatedState(onValueChange)
     val currentOnFinished = rememberUpdatedState(onValueChangeFinished)
     val currentHaptics = rememberUpdatedState(hapticsEnabled)
-    val wasInDetent = remember { BooleanArray(1) }
+    val wasInDetent = remember(model) { booleanArrayOf(model.isInDetent(displayValue)) }
+    val lastRawValue = remember(model) { floatArrayOf(displayValue) }
     val interactionModifier =
         if (enabled) {
             Modifier.pointerInput(model) {
@@ -148,17 +168,21 @@ fun PrecisionFader(
                         onDoubleTap = {
                             val reset = model.reset()
                             wasInDetent[0] = model.isInDetent(reset)
+                            lastRawValue[0] = reset
                             currentOnValueChange.value(reset)
                             if (currentHaptics.value) view.performDetentHaptic()
                             currentOnFinished.value?.invoke()
                         },
                         onTap = { position ->
+                            wasInDetent[0] = model.isInDetent(currentDisplayValue.value)
+                            lastRawValue[0] = currentDisplayValue.value
                             updateFaderFromPosition(
                                 x = position.x,
                                 width = size.width,
                                 density = this,
                                 model = model,
                                 wasInDetent = wasInDetent,
+                                lastRawValue = lastRawValue,
                                 hapticsEnabled = currentHaptics.value,
                                 view = view,
                                 onValueChange = { currentOnValueChange.value(it) },
@@ -170,12 +194,15 @@ fun PrecisionFader(
                 .pointerInput(model) {
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
+                            wasInDetent[0] = model.isInDetent(currentDisplayValue.value)
+                            lastRawValue[0] = currentDisplayValue.value
                             updateFaderFromPosition(
                                 x = offset.x,
                                 width = size.width,
                                 density = this,
                                 model = model,
                                 wasInDetent = wasInDetent,
+                                lastRawValue = lastRawValue,
                                 hapticsEnabled = currentHaptics.value,
                                 view = view,
                                 onValueChange = { currentOnValueChange.value(it) },
@@ -189,6 +216,7 @@ fun PrecisionFader(
                                 density = this,
                                 model = model,
                                 wasInDetent = wasInDetent,
+                                lastRawValue = lastRawValue,
                                 hapticsEnabled = currentHaptics.value,
                                 view = view,
                                 onValueChange = { currentOnValueChange.value(it) },
@@ -209,7 +237,15 @@ fun PrecisionFader(
             progressBarRangeInfo = ProgressBarRangeInfo(displayValue, minValue..maxValue)
             if (enabled) {
                 setProgress { target ->
-                    currentOnValueChange.value(model.snap(target))
+                    val snapped = model.snap(target)
+                    val previousInDetent = model.isInDetent(currentDisplayValue.value)
+                    val landsInDetent = model.isInDetent(snapped)
+                    if (landsInDetent && !previousInDetent && currentHaptics.value) {
+                        view.performDetentHaptic()
+                    }
+                    wasInDetent[0] = landsInDetent
+                    lastRawValue[0] = snapped
+                    currentOnValueChange.value(snapped)
                     currentOnFinished.value?.invoke()
                     true
                 }
@@ -233,14 +269,21 @@ fun PrecisionFader(
                 color = labelColor ?: colors.fg.primary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(end = GeometryTokens.space.step3).weight(1f),
+                modifier =
+                    Modifier.then(
+                            if (showValue) Modifier.padding(end = GeometryTokens.space.step3)
+                            else Modifier
+                        )
+                        .weight(1f),
             )
-            Text(
-                text = formattedValue,
-                style = TypeTokens.monoValue,
-                color = colors.fg.primary,
-                maxLines = 1,
-            )
+            if (showValue) {
+                Text(
+                    text = formattedValue,
+                    style = TypeTokens.monoValue,
+                    color = colors.fg.primary,
+                    maxLines = 1,
+                )
+            }
         }
         Box(
             modifier =
@@ -262,7 +305,7 @@ fun PrecisionFader(
                 val railRadius = GeometryTokens.radius.xs.toPx()
                 val railCorner = CornerRadius(railRadius, railRadius)
                 drawRoundRect(
-                    color = colors.bg.surfaceSubtle,
+                    color = colors.component.sliderTrack,
                     topLeft = Offset(railLeft, railTop),
                     size = Size(railWidth, trackHeight),
                     cornerRadius = railCorner,
@@ -287,7 +330,7 @@ fun PrecisionFader(
                 val fillRight = max(anchorX, currentX)
                 if (fillRight > fillLeft) {
                     drawRoundRect(
-                        color = fillColor ?: colors.accent.primary,
+                        color = fillColor ?: colors.component.sliderActive,
                         topLeft = Offset(fillLeft, railTop),
                         size = Size(fillRight - fillLeft, trackHeight),
                         cornerRadius = railCorner,

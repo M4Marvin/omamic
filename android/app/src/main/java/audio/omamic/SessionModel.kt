@@ -48,6 +48,7 @@ internal data class UiState(
     val voicePending: List<VoiceField> = emptyList(),
     val message: UiText? = null,
     val messageKind: NoteKind? = null,
+    val sessionStartedAtElapsedMs: Long? = null,
 ) {
     companion object {
         fun empty() = UiState()

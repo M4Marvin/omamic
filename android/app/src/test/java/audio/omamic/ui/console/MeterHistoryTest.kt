@@ -1,5 +1,6 @@
 package audio.omamic.ui.console
 
+import audio.omamic.design.components.audio.LEVEL_SCOPE_SAMPLES
 import audio.omamic.design.components.audio.METER_MIN_DBFS
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,5 +39,26 @@ class MeterHistoryTest {
         assertTrue(history.clear())
         assertEquals(METER_MIN_DBFS, history.sampleAt(3), 0f)
         assertFalse(history.clear())
+    }
+
+    @Test
+    fun controllerAppliesBallisticsClipsAtHalfDbBelowZeroAndResetsOnNull() {
+        val controller = MeterController()
+        controller.updateNanos(0.01f, 0L)
+        assertEquals(-40f, controller.levelDbfs(), 0.01f)
+
+        controller.updateNanos(0.943f, 18_000_000L)
+        assertFalse(controller.clipLatched)
+        assertTrue(controller.levelDbfs() > -40f && controller.levelDbfs() < -0.51f)
+
+        controller.updateNanos(0.945f, 36_000_000L)
+        assertTrue(controller.clipLatched)
+
+        controller.updateNanos(null, 54_000_000L)
+        assertEquals(METER_MIN_DBFS, controller.levelDbfs(), 0f)
+        assertEquals(METER_MIN_DBFS, controller.peakDbfs(), 0f)
+        assertEquals(METER_MIN_DBFS, controller.readoutDbfs(), 0f)
+        assertFalse(controller.clipLatched)
+        assertEquals(METER_MIN_DBFS, controller.historySampleAt(LEVEL_SCOPE_SAMPLES - 1), 0f)
     }
 }

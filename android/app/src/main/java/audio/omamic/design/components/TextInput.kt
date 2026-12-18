@@ -17,8 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -65,8 +68,13 @@ fun TextInput(
             else -> colors.border.default
         }
     val borderWidth =
-        if (focused || error != null) GeometryTokens.stroke.active
+        if ((focused && enabled) || error != null) GeometryTokens.stroke.active
         else GeometryTokens.stroke.hairline
+    val selectionColors =
+        TextSelectionColors(
+            handleColor = colors.accent.primary,
+            backgroundColor = colors.accent.subtle,
+        )
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(GeometryTokens.space.step1),
@@ -89,49 +97,46 @@ fun TextInput(
                 modifier =
                     Modifier.fillMaxWidth()
                         .height(GeometryTokens.size.controlMd)
-                        .focusRing(
-                            focused && enabled,
-                            GeometryTokens.radius.sm,
-                            colors.state.focusRing,
-                        )
                         .clip(shape)
                         .background(colors.bg.surfaceSubtle)
                         .border(borderWidth, borderColor, shape),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    modifier =
-                        Modifier.fillMaxWidth()
-                            .height(GeometryTokens.size.controlMd)
-                            .focusRequester(focusRequester)
-                            .padding(horizontal = GeometryTokens.space.step3),
-                    textStyle = textStyle.copy(color = contentColor),
-                    enabled = enabled,
-                    singleLine = singleLine,
-                    interactionSource = source,
-                    cursorBrush = SolidColor(disabledColor(colors.accent.primary, enabled)),
-                    keyboardOptions = keyboardOptions,
-                    keyboardActions = keyboardActions,
-                    decorationBox = { innerTextField ->
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (value.isEmpty() && !placeholder.isNullOrBlank()) {
-                                Text(
-                                    text = placeholder,
-                                    style = textStyle,
-                                    color = disabledColor(colors.fg.muted, enabled),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .height(GeometryTokens.size.controlMd)
+                                .focusRequester(focusRequester)
+                                .padding(horizontal = GeometryTokens.space.step3),
+                        textStyle = textStyle.copy(color = contentColor),
+                        enabled = enabled,
+                        singleLine = singleLine,
+                        interactionSource = source,
+                        cursorBrush = SolidColor(disabledColor(colors.accent.primary, enabled)),
+                        keyboardOptions = keyboardOptions,
+                        keyboardActions = keyboardActions,
+                        decorationBox = { innerTextField ->
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (value.isEmpty() && !placeholder.isNullOrBlank()) {
+                                    Text(
+                                        text = placeholder,
+                                        style = textStyle,
+                                        color = disabledColor(colors.fg.muted, enabled),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                innerTextField()
                             }
-                            innerTextField()
-                        }
-                    },
-                )
+                        },
+                    )
+                }
             }
         }
         if (!error.isNullOrBlank()) {

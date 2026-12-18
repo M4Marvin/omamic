@@ -90,6 +90,7 @@ import audio.omamic.design.theme.LocalAppThemeController
 import audio.omamic.design.theme.LocalThemeColors
 import audio.omamic.design.tokens.ColorTokens
 import audio.omamic.design.tokens.GeometryTokens
+import audio.omamic.design.tokens.MotionTokens
 import audio.omamic.design.tokens.TypeTokens
 import audio.omamic.ui.console.UnpairedBridgeGraphic
 import java.util.Locale
@@ -892,7 +893,7 @@ private fun AudioConsoleInstrumentsSection() {
         while (
             transportState == TransportPadState.LIVE || transportState == TransportPadState.MUTED
         ) {
-            delay(1000)
+            delay(MotionTokens.clockTickMillis)
             elapsedSeconds += 1
         }
     }

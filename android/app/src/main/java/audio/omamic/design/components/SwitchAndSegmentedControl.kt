@@ -31,9 +31,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import audio.omamic.design.components.audio.performDetentHaptic
 import audio.omamic.design.theme.LocalThemeColors
 import audio.omamic.design.tokens.GeometryTokens
 import audio.omamic.design.tokens.MotionTokens
@@ -50,13 +52,17 @@ fun OmamicSwitch(
     interactionSource: MutableInteractionSource? = null,
 ) {
     val colors = LocalThemeColors.current
+    val view = LocalView.current
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val focused by source.collectIsFocusedAsState()
-    val trackContainer = if (checked) colors.accent.primary else colors.bg.surfaceSubtle
-    val trackBorder = if (checked) colors.accent.primary else colors.border.default
-    val thumbColor = if (checked) colors.accent.onPrimary else colors.fg.primary
-    val focusRingColor = if (checked) colors.accent.onPrimary else colors.state.focusRing
+    val trackContainer =
+        disabledColor(if (checked) colors.accent.subtle else colors.bg.surfaceSubtle, enabled)
+    val trackBorder =
+        disabledColor(if (checked) colors.accent.primary else colors.border.default, enabled)
+    val borderWidth = if (checked) GeometryTokens.stroke.active else GeometryTokens.stroke.hairline
+    val thumbColor =
+        disabledColor(if (checked) colors.accent.primary else colors.fg.primary, enabled)
     val shape = RoundedCornerShape(GeometryTokens.radius.full)
     val thumbOffset by
         animateDpAsState(
@@ -81,7 +87,10 @@ fun OmamicSwitch(
                     role = Role.Switch,
                     interactionSource = source,
                     indication = null,
-                    onValueChange = onCheckedChange,
+                    onValueChange = { next ->
+                        view.performDetentHaptic()
+                        onCheckedChange(next)
+                    },
                 ),
         contentAlignment = Alignment.Center,
     ) {
@@ -89,13 +98,14 @@ fun OmamicSwitch(
             modifier =
                 Modifier.width(GeometryTokens.size.switchTrackWidth)
                     .height(GeometryTokens.size.switchTrackHeight)
-                    .focusRing(focused && enabled, GeometryTokens.radius.full, focusRingColor)
-                    .clip(shape)
-                    .background(
-                        if (enabled) trackContainer
-                        else trackContainer.copy(alpha = MotionTokens.disabledAlpha)
+                    .focusRing(
+                        focused && enabled,
+                        GeometryTokens.radius.full,
+                        colors.state.focusRing,
                     )
-                    .border(GeometryTokens.stroke.hairline, trackBorder, shape)
+                    .clip(shape)
+                    .background(trackContainer)
+                    .border(borderWidth, trackBorder, shape)
         ) {
             if (pressed && enabled) {
                 Box(Modifier.matchParentSize().background(colors.state.pressed))
@@ -106,10 +116,7 @@ fun OmamicSwitch(
                         .offset(x = thumbOffset)
                         .size(GeometryTokens.size.switchThumb)
                         .clip(CircleShape)
-                        .background(
-                            if (enabled) thumbColor
-                            else thumbColor.copy(alpha = MotionTokens.disabledAlpha)
-                        )
+                        .background(thumbColor)
             )
         }
     }
@@ -155,19 +162,17 @@ fun <T> SegmentedControl(
                 val pressed by source.collectIsPressedAsState()
                 val focused by source.collectIsFocusedAsState()
                 val thumbColor =
-                    when {
-                        !optionEnabled -> Color.Transparent
-                        isSelected -> colors.accent.primary
-                        else -> Color.Transparent
-                    }
+                    if (isSelected) disabledColor(colors.accent.subtle, optionEnabled)
+                    else Color.Transparent
+                val thumbBorderColor =
+                    if (isSelected) disabledColor(colors.accent.primary, optionEnabled)
+                    else Color.Transparent
                 val labelColor =
                     when {
                         !optionEnabled -> colors.component.disabledForeground
-                        isSelected -> colors.accent.onPrimary
+                        isSelected -> colors.accent.onSubtle
                         else -> colors.fg.secondary
                     }
-                val focusRingColor =
-                    if (isSelected) colors.accent.onPrimary else colors.state.focusRing
                 Box(
                     modifier =
                         Modifier.weight(1f)
@@ -189,10 +194,21 @@ fun <T> SegmentedControl(
                                 .focusRing(
                                     focused && optionEnabled,
                                     GeometryTokens.radius.sm,
-                                    focusRingColor,
+                                    colors.state.focusRing,
                                 )
                                 .clip(thumbShape)
-                                .background(thumbColor),
+                                .background(thumbColor)
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.border(
+                                            GeometryTokens.stroke.active,
+                                            thumbBorderColor,
+                                            thumbShape,
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (pressed && optionEnabled) {

@@ -41,17 +41,19 @@ internal class MeterController {
     fun historySampleAt(index: Int): Float = history.sampleAt(index)
 
     fun update(linearLevel: Float?, nowMillis: Long) {
-        val db =
-            (linearLevel?.let(::linearToDbfs) ?: METER_MIN_DBFS).coerceIn(
-                METER_MIN_DBFS,
-                METER_MAX_DBFS,
-            )
-        ballistics.update(db, nowMillis)
-        levelDb.floatValue = db
+        updateNanos(linearLevel, nowMillis * 1_000_000L)
+    }
+
+    fun updateNanos(linearLevel: Float?, nowNanos: Long) {
+        val nowMillis = nowNanos / 1_000_000L
+        val rawDb = linearLevel?.let(::linearToDbfs)
+        ballistics.updateNanos(rawDb, nowNanos)
+        levelDb.floatValue = ballistics.levelDbfs
         peakDb.floatValue = ballistics.peakDbfs
         if (clipLatched != ballistics.clipLatched) clipLatched = ballistics.clipLatched
         if (
-            lastReadoutMillis == Long.MIN_VALUE ||
+            rawDb == null ||
+                lastReadoutMillis == Long.MIN_VALUE ||
                 nowMillis < lastReadoutMillis ||
                 nowMillis - lastReadoutMillis >= MotionTokens.meterReadoutIntervalMillis
         ) {
@@ -59,10 +61,10 @@ internal class MeterController {
             lastReadoutMillis = nowMillis
         }
         val historyChanged =
-            if (linearLevel == null) {
+            if (rawDb == null) {
                 history.clear()
             } else {
-                history.record(db, nowMillis)
+                history.record(ballistics.levelDbfs, nowMillis)
             }
         if (historyChanged) historyVersion.intValue += 1
     }
@@ -129,7 +131,7 @@ internal fun rememberMeterController(
         while (true) {
             withFrameNanos { now ->
                 val level = if (activeState.value) controller.microphoneLevel() else null
-                meter.update(level, now / 1_000_000L)
+                meter.updateNanos(level, now)
             }
         }
     }

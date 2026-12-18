@@ -9,7 +9,7 @@ Static Compose `ImageVector` icon set for Omamic.
 - **ViewBox:** `256x256` (`viewportWidth = 256f`, `viewportHeight = 256f`)
 - **Upstream path:** `assets/regular/<name>.svg`
 
-## Included Icons (14)
+## Included Icons (15)
 
 | Kotlin Property | Source SVG |
 |---|---|
@@ -27,6 +27,7 @@ Static Compose `ImageVector` icon set for Omamic.
 | `OmamicIcons.Check` | `check.svg` |
 | `OmamicIcons.Warning` | `warning.svg` |
 | `OmamicIcons.Desktop` | `desktop.svg` |
+| `OmamicIcons.Usb` | `usb.svg` |
 
 ## Optical Size Ladder
 

@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import audio.omamic.design.theme.LocalThemeColors
@@ -30,16 +31,26 @@ fun SurfaceCard(
             end = GeometryTokens.space.step4,
             bottom = GeometryTokens.space.step4,
         ),
+    containerColor: Color? = null,
+    borderColor: Color? = null,
+    borderWidth: Dp? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = LocalThemeColors.current
     val shape = RoundedCornerShape(cornerRadius)
-    val container = if (selected) colors.accent.subtle else colors.bg.surface
-    val borderColor = if (selected) colors.accent.primary else colors.border.subtle
-    val borderWidth = if (selected) GeometryTokens.stroke.active else GeometryTokens.stroke.hairline
+    val resolvedContainer =
+        containerColor ?: if (selected) colors.accent.subtle else colors.bg.surface
+    val resolvedBorderColor =
+        borderColor ?: if (selected) colors.accent.primary else colors.border.subtle
+    val resolvedBorderWidth =
+        borderWidth
+            ?: if (selected) GeometryTokens.stroke.active else GeometryTokens.stroke.hairline
     Box(
         modifier =
-            modifier.clip(shape).background(container).border(borderWidth, borderColor, shape)
+            modifier
+                .clip(shape)
+                .background(resolvedContainer)
+                .border(resolvedBorderWidth, resolvedBorderColor, shape)
     ) {
         Column(
             modifier =

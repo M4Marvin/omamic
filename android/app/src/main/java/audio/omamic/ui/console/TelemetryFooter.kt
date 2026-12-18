@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Constraints
@@ -38,9 +39,12 @@ internal fun groupTelemetryTokens(
 }
 
 @Composable
-internal fun TelemetryFooter(segments: List<String>, modifier: Modifier = Modifier) {
+internal fun TelemetryFooter(
+    segments: List<String>,
+    modifier: Modifier = Modifier,
+    textColor: Color = LocalThemeColors.current.fg.muted,
+) {
     if (segments.isEmpty()) return
-    val colors = LocalThemeColors.current
     val separator = "·"
     Layout(
         modifier = modifier.fillMaxWidth(),
@@ -49,7 +53,7 @@ internal fun TelemetryFooter(segments: List<String>, modifier: Modifier = Modifi
                 Text(
                     text = segment,
                     style = TypeTokens.monoLabel,
-                    color = colors.fg.muted,
+                    color = textColor,
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -57,7 +61,7 @@ internal fun TelemetryFooter(segments: List<String>, modifier: Modifier = Modifi
                     Text(
                         text = separator,
                         style = TypeTokens.monoLabel,
-                        color = colors.fg.muted,
+                        color = textColor,
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier.clearAndSetSemantics {},

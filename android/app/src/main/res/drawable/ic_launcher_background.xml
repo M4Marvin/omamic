@@ -8,12 +8,12 @@
         android:fillColor="#111C18"
         android:pathData="M0,0 H108 V108 H0 Z" />
     <path
-        android:pathData="M23,54 A31,31 0 1,1 85,54 A31,31 0 1,1 23,54 Z"
+        android:pathData="M21.500,54.000 A32.500,32.500 0 1,1 86.500,54.000 A32.500,32.500 0 1,1 21.500,54.000 Z"
         android:strokeColor="#1A2B24"
         android:strokeWidth="1.5" />
     <path
-        android:pathData="M54,19 V23 M54,85 V89 M19,54 H23 M85,54 H89"
+        android:pathData="M54.00,18.40 V20.60 M54.00,87.40 V89.60 M18.40,54.00 H20.60 M87.40,54.00 H89.60"
         android:strokeColor="#1A2B24"
-        android:strokeLineCap="round"
-        android:strokeWidth="1.5" />
+        android:strokeLineCap="butt"
+        android:strokeWidth="1.4" />
 </vector>

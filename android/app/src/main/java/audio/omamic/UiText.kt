@@ -2,16 +2,13 @@ package audio.omamic
 
 import android.content.Context
 import androidx.annotation.StringRes
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
-import androidx.compose.ui.res.stringResource
 import audio.omamic.native.Failure
 
-@Immutable
 internal data class UiText(@param:StringRes val id: Int, val args: List<Any> = emptyList()) {
-    @Composable fun resolve(): String = stringResource(id, *args.toTypedArray())
-
-    fun resolve(context: Context): String = context.getString(id, *args.toTypedArray())
+    fun resolve(context: Context): String {
+        val resolvedArgs = args.map { if (it is UiText) it.resolve(context) else it }
+        return context.getString(id, *resolvedArgs.toTypedArray())
+    }
 }
 
 internal class UserFacingException(val text: UiText) : Exception()

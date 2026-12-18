@@ -350,13 +350,6 @@ class SessionService : Service() {
                 Intent(this, SessionService::class.java).setAction(name),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-        val open =
-            PendingIntent.getActivity(
-                this,
-                0,
-                Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE,
-            )
         val builder =
             if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
             else @Suppress("DEPRECATION") Notification.Builder(this)
@@ -380,10 +373,8 @@ class SessionService : Service() {
         val notification =
             builder
                 .setSmallIcon(R.drawable.ic_stat_omamic)
-                .setColor(0xFFB4BEFE.toInt())
                 .setContentTitle(getString(R.string.notification_title, state))
                 .setContentText(body)
-                .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .addAction(

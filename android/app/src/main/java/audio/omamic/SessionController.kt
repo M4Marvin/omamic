@@ -131,6 +131,7 @@ internal constructor(
     private var pendingStart: PendingStart? = null
     private var askedNotificationsOnce = false
     private var wasServiceActive = false
+    private var awaitingActiveSnapshot = false
     private var trustedMode: Boolean = false
     private var service: SessionService? = null
     private var visible = false
@@ -142,6 +143,7 @@ internal constructor(
     private var userEditedSettings = false
     private var userChangedTrusted = false
     private var pendingPairingUri: Pair<String, Boolean>? = null
+    private var coldLaunchConnectAttempted = false
     @Volatile
     internal var bootstrapComplete: Boolean = false
         private set
@@ -201,7 +203,6 @@ internal constructor(
         }
         PermissionGate.onStartDiscovery = {
             scope.launch {
-                if (visible) reconnectIfIdle()
                 startDiscoveryNow()
                 syncDiscovery()
             }
@@ -288,6 +289,7 @@ internal constructor(
 
     private fun attachEngine(created: PhoneEngineInterface) {
         engine = created
+        coldLaunchConnectAttempted = false
         _view.value = _view.value.copy(message = null, messageKind = null)
         if (collectorJob == null) {
             collectorJob = scope.launch { collectSnapshots(created) }
@@ -380,6 +382,7 @@ internal constructor(
                         if (!closedForTest) {
                             lastSent = null
                             pendingStart = null
+                            awaitingActiveSnapshot = false
                             startToken++
                             service?.teardownForeground()
                             _view.value =
@@ -429,8 +432,23 @@ internal constructor(
             }
         }
         _view.value = next
+        maybeColdLaunchConnect(snapshot)
         reconcileService(snapshot)
         syncDiscovery()
+    }
+
+    private fun maybeColdLaunchConnect(snapshot: PhoneStateSnapshot) {
+        if (coldLaunchConnectAttempted || !bootstrapComplete) return
+        coldLaunchConnectAttempted = true
+        if (snapshot.selected == null) return
+        if (snapshot.connection is ConnectionView.Revoked) return
+        if (snapshot.connection is ConnectionView.NoDesktop) return
+        if (
+            snapshot.error is Failure.IdentityChanged || snapshot.error is Failure.ProtocolMismatch
+        ) {
+            return
+        }
+        engine?.connect()
     }
 
     private fun reconcileService(snapshot: PhoneStateSnapshot) {
@@ -446,6 +464,7 @@ internal constructor(
                 (nowActive || (snapshot.connection is ConnectionView.Reconnecting && intentActive))
         if (shouldHold) service?.holdLocks() else service?.releaseLocks()
         if (nowActive) {
+            awaitingActiveSnapshot = false
             val micWanted =
                 snapshot.intent is AudioIntentView.MicOnly ||
                     snapshot.intent is AudioIntentView.Duplex
@@ -458,6 +477,8 @@ internal constructor(
                 desktopLabel(snapshot),
             )
         } else {
+            if (awaitingActiveSnapshot && snapshot.error == null) return
+            awaitingActiveSnapshot = false
             val noStartInFlight = pendingStart == null
             if ((wasServiceActive || service?.foregroundActive == true) && noStartInFlight) {
                 service?.teardownForeground()
@@ -500,16 +521,25 @@ internal constructor(
             }
             return
         }
+        val previousSnapshot = _view.value.snapshot
+        val previousActive =
+            previousSnapshot?.let {
+                it.intent !is AudioIntentView.Stopped ||
+                    it.mic == DirectionView.RUNNING ||
+                    it.playback == DirectionView.RUNNING
+            } == true
         pendingStart = null
         _view.value = _view.value.copy(settings = pending.requested)
         lastSent = settings
         active.start(toAudioSettings(settings))
+        awaitingActiveSnapshot = !previousActive
     }
 
     fun onServiceStartedFailed(token: Long, keepExisting: Boolean = false) {
         val pending = pendingStart
         if (pending?.token == token) {
             pendingStart = null
+            awaitingActiveSnapshot = false
             val previous = pending.previousUiSettings
             if (keepExisting) {
                 _view.value = _view.value.copy(settings = previous)
@@ -628,7 +658,6 @@ internal constructor(
         visible = value
         if (value) {
             headphonesConnected = headphonesPresent()
-            if (hasLocalNetworkPermission()) reconnectIfIdle()
         }
         syncDiscovery()
     }
@@ -838,6 +867,7 @@ internal constructor(
     fun stop() {
         startToken++
         pendingStart = null
+        awaitingActiveSnapshot = false
         val current = _view.value.settings
         val stopped = current.copy(mic = false, playback = false, muted = false)
         _view.value = _view.value.copy(settings = stopped)
@@ -933,6 +963,7 @@ internal constructor(
                 lastSent?.let { it.mic || it.playback } == true
         startToken++
         pendingStart = null
+        awaitingActiveSnapshot = false
         _view.value =
             _view.value.copy(
                 settings = current.copy(mic = false, playback = false, muted = false),
@@ -1051,14 +1082,6 @@ internal constructor(
                 link = classifyLink(subnets, best),
             )
         active.discoveryAdvert(fingerprint, best)
-    }
-
-    private fun reconnectIfIdle(): Boolean {
-        val current = _view.value
-        if (current.selected == null || current.error != null) return false
-        if (current.snapshot?.connection !is ConnectionView.Idle) return false
-        connect()
-        return true
     }
 
     private suspend fun usbLoop() {

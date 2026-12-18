@@ -15,10 +15,6 @@ val nativeAbis = (groovy.json.JsonSlurper().parseText(providers.environmentVaria
 val rustDebugDirectory = layout.buildDirectory.dir("generated/rust/debug")
 val rustReleaseDirectory = layout.buildDirectory.dir("generated/rust/release")
 val cmakeMakeProgram = providers.environmentVariable("OMAMIC_CMAKE_MAKE_PROGRAM").orNull
-val admobTestAppId = "ca-app-pub-3940256099942544~3347511713"
-val admobTestBannerId = "ca-app-pub-3940256099942544/9214589741"
-val admobAppId = providers.environmentVariable("OMAMIC_ADMOB_APP_ID").orElse("")
-val admobBannerId = providers.environmentVariable("OMAMIC_ADMOB_BANNER_ID").orElse("")
 
 android {
     namespace = "audio.omamic"
@@ -61,8 +57,6 @@ android {
         create("play") {
             dimension = "store"
             minSdk = maxOf(minimumAndroidApi, 24)
-            manifestPlaceholders["admobAppId"] = admobTestAppId
-            buildConfigField("String", "ADMOB_BANNER_ID", "\"$admobTestBannerId\"")
         }
     }
     testOptions { unitTests.isIncludeAndroidResources = true }
@@ -102,20 +96,23 @@ android {
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))
-    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.animation:animation-core")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.annotation:annotation:1.9.1")
     implementation("androidx.datastore:datastore-preferences:1.2.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.oboe:oboe:1.11.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
-    "playImplementation"("com.google.android.gms:play-services-ads:25.5.0")
-    "playImplementation"("com.google.android.ump:user-messaging-platform:4.0.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("androidx.test:core:1.5.0")
+    testImplementation("androidx.annotation:annotation-experimental:1.4.1")
+    testImplementation("androidx.lifecycle:lifecycle-common:2.10.0")
     testImplementation("net.java.dev.jna:jna:5.19.1")
     testImplementation("org.robolectric:robolectric:4.16.1")
-    testImplementation("androidx.compose.ui:ui-test-junit4")
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 
 dependencyLocking { lockAllConfigurations() }
@@ -345,34 +342,11 @@ val nativeNotices = tasks.register<CopyNativeNotices>("copyNativeNotices") {
     outputDirectory.set(layout.buildDirectory.dir("generated/native-notices"))
 }
 
-abstract class CheckAdMobIds : DefaultTask() {
-    @get:Input abstract val appId: Property<String>
-    @get:Input abstract val bannerId: Property<String>
-    @TaskAction fun check() {
-        check(Regex("ca-app-pub-\\d+~\\d+").matches(appId.get())) {
-            "OMAMIC_ADMOB_APP_ID must be the AdMob app ID (ca-app-pub-…~…) for Play release builds"
-        }
-        check(Regex("ca-app-pub-\\d+/\\d+").matches(bannerId.get())) {
-            "OMAMIC_ADMOB_BANNER_ID must be the AdMob banner unit ID (ca-app-pub-…/…) for Play release builds"
-        }
-    }
-}
-val checkAdMobIds = tasks.register<CheckAdMobIds>("checkAdMobIds") {
-    appId.set(admobAppId)
-    bannerId.set(admobBannerId)
-}
-tasks.matching { it.name == "prePlayReleaseBuild" }.configureEach { dependsOn(checkAdMobIds) }
-
 androidComponents.onVariants { variant ->
     variant.sources.assets?.addGeneratedSourceDirectory(nativeNotices, CopyNativeNotices::outputDirectory)
     variant.sources.kotlin?.addGeneratedSourceDirectory(
         if (variant.buildType == "release") bindingsRelease else bindingsDebug,
         GenerateBindings::outputDirectory)
-    if (variant.flavorName == "play" && variant.buildType == "release") {
-        variant.manifestPlaceholders.put("admobAppId", admobAppId.get())
-        variant.buildConfigFields?.put("ADMOB_BANNER_ID",
-            com.android.build.api.variant.BuildConfigField("String", "\"${admobBannerId.get()}\"", null))
-    }
 }
 
 

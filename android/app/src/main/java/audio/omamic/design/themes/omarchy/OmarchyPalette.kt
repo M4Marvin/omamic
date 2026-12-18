@@ -1,0 +1,31 @@
+package audio.omamic.design.themes.omarchy
+
+/** Raw Omarchy Quattro color values, kept as source strings until the mapper parses them. */
+data class OmarchyPalette(
+    val id: String,
+    val displayName: String,
+    val sourceUrl: String,
+    val commitSha: String,
+    val mode: String,
+    val background: String,
+    val darkBackground: String,
+    val darkerBackground: String,
+    val lighterBackground: String,
+    val selection: String,
+    val foreground: String,
+    val darkForeground: String,
+    val lightForeground: String,
+    val brightForeground: String,
+    val muted: String,
+    val accent: String,
+    val red: String,
+    val yellow: String,
+    val orange: String?,
+    val green: String,
+    val cyan: String,
+    val blue: String,
+    val magenta: String,
+    val brightRed: String,
+    val brightGreen: String,
+    val brightYellow: String,
+)

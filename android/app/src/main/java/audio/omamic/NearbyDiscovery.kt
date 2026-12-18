@@ -7,7 +7,6 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import androidx.compose.runtime.Immutable
 import audio.omamic.native.protocolVersion
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -21,7 +20,6 @@ private val VERSION = Regex("[0-9]{1,3}")
 
 internal val FINGERPRINT = Regex("[0-9a-f]{64}")
 
-@Immutable
 internal data class NearbyComputer(
     val name: String,
     val fingerprint: String,
@@ -75,7 +73,10 @@ internal class NearbyDiscovery(
             return
         }
         wanted = true
-        if (listener != null) return
+        if (listener != null) {
+            if (entries.isNotEmpty()) publish()
+            return
+        }
         if (!multicastHeld) {
             multicastLock?.let { lock ->
                 runCatching { if (!lock.isHeld) lock.acquire() }.onSuccess { multicastHeld = true }

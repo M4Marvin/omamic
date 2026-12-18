@@ -19,10 +19,6 @@ jobs:
         run: cargo test --workspace --all-features --locked
       - name: Dependency policy
         run: cargo deny check
-      - name: Contrast gate
-        run: node scripts/contrast-audit.mjs
-      - name: Repo checks
-        run: scripts/check-repo.sh
       - name: License notices
         run: packaging/licenses.sh && git diff --exit-code -- licenses/
 

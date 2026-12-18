@@ -1,15 +1,42 @@
 package audio.omamic
 
+import audio.omamic.native.AudioIntentView
 import audio.omamic.native.AudioSettings
+import audio.omamic.native.ConnectionView
+import audio.omamic.native.DirectionView
 import audio.omamic.native.Failure
 import audio.omamic.native.PairTrust
 import audio.omamic.native.PairingRequest
+import audio.omamic.native.PairingView
 import audio.omamic.native.PhoneEngineInterface
 import audio.omamic.native.PhoneStateSnapshot
 import audio.omamic.native.Route
 import audio.omamic.native.VoiceSettings
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+
+internal fun emptySnapshot(version: ULong = 0uL) =
+    PhoneStateSnapshot(
+        version = version,
+        selected = null,
+        connection = ConnectionView.NoDesktop,
+        intent = AudioIntentView.Stopped,
+        mic = DirectionView.STOPPED,
+        playback = DirectionView.STOPPED,
+        pairing = PairingView.Idle,
+        saved = emptyList(),
+        error = null,
+        desktopRoutes = null,
+        ownershipOwner = null,
+        ownershipGeneration = null,
+        audio = null,
+        listeningStats = null,
+        callbackFrames = null,
+        rttMs = null,
+        transportDrops = null,
+        captureDrops = 0uL,
+        microphoneLevel = 0f,
+    )
 
 internal class FakePhoneEngine(snapshotValue: PhoneStateSnapshot = emptySnapshot(1uL)) :
     PhoneEngineInterface {

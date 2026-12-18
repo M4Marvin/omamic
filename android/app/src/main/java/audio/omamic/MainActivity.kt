@@ -1,46 +1,84 @@
 package audio.omamic
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import audio.omamic.design.theme.AppTheme
+import audio.omamic.design.theme.AppThemeController
+import audio.omamic.design.theme.LocalThemeColors
+import audio.omamic.design.tokens.ColorTokens
+import audio.omamic.design.tokens.ThemeMode
+import audio.omamic.ui.console.ConsoleScreen
+import audio.omamic.ui.console.isMicActive
+import audio.omamic.ui.console.isPcAudioActive
 
 class MainActivity : ComponentActivity() {
+    private val uiPreferences by lazy { UiPreferences(applicationContext) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Ads.start(this)
-
         enableEdgeToEdge()
-        val vm = ViewModelProvider(this)[SessionViewModel::class.java]
-        if (savedInstanceState == null) {
-            intent?.dataString?.let { uri ->
-                intent.data = null
-                vm.handlePairingUri(uri)
-            }
-        }
+        val initialThemeId = uiPreferences.themeId()
+        window.setBackgroundDrawable(
+            ColorDrawable(ColorTokens.theme(initialThemeId).bg.canvas.toArgb())
+        )
+        if (savedInstanceState == null) consumePairingIntent(intent)
+        val controller = application.sessionController()
         setContent {
-            var onboarding by remember {
-                mutableStateOf(PermissionGate.needsLocalNetwork(this@MainActivity))
+            val themeController = remember { AppThemeController(initialThemeId) }
+            var keepScreenAwake by rememberSaveable {
+                mutableStateOf(uiPreferences.keepScreenAwake())
+            }
+            var hapticsEnabled by rememberSaveable {
+                mutableStateOf(uiPreferences.hapticsEnabled())
+            }
+            val ui by controller.view.collectAsState()
+            var micGranted by remember { mutableStateOf(hasMicPermission()) }
+            var micDenied by rememberSaveable { mutableStateOf(false) }
+            var micPermanentlyDenied by remember { mutableStateOf(false) }
+            fun refreshPermissions() {
+                val granted = hasMicPermission()
+                micGranted = granted
+                if (granted) {
+                    micDenied = false
+                    micPermanentlyDenied = false
+                } else if (micDenied) {
+                    micPermanentlyDenied =
+                        !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+                }
             }
             val permissions =
                 rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) { results ->
                     PermissionGate.answered(results)
-                    onboarding = PermissionGate.needsLocalNetwork(this@MainActivity)
+                    if (results.containsKey(Manifest.permission.RECORD_AUDIO)) {
+                        micDenied = results[Manifest.permission.RECORD_AUDIO] != true
+                    }
+                    refreshPermissions()
                 }
             DisposableEffect(permissions) {
                 val clear =
@@ -49,49 +87,83 @@ class MainActivity : ComponentActivity() {
                     }
                 onDispose { clear() }
             }
-            OmamicTheme {
-                val view by vm.view.collectAsStateWithLifecycle()
-                val owner = LocalLifecycleOwner.current
-                DisposableEffect(owner) {
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_START) vm.visible(true)
-                        if (event == Lifecycle.Event.ON_STOP) vm.visible(false)
-                        if (event == Lifecycle.Event.ON_RESUME)
-                            onboarding = PermissionGate.needsLocalNetwork(this@MainActivity)
-                    }
-                    owner.lifecycle.addObserver(observer)
-                    vm.visible(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
-                    onDispose {
-                        owner.lifecycle.removeObserver(observer)
-                        vm.visible(false)
+            DisposableEffect(controller) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_START -> controller.visible(true)
+                        Lifecycle.Event.ON_STOP -> controller.visible(false)
+                        Lifecycle.Event.ON_RESUME -> refreshPermissions()
+                        else -> Unit
                     }
                 }
-                DevicesApp(
-                    view = view,
-                    start = vm::authorize,
-                    stop = { vm.stop() },
-                    connect = vm::connect,
-                    pair = vm::pair,
-                    scan = { raw, fromCamera -> vm.handlePairingUri(raw, fromCamera) },
-                    confirmPair = vm::confirmPair,
-                    cancelPair = vm::cancelPair,
-                    select = vm::select,
-                    refresh = vm::refreshDiscovery,
-                    edit = vm::edit,
-                    apply = vm::applyGains,
-                    forget = vm::forget,
-                    route = { route -> vm.route(route) },
-                    refreshRoutes = vm::refreshRoutes,
-                    voiceEdit = { edit -> vm.voiceEdit(edit) },
-                    refreshReadings = vm::refreshReadings,
-                    microphoneLevel = vm::microphoneLevel,
-                    trusted = view.trusted,
-                    setTrusted = vm::setTrusted,
-                    onboarding = onboarding,
-                    allowLocalNetwork = {
-                        PermissionGate.requestLocalNetwork(this@MainActivity)
-                        onboarding = PermissionGate.needsLocalNetwork(this@MainActivity)
+                lifecycle.addObserver(observer)
+                controller.visible(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                onDispose {
+                    lifecycle.removeObserver(observer)
+                    controller.visible(false)
+                }
+            }
+            AppTheme(themeController) {
+                val colors = LocalThemeColors.current
+                val view = LocalView.current
+                SideEffect {
+                    if (!view.isInEditMode) {
+                        val lightBars = colors.mode == ThemeMode.LIGHT
+                        WindowCompat.getInsetsController(window, view).apply {
+                            isAppearanceLightStatusBars = lightBars
+                            isAppearanceLightNavigationBars = lightBars
+                        }
+                        window.setBackgroundDrawable(ColorDrawable(colors.bg.canvas.toArgb()))
+                    }
+                }
+                val keepOn = keepScreenAwake && (isMicActive(ui) || isPcAudioActive(ui))
+                SideEffect {
+                    if (keepOn) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+                DisposableEffect(Unit) {
+                    onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                }
+                ConsoleScreen(
+                    ui = ui,
+                    controller = controller,
+                    hapticsEnabled = hapticsEnabled,
+                    keepScreenAwake = keepScreenAwake,
+                    micPermissionGranted = micGranted,
+                    micPermanentlyDenied = micPermanentlyDenied,
+                    onThemeSelected = { id ->
+                        if (ColorTokens.themeOrNull(id) != null) {
+                            themeController.switchTo(id)
+                            uiPreferences.setThemeId(id)
+                        }
                     },
+                    onHapticsChange = { value ->
+                        hapticsEnabled = value
+                        uiPreferences.setHapticsEnabled(value)
+                    },
+                    onKeepScreenAwakeChange = { value ->
+                        keepScreenAwake = value
+                        uiPreferences.setKeepScreenAwake(value)
+                    },
+                    onRequestMicPermission = {
+                        controller.authorize(
+                            controller.view.value.settings.copy(
+                                mic = true,
+                                muted = false,
+                                takeover = null,
+                            )
+                        )
+                    },
+                    onOpenAppSettings = { openAppSettings() },
+                    onOpenHarness =
+                        if (BuildConfig.DEBUG) {
+                            { openHarness() }
+                        } else {
+                            null
+                        },
                 )
             }
         }
@@ -99,12 +171,32 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val vm = ViewModelProvider(this)[SessionViewModel::class.java]
-        val uri = intent.dataString
-        if (uri != null) {
-            intent.data = null
-            vm.handlePairingUri(uri)
-        }
         setIntent(intent)
+        consumePairingIntent(intent)
+    }
+
+    private fun consumePairingIntent(intent: Intent?) {
+        val uri = intent?.dataString ?: return
+        intent.data = null
+        application.sessionController().handlePairingUri(uri)
+    }
+
+    private fun hasMicPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun openAppSettings() {
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+    }
+
+    private fun openHarness() {
+        startActivity(
+            Intent()
+                .setClassName(
+                    packageName,
+                    "audio.omamic.design.preview.DesignSystemHarnessActivity",
+                )
+        )
     }
 }

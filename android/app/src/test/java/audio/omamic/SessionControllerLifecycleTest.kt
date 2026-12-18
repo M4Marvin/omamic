@@ -2,10 +2,9 @@ package audio.omamic
 
 import android.Manifest
 import android.os.Looper
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.ViewModelStore
-import androidx.lifecycle.ViewModelStoreOwner
 import androidx.test.core.app.ApplicationProvider
+import audio.omamic.native.ConnectionView
+import audio.omamic.native.SavedDesktopView
 import java.io.File
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.Dispatchers
@@ -15,7 +14,6 @@ import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -123,47 +121,51 @@ class SessionControllerLifecycleTest {
     }
 
     @Test
-    fun a_recreated_activity_shares_one_controller_and_one_state() {
-        val engine = FakePhoneEngine()
+    fun coldLaunchConnectsOnceWithoutVisibility() {
+        val fingerprint = "a".repeat(64)
+        val snapshot =
+            emptySnapshot(1uL)
+                .copy(
+                    selected = fingerprint,
+                    saved =
+                        listOf(
+                            SavedDesktopView(
+                                fingerprint = fingerprint,
+                                name = "PC",
+                                endpoint = "192.0.2.3:47165",
+                            )
+                        ),
+                    connection = ConnectionView.Idle,
+                )
+        val engine = FakePhoneEngine(snapshot)
         val controller = controller(engine)
-        app.testController = controller
-        val (service, serviceController) = attachService(controller)
-        try {
-            val firstOwner =
-                object : ViewModelStoreOwner {
-                    override val viewModelStore = ViewModelStore()
-                }
-            val first =
-                ViewModelProvider(
-                    firstOwner,
-                    ViewModelProvider.AndroidViewModelFactory.getInstance(app),
-                )[SessionViewModel::class.java]
-            assertSame(controller.view, first.view)
 
-            startActive(controller, service)
-            assertEquals(1, engine.starts.size)
-            val settingsBefore = controller.view.value.settings
+        assertEquals(1, engine.connected)
+        controller.visible(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, engine.connected)
+    }
 
-            firstOwner.viewModelStore.clear()
-            shadowOf(Looper.getMainLooper()).idle()
-            assertTrue(controller.scopeActive)
+    @Test
+    fun coldLaunchSkipsTerminalDesktop() {
+        val fingerprint = "a".repeat(64)
+        val snapshot =
+            emptySnapshot(1uL)
+                .copy(
+                    selected = fingerprint,
+                    saved =
+                        listOf(
+                            SavedDesktopView(
+                                fingerprint = fingerprint,
+                                name = "PC",
+                                endpoint = "192.0.2.3:47165",
+                            )
+                        ),
+                    connection = ConnectionView.Revoked,
+                )
+        val engine = FakePhoneEngine(snapshot)
+        controller(engine)
 
-            val secondOwner =
-                object : ViewModelStoreOwner {
-                    override val viewModelStore = ViewModelStore()
-                }
-            val second =
-                ViewModelProvider(
-                    secondOwner,
-                    ViewModelProvider.AndroidViewModelFactory.getInstance(app),
-                )[SessionViewModel::class.java]
-            assertSame(controller.view, second.view)
-            assertEquals(settingsBefore, controller.view.value.settings)
-            assertEquals(1, engine.starts.size)
-            assertEquals("recreation must never shut down the engine", 0, engine.shutdowns)
-            secondOwner.viewModelStore.clear()
-        } finally {
-            serviceController.destroy()
-        }
+        assertEquals(0, engine.connected)
     }
 }

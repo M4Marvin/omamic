@@ -589,4 +589,32 @@ class SessionServiceTest {
             serviceController2.destroy()
         }
     }
+
+    @Test
+    fun inactiveSnapshotAfterStartDoesNotClearRequestedMicrophone() {
+        val fingerprint = "f".repeat(64)
+        val engine = FakePhoneEngine(emptySnapshot(1uL))
+        val controller = controller(engine)
+        val (service, serviceController) = attachService(controller)
+        try {
+            start(service, controller, Settings(mic = true))
+            assertTrue(service.foregroundActive)
+            assertTrue(controller.view.value.settings.mic)
+
+            engine.snapshotValue = emptySnapshot(2uL)
+            await("inactive snapshot after start") { controller.view.value.version == 2uL }
+            assertTrue(controller.view.value.settings.mic)
+            assertTrue(service.foregroundActive)
+
+            engine.snapshotValue =
+                activeSnapshot(fingerprint, 3uL)
+                    .copy(intent = AudioIntentView.MicOnly(false), playback = DirectionView.STOPPED)
+            await("active snapshot after start") {
+                controller.view.value.version == 3uL && controller.view.value.microphoneRunning
+            }
+            assertTrue(controller.view.value.settings.mic)
+        } finally {
+            serviceController.destroy()
+        }
+    }
 }

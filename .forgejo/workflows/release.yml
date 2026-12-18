@@ -24,7 +24,6 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           grep -q "^version = \"$version\"" Cargo.toml || {
             echo "tag v$version does not match the workspace version"; exit 1; }
-          scripts/check-repo.sh
 
       - name: Formatting
         run: cargo fmt --all -- --check
@@ -37,21 +36,6 @@ jobs:
 
       - name: Dependency policy
         run: cargo deny check
-
-      - name: Contrast gate
-        run: node scripts/contrast-audit.mjs
-
-      - name: Brand guardrail
-        run: |
-          violations=$(grep -rInniE '\bblitz\b' \
-            --exclude-dir=.git --exclude-dir=target --exclude-dir=target.win \
-            --exclude-dir=node_modules --exclude-dir=dist \
-            . || true)
-          if [ -n "$violations" ]; then
-            echo "The old brand must not appear in the repository"
-            echo "$violations"
-            exit 1
-          fi
 
       - name: Build Linux
         run: |

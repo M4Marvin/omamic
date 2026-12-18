@@ -36,9 +36,11 @@ internal fun failureSurface(
     failure: Failure,
     direction: Int? = null,
     host: String? = null,
+    platform: String? = null,
 ): FailureSurface {
     fun text(id: Int, vararg args: Any) = UiText(id, args.toList())
-    fun hostText(id: Int) = UiText(id, listOfNotNull(host))
+    fun hostArg(): Any = host?.takeIf { it.isNotBlank() } ?: UiText(R.string.failure_host_fallback)
+    fun hostText(id: Int) = UiText(id, listOf(hostArg()))
     return when (failure) {
         is Failure.Cancelled -> FailureSurface(text(R.string.failure_cancelled), FailureKind.HIDDEN)
         is Failure.ConnectTimeout ->
@@ -75,13 +77,14 @@ internal fun failureSurface(
             FailureSurface(text(R.string.failure_moved), FailureKind.BANNER, FailureAction.RETRY)
         is Failure.InUse ->
             FailureSurface(
-                hostText(R.string.failure_in_use),
+                if (failure.owner.isNullOrBlank()) hostText(R.string.failure_in_use)
+                else text(R.string.failure_in_use_owner, hostArg(), failure.owner),
                 FailureKind.BANNER,
                 FailureAction.TAKE_OVER,
             )
         is Failure.ComputerRefused ->
             FailureSurface(
-                computerRefused(failure.reason, direction, host),
+                computerRefused(failure.reason, direction, hostArg(), platform),
                 FailureKind.BANNER,
                 FailureAction.RETRY,
             )
@@ -100,7 +103,13 @@ internal fun failureSurface(
                 FailureAction.RETRY,
             )
         is Failure.AudioFault ->
-            FailureSurface(text(R.string.failure_audio_device_disconnected), FailureKind.TOAST)
+            FailureSurface(
+                text(
+                    if (failure.stream == "mic") R.string.failure_audio_fault_mic
+                    else R.string.failure_audio_fault_playback
+                ),
+                FailureKind.TOAST,
+            )
         is Failure.PairingRejected ->
             FailureSurface(
                 hostText(R.string.failure_pairing_declined),
@@ -170,21 +179,36 @@ internal fun failureSurface(
     }
 }
 
-internal fun failureText(failure: Failure, direction: Int? = null, host: String? = null): UiText =
-    failureSurface(failure, direction, host).text
+internal fun failureText(
+    failure: Failure,
+    direction: Int? = null,
+    host: String? = null,
+    platform: String? = null,
+): UiText = failureSurface(failure, direction, host, platform).text
 
 internal fun failureDetail(failure: Failure): String? =
     (failure as? Failure.Internal)?.detail?.takeUnless { it.isBlank() }
 
-private fun computerRefused(reason: Code, direction: Int?, host: String?): UiText =
+private fun computerRefused(
+    reason: Code,
+    direction: Int?,
+    hostArg: Any,
+    platform: String?,
+): UiText =
     when (reason) {
         Code.ROUTE_CONFLICT ->
             UiText(
-                if (direction == 0) R.string.failure_no_virtual_microphone
-                else R.string.failure_capture_unavailable
+                when {
+                    direction != 0 -> R.string.failure_capture_unavailable
+                    platform.equals("windows", ignoreCase = true) ->
+                        R.string.failure_no_virtual_microphone
+                    platform.equals("linux", ignoreCase = true) ->
+                        R.string.failure_no_virtual_microphone_linux
+                    else -> R.string.failure_mic_route_conflict
+                }
             )
         Code.BUSY -> UiText(R.string.failure_computer_busy)
-        Code.UNAUTHORIZED -> UiText(R.string.failure_revoked, listOfNotNull(host))
+        Code.UNAUTHORIZED -> UiText(R.string.failure_revoked, listOf(hostArg))
         Code.REVISION_CONFLICT -> UiText(R.string.failure_outputs_changed)
         Code.UNSUPPORTED -> UiText(R.string.failure_computer_unsupported)
         Code.INVALID -> UiText(R.string.failure_computer_invalid)

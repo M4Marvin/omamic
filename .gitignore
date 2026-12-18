@@ -3,6 +3,7 @@
 /dist/
 /build/
 /.direnv/
+/.fleet/
 /android/.gradle/
 /android/.kotlin/
 /android/**/build/

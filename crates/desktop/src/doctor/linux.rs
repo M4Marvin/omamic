@@ -600,11 +600,23 @@ fn nft() -> Check {
 }
 
 fn expected_socket_path() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime).join("omamic").join("omamic.sock")
-    } else {
-        PathBuf::from("~/.local/share/omamic/omamic.sock")
+    if let Ok(path) = crate::devices::socket_path() {
+        return path;
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("omamic")
+            .join("omamic.sock");
+    }
+    std::env::temp_dir().join("omamic").join("omamic.sock")
+}
+
+fn socket_permissions_are_private(dir_mode: u32, sock_mode: u32) -> bool {
+    let dir_private = (dir_mode & 0o077) == 0;
+    let sock_private = (sock_mode & 0o077) == 0;
+    dir_private && sock_private
 }
 
 fn inspect_socket_permissions(socket_path: &Path) -> Result<(u32, u32), String> {
@@ -671,10 +683,8 @@ fn check_service_and_socket(
         }
     };
     let (dir_mode, sock_mode) = perm_info;
-    let dir_private = (dir_mode & 0o077) == 0;
-    let sock_private = (sock_mode & 0o077) == 0;
 
-    if !dir_private && !sock_private {
+    if !socket_permissions_are_private(dir_mode, sock_mode) {
         let dir_display = sock_path
             .parent()
             .map(|p| p.display().to_string())
@@ -1020,6 +1030,24 @@ table inet filter {
         assert_eq!(
             parse_wpctl_node_name(wpctl).as_deref(),
             Some("alsa_output.usb-DAC")
+        );
+    }
+
+    #[test]
+    fn socket_permissions_require_private_dir_and_socket() {
+        assert!(socket_permissions_are_private(0o700, 0o600));
+        assert!(!socket_permissions_are_private(0o700, 0o755));
+        assert!(!socket_permissions_are_private(0o755, 0o600));
+        assert!(!socket_permissions_are_private(0o755, 0o755));
+    }
+
+    #[test]
+    fn expected_socket_path_is_expanded() {
+        let path = expected_socket_path();
+        assert!(!path.starts_with("~"));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("omamic.sock")
         );
     }
 }

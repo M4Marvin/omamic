@@ -153,7 +153,7 @@ impl Check {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(test)]
     pub fn failed(&self) -> bool {
         matches!(self.verdict, Verdict::Fail)
     }
@@ -212,7 +212,7 @@ impl Check {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(test)]
     pub fn print(&self) {
         let tag = match self.verdict {
             Verdict::Pass => "[OK]",

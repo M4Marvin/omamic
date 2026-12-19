@@ -299,9 +299,10 @@ fn read_device_id_and_name(device: &IMMDevice) -> Option<(String, String)> {
     // SAFETY: returns a caller-owned PWSTR endpoint identifier.
     let id_pwstr = unsafe { device.GetId() }.ok()?;
     // SAFETY: reads UTF-16 endpoint id before freeing the buffer.
-    let id = unsafe { id_pwstr.to_string() }.ok()?;
+    let id_result = unsafe { id_pwstr.to_string() };
     // SAFETY: frees the buffer allocated by `IMMDevice::GetId`.
     unsafe { CoTaskMemFree(Some(id_pwstr.0.cast::<c_void>())) };
+    let id = id_result.ok()?;
 
     // SAFETY: opens the endpoint property store for read-only access.
     let friendly_name = match unsafe { device.OpenPropertyStore(STGM_READ) } {
@@ -986,11 +987,7 @@ fn run_wasapi_soak_inner() -> Result<SoakReport, Box<dyn std::error::Error>> {
     }
 
     let _ = capture.set_active(false);
-    let avg_quantum_frames = if callbacks > 0 {
-        (total_frames / callbacks) as u32
-    } else {
-        0
-    };
+    let avg_quantum_frames = total_frames.checked_div(callbacks).unwrap_or(0) as u32;
 
     Ok(SoakReport {
         backend: "WASAPI",

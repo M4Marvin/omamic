@@ -1,4 +1,4 @@
-mod capture;
+pub(crate) mod capture;
 
 use crate::audio::active_without_capture_result;
 use crate::audio::supervisor::{

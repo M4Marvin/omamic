@@ -5,27 +5,33 @@ pub mod windows;
 
 mod common;
 
-use crate::cli::DoctorOptions;
+pub use crate::cli::DoctorOptions;
 use std::io::Write;
 use std::process::ExitCode;
 
 pub fn run(opts: DoctorOptions) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    // Phase 4 implements full --json, --soak, and --fix diagnostics.
-    let _ = (opts.json, opts.soak, opts.fix);
     let result = {
         #[cfg(target_os = "linux")]
         {
-            linux::run()
+            linux::run(opts)
         }
         #[cfg(windows)]
         {
-            windows::run()
+            windows::run(opts)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            println!("omamic doctor (v{})", env!("CARGO_PKG_VERSION"));
-            println!("[WARN] doctor only diagnoses Linux and Windows desktop setups.");
-            Ok(ExitCode::SUCCESS)
+            let _ = (opts.soak, opts.fix);
+            let report = common::DoctorReport::new(
+                std::env::consts::OS,
+                vec![common::Check::warn(
+                    "platform",
+                    "doctor only diagnoses Linux and Windows desktop setups",
+                    "run omamic on Linux or Windows",
+                )],
+                None,
+            );
+            Ok(report.emit(opts.json))
         }
     };
     if opts.pause {

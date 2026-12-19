@@ -1,488 +1,765 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="osaka-jade">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>omamic — The best Linux mic is already in your pocket</title>
-  <meta name="description" content="Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Works over Wi-Fi or USB, stays completely on your local network, zero accounts.">
-  <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#1E1E2E">
-  <link rel="icon" type="image/svg+xml" href="https://omamic.m4marvin.com/favicon.svg?v=1">
-  <link rel="icon" type="image/png" href="https://omamic.m4marvin.com/icon.png">
+  <title>omamic — Your phone is now your studio mic &amp; PC speaker</title>
+  <meta name="description" content="Turn any Android phone into a low-latency microphone for AI, gaming, and streaming — and listen to your PC games and videos through your phone. Encrypted local QUIC. Zero accounts.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#111c18">
+  <link rel="icon" type="image/svg+xml" data-theme-icon href="https://omamic.m4marvin.com/favicon.svg">
+  <link rel="icon" type="image/png" href="https://omamic.m4marvin.com/assets/media/omamic-icon.png">
   <link rel="canonical" href="https://omamic.m4marvin.com/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="omamic">
-  <meta property="og:title" content="omamic — The best Linux mic is already in your pocket">
-  <meta property="og:description" content="Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Works over Wi-Fi or USB, stays completely on your local network, zero accounts.">
+  <meta property="og:title" content="omamic — Your phone is now your studio mic &amp; PC speaker">
+  <meta property="og:description" content="Turn any Android phone into a low-latency microphone for AI, gaming, and streaming — and listen to your PC games and videos through your phone. Encrypted local QUIC. Zero accounts.">
   <meta property="og:url" content="https://omamic.m4marvin.com/">
-  <meta property="og:image" content="https://resume.m4marvin.com/og.png?v=2">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="omamic — The best Linux mic is already in your pocket. Android app screenshot on a dark Catppuccin background.">
+  <meta property="og:image" content="https://omamic.m4marvin.com/assets/media/og.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="omamic — Local-only wireless studio microphone and PC audio bridge between Android and desktop.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="omamic — The best Linux mic is already in your pocket">
-  <meta name="twitter:description" content="Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Local-only, free & open-source.">
-  <meta name="twitter:image" content="https://resume.m4marvin.com/og.png?v=2">
+  <meta name="twitter:title" content="omamic — Your phone is now your studio mic &amp; PC speaker">
+  <meta name="twitter:description" content="Low-latency Android microphone and PC audio bridge over encrypted local QUIC. Free, open source, zero accounts.">
+  <meta name="twitter:image" content="https://omamic.m4marvin.com/assets/media/og.png">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "omamic",
-    "description": "Turn an Android phone into a crisp, noise-free microphone for a Linux PC, over Wi-Fi or USB. Free and open source.",
+    "description": "Turn any Android phone into a low-latency microphone for AI, gaming, and streaming — and listen to your PC audio through your phone over encrypted local QUIC.",
     "url": "https://omamic.m4marvin.com/",
     "applicationCategory": "MultimediaApplication",
-    "operatingSystem": "Android, Linux",
+    "operatingSystem": "Android, Linux, Windows",
     "softwareVersion": "@VERSION@",
     "license": "https://www.gnu.org/licenses/gpl-3.0.html",
     "downloadUrl": "https://omamic.m4marvin.com/install.html",
-    "screenshot": "https://resume.m4marvin.com/phone-home.png",
-    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    "screenshot": "https://omamic.m4marvin.com/assets/media/hero-desk-portrait.webp",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
   }
   </script>
-  <style>
-    :root {
-      --base: #1E1E2E;
-      --mantle: #181825;
-      --crust: #11111B;
-      --surface-hover: #242436;
-      --surface0: #313244;
-      --text: #CDD6F4;
-      --subtext0: #A6ADC8;
-      --overlay0: #6C7086;
-      --mauve: #CBA6F7;
-      --green: #A6E3A1;
-      --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-      --font-mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
-    }
-
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-
-    html { scroll-behavior: smooth; }
-
-    body {
-      background: var(--base);
-      color: var(--text);
-      font-family: var(--font-ui);
-      font-size: 16px;
-      line-height: 1.6;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    code, pre, .mono {
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
-    }
-
-    a { color: var(--subtext0); text-decoration: none; }
-    a:hover { color: var(--text); }
-
-    .wrap {
-      max-width: 1040px;
-      margin: 0 auto;
-      padding: 0 20px;
-    }
-
-    /* Topbar */
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 10;
-      height: 56px;
-      background: rgba(30, 30, 46, 0.85);
-      -webkit-backdrop-filter: blur(12px);
-      backdrop-filter: blur(12px);
-      border-bottom: 1px solid var(--surface0);
-    }
-    .topbar .wrap {
-      height: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-weight: 600;
-      color: var(--text);
-      font-size: 16px;
-    }
-    .brand svg { display: block; }
-    .topnav { display: flex; align-items: center; gap: 20px; }
-    .topnav a { font-size: 14px; color: var(--subtext0); }
-    .topnav a:hover { color: var(--text); }
-    .topnav .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      background: var(--surface-hover);
-      border: 1px solid var(--surface0);
-      color: var(--text);
-      font-weight: 500;
-    }
-    .topnav .pill:hover { color: var(--text); border-color: var(--overlay0); }
-
-    /* Hero */
-    .hero { padding: 72px 0 48px; }
-    .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--subtext0);
-      border: 1px solid var(--surface0);
-      border-radius: 999px;
-      padding: 5px 12px;
-      margin-bottom: 24px;
-    }
-    .eyebrow .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 6px rgba(166, 227, 161, 0.5);
-    }
-    h1 {
-      font-size: clamp(36px, 5.5vw, 64px);
-      font-weight: 700;
-      line-height: 1.05;
-      letter-spacing: -0.035em;
-      max-width: 20ch;
-    }
-    .subhead {
-      margin-top: 20px;
-      font-size: 18px;
-      color: var(--subtext0);
-      max-width: 56ch;
-    }
-    .cta-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      margin-top: 32px;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 12px 22px;
-      border-radius: 10px;
-      font-size: 15px;
-      font-weight: 600;
-      border: 1px solid transparent;
-      cursor: pointer;
-      transition: background 120ms ease, border-color 120ms ease;
-    }
-    .btn-primary { background: var(--mauve); color: var(--crust); }
-    .btn-primary:hover { background: #d4b3fa; }
-    .btn-secondary { background: var(--mantle); color: var(--text); border-color: var(--surface0); }
-    .btn-secondary:hover { border-color: var(--overlay0); }
-    .soon-pill {
-      display: inline-flex;
-      align-items: center;
-      padding: 12px 16px;
-      border-radius: 10px;
-      border: 1px dashed var(--surface0);
-      color: var(--overlay0);
-      font-size: 13px;
-      font-family: var(--font-mono);
-    }
-
-    .telemetry {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      margin-top: 40px;
-      border: 1px solid var(--surface0);
-      border-radius: 12px;
-      overflow: hidden;
-    }
-    .telemetry > div {
-      padding: 14px 18px;
-      font-family: var(--font-mono);
-      font-size: 13px;
-      color: var(--subtext0);
-      border-left: 1px solid var(--surface0);
-    }
-    .telemetry > div:first-child { border-left: none; }
-    .telemetry b {
-      display: block;
-      color: var(--text);
-      font-weight: 600;
-      font-size: 15px;
-      margin-bottom: 2px;
-    }
-
-    /* Showcase */
-    .showcase {
-      position: relative;
-      margin: 48px 0;
-      padding: 40px 20px;
-      background: var(--mantle);
-      border: 1px solid var(--surface0);
-      border-radius: 16px;
-      overflow: hidden;
-    }
-    .showcase::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      background: radial-gradient(ellipse 60% 50% at 50% 40%, rgba(203, 166, 247, 0.06), transparent 70%);
-      pointer-events: none;
-    }
-    .phones {
-      position: relative;
-      display: flex;
-      justify-content: center;
-      gap: 24px;
-    }
-    .phones img {
-      width: min(280px, 42%);
-      height: auto;
-      border-radius: 14px;
-      border: 1px solid rgba(205, 214, 244, 0.1);
-    }
-    .showcase figcaption {
-      position: relative;
-      text-align: center;
-      margin-top: 28px;
-      font-size: 14px;
-      color: var(--subtext0);
-    }
-
-    /* Install */
-    section { scroll-margin-top: 72px; }
-    .install { padding: 48px 0 24px; }
-    .section-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 20px;
-    }
-    .section-head h2 { font-size: 24px; font-weight: 600; letter-spacing: -0.01em; }
-    .section-head a { font-size: 14px; color: var(--subtext0); }
-    .section-head a:hover { color: var(--text); }
-
-    .install-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-    }
-    .install-grid > * { min-width: 0; }
-    .card {
-      background: var(--mantle);
-      border: 1px solid var(--surface0);
-      border-radius: 14px;
-      padding: 20px;
-    }
-    .card h3 {
-      font-size: 17px;
-      font-weight: 600;
-      color: var(--text);
-    }
-    .card p {
-      margin: 6px 0 16px;
-      font-size: 14px;
-      color: var(--subtext0);
-    }
-    .codeblock {
-      position: relative;
-      background: var(--crust);
-      border: 1px solid var(--surface0);
-      border-radius: 10px;
-      overflow: hidden;
-    }
-    .codeblock pre {
-      padding: 16px 52px 16px 16px;
-      font-size: 13px;
-      line-height: 1.55;
-      color: var(--text);
-      overflow-x: auto;
-      white-space: pre;
-    }
-    .codeblock .prompt { color: var(--green); user-select: none; }
-    .copy {
-      position: absolute;
-      top: 8px;
-      right: 8px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      border: 1px solid var(--surface0);
-      background: var(--mantle);
-      color: var(--overlay0);
-      cursor: pointer;
-    }
-    .copy:hover { color: var(--text); border-color: var(--overlay0); }
-    .copy.copied { color: var(--green); border-color: var(--green); }
-    .copy svg { width: 15px; height: 15px; }
-    .copy .icon-check { display: none; }
-    .copy.copied .icon-copy { display: none; }
-    .copy.copied .icon-check { display: block; }
-
-    /* Footer */
-    footer {
-      margin-top: 48px;
-      padding: 32px 0;
-      border-top: 1px solid var(--surface0);
-    }
-    footer .wrap {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-    footer .copyright { font-size: 13px; color: var(--overlay0); }
-    footer nav { display: flex; gap: 20px; }
-    footer nav a { font-size: 14px; }
-
-    /* Responsive */
-    @media (max-width: 760px) {
-      .telemetry { grid-template-columns: 1fr; }
-      .telemetry > div { border-left: none; border-top: 1px solid var(--surface0); }
-      .telemetry > div:first-child { border-top: none; }
-      .install-grid { grid-template-columns: 1fr; }
-      .phones img { width: min(300px, 78%); }
-      .phones img + img { display: none; }
-      .hero { padding: 48px 0 32px; }
-    }
-  </style>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('omamic-site-theme');
+        document.documentElement.dataset.theme = saved || 'osaka-jade';
+      } catch (e) {
+        document.documentElement.dataset.theme = 'osaka-jade';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="https://omamic.m4marvin.com/assets/css/themes.css">
+  <link rel="stylesheet" href="https://omamic.m4marvin.com/assets/css/site.css">
+  <script src="https://omamic.m4marvin.com/assets/js/themes.js" defer></script>
+  <script src="https://omamic.m4marvin.com/assets/js/bench.js" defer></script>
 </head>
 <body>
-
-  <header class="topbar">
-    <div class="wrap">
-      <a class="brand" href="https://omamic.m4marvin.com/">
-        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-          <g fill="none" stroke="#CBA6F7" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4.5 7a7.5 7.5 0 0 0 0 6"/>
-            <path d="M19.5 7a7.5 7.5 0 0 1 0 6"/>
-          </g>
-          <rect x="9.5" y="4" width="5" height="9" rx="2.5" fill="currentColor"/>
-          <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M7 10.5a5 5 0 0 0 10 0"/>
-            <path d="M12 15.5V19"/>
-            <path d="M9 19h6"/>
+  <header class="topnav">
+    <div class="container topnav-inner">
+      <a href="#top" class="brand" aria-label="omamic home">
+        <svg class="brand-mark" width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="7" fill="var(--bg-canvas)" stroke="var(--border-default)" stroke-width="1"/>
+          <circle cx="16" cy="16" r="12.5" fill="none" stroke="var(--border-subtle)" stroke-width="0.75"/>
+          <g transform="translate(16 16) scale(0.45) translate(-32 -32)">
+            <circle cx="32" cy="32" r="22.75" fill="none" stroke="var(--fg-primary)" stroke-width="5.5"/>
+            <g transform="rotate(-35 32 32)">
+              <rect x="10" y="29.75" width="9" height="4.5" fill="var(--fg-primary)"/>
+              <path d="M 29 24 H 21 A 3.5 3.5 0 0 0 17.5 27.5 V 36.5 A 3.5 3.5 0 0 0 21 40 H 29 Z" fill="var(--fg-primary)"/>
+              <path d="M 32.5 24 H 40.5 A 8 8 0 0 1 40.5 40 H 32.5 Z" fill="var(--accent-primary)"/>
+            </g>
           </g>
         </svg>
-        omamic
+        <span class="brand-name">omamic</span>
       </a>
-      <nav class="topnav">
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#demo">Live Desk</a>
+        <a href="#themes">Themes</a>
+        <a href="#hardware">Hardware</a>
         <a href="#install">Install</a>
-        <a href="https://omamic.m4marvin.com/install.html#android">APK</a>
-        <a class="pill" href="https://git.m4marvin.com/m4marvin/omamic">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-          Source
-        </a>
+        <a href="#architecture">Specs</a>
       </nav>
+
+      <div class="nav-actions">
+        <button class="theme-picker-trigger" id="openThemePickerBtn" type="button" aria-label="Open theme deck (shortcut T)">
+          <span class="theme-swatch-pair" aria-hidden="true">
+            <span class="swatch-bg"></span>
+            <span class="swatch-accent"></span>
+          </span>
+          <span class="theme-trigger-name" id="navThemeName">Osaka Jade</span>
+          <kbd class="kbd-badge" aria-hidden="true">T</kbd>
+        </button>
+        <a href="https://github.com/M4Marvin/omamic" target="_blank" rel="noreferrer" class="btn btn-ghost">GitHub</a>
+        <a href="#install" class="btn btn-ink">Install</a>
+      </div>
     </div>
   </header>
 
   <main>
-    <section class="hero">
-      <div class="wrap">
-        <span class="eyebrow"><span class="dot"></span>Android + Linux · Local-only · Free forever</span>
-        <h1>The best Linux mic is already in your pocket.</h1>
-        <p class="subhead">Turn your Android phone into a crisp, noise-free microphone for calls, Discord, and voice dictation. Works over Wi-Fi or USB, stays completely on your local network, and requires zero accounts.</p>
-        <div class="cta-row">
-          <a class="btn btn-primary" href="#install">Install on Linux</a>
-          <a class="btn btn-secondary" href="https://omamic.m4marvin.com/install.html#android">Get the Android app</a>
-          <a class="soon-pill" href="https://github.com/M4Marvin/omamic/releases">Windows installer</a>
+    <section class="hero" id="top">
+      <div class="container">
+        <div class="hero-header">
+          <div class="eyebrow mono">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>LOCAL-ONLY WIRELESS AUDIO BRIDGE · LINUX &amp; WINDOWS</span>
+          </div>
+          <h1 class="hero-title">Your phone is now your studio mic &amp; PC speaker.</h1>
+          <p class="hero-sub">Turn any Android phone into a low-latency microphone for AI, gaming, and streaming — and listen to your PC games and videos through your phone. Encrypted local QUIC. Zero accounts.</p>
+          <div class="hero-actions">
+            <a href="#install" class="btn btn-lg btn-ink">Install omamic</a>
+            <a href="https://omamic.m4marvin.com/install.html#android" class="btn btn-lg btn-secondary">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12"/>
+                <path d="m7 10 5 5 5-5"/>
+                <path d="M5 20h14"/>
+              </svg>
+              <span>Get Android APK</span>
+            </a>
+            <span class="hint-badge mono">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M12 8v4l2.5 2.5"/>
+              </svg>
+              <span>Interactive bench below — tap Mute, drag fader, switch theme</span>
+            </span>
+          </div>
         </div>
-        <div class="telemetry">
-          <div><b>Kills background noise</b>Cuts out mechanical keyboards, PC fans, and room echo in real time.</div>
-          <div><b>Works in every app</b>Shows up like a regular mic in Meet, Discord, OBS, and dictation tools.</div>
-          <div><b>Listen on your phone</b>Stream desktop audio back to your phone so you can use your own headphones.</div>
-          <div><b>Stays on your network</b>No cloud audio, no sign-ups, no subscriptions. Just your phone talking to your computer.</div>
+
+        <!-- 60 FPS INTERACTIVE HARDWARE BENCH -->
+        <div class="bench-shell" id="demo">
+          <div class="bench-topbar">
+            <div class="bench-label mono">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span>LIVE DESK BENCH · 60 FPS</span>
+            </div>
+
+            <div class="bench-controls">
+              <div class="segmented" role="tablist" aria-label="Use case modes">
+                <button class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-ai" data-mode="ai">
+                  <span class="seg-dot" aria-hidden="true"></span>
+                  <span>AI Dictation</span>
+                </button>
+                <button class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-gaming" data-mode="gaming">
+                  <span class="seg-dot" aria-hidden="true"></span>
+                  <span>Gaming</span>
+                </button>
+                <button class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-streaming" data-mode="streaming">
+                  <span class="seg-dot" aria-hidden="true"></span>
+                  <span>Streaming</span>
+                </button>
+              </div>
+              <div class="bench-step-group" role="group" aria-label="Switch mode">
+                <button class="bench-step-btn" id="prevModeBtn" type="button" aria-label="Previous mode">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6"/>
+                  </svg>
+                </button>
+                <button class="bench-step-btn" id="nextModeBtn" type="button" aria-label="Next mode">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <button class="tour-toggle auto-on mono" id="tourToggle" type="button" aria-pressed="true">
+              <span class="tour-dot" aria-hidden="true"></span>
+              <span id="tourLabel">Auto Tour</span>
+            </button>
+
+            <div class="tour-progress-track" aria-hidden="true">
+              <div class="tour-progress-bar" id="tourProgressBar"></div>
+            </div>
+          </div>
+
+          <div class="bench-grid">
+            <!-- COL 1: INTERACTIVE ANDROID PHONE FRAME -->
+            <div class="phone-frame" aria-label="Interactive Android phone console">
+              <div class="phone-screen">
+                <div class="phone-topbar">
+                  <div class="host-capsule">
+                    <span class="host-dot" aria-hidden="true"></span>
+                    <span class="host-name mono">beast · 4.8 ms</span>
+                  </div>
+
+                  <div class="phone-topbar-right">
+                    <div class="phone-theme-switcher" role="group" aria-label="Switch Omarchy theme">
+                      <button class="pt-arrow" id="phoneThemePrev" type="button" aria-label="Previous theme">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m15 18-6-6 6-6"/>
+                        </svg>
+                      </button>
+                      <button class="pt-name-btn" id="phoneThemePick" type="button" aria-label="Open theme deck">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/>
+                          <circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/>
+                          <circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/>
+                          <circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/>
+                          <circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/>
+                        </svg>
+                        <span id="phoneThemeName">Osaka Jade</span>
+                      </button>
+                      <button class="pt-arrow" id="phoneThemeNext" type="button" aria-label="Next theme">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m9 18 6-6-6-6"/>
+                        </svg>
+                      </button>
+                    </div>
+                    <button class="phone-icon-btn" id="resetBenchBtn" type="button" title="Reset bench state" aria-label="Reset bench state">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                        <path d="M3 3v5h5"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="phone-channels">
+                  <!-- CH1: MICROPHONE (60% FLEX) -->
+                  <div class="channel-card channel-mic">
+                    <div class="ch-header">
+                      <span class="ch-title">Microphone</span>
+                      <span class="status-pill live" id="micStatusPill">
+                        <span class="pill-dot" aria-hidden="true"></span>
+                        <span id="micStatusText">LIVE</span>
+                      </span>
+                    </div>
+
+                    <div class="mic-readout-row">
+                      <div class="dbfs-group mono">
+                        <span class="dbfs-val" id="micDbfs">-28.4</span>
+                        <span class="dbfs-unit">dBFS</span>
+                      </div>
+                      <span class="mic-timer mono" id="micTimer">00:00:12</span>
+                    </div>
+
+                    <div class="scope-well">
+                      <canvas id="phoneScopeCanvas" aria-label="Live microphone level scope"></canvas>
+                    </div>
+
+                    <div class="dsp-inline-bar" role="group" aria-label="Audio DSP controls">
+                      <button class="dsp-inline-btn mono" id="denoiserBtn" type="button" title="Cycle denoiser preset">
+                        <span id="denoiserBtnLabel">DFN3</span>
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m7 15 5 5 5-5"/>
+                          <path d="m7 9 5-5 5 5"/>
+                        </svg>
+                      </button>
+                      <span class="dsp-inline-sep" aria-hidden="true"></span>
+                      <button class="dsp-inline-btn mono" id="eqBtn" type="button" title="Cycle 3-band EQ preset">
+                        <span id="eqBtnLabel">EQ Warm</span>
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m7 15 5 5 5-5"/>
+                          <path d="m7 9 5-5 5 5"/>
+                        </svg>
+                      </button>
+                    </div>
+
+                    <div class="pad-spacer"></div>
+                    <div class="pad-deck" id="micDeck"></div>
+                  </div>
+
+                  <!-- CH2: PC AUDIO (40% FLEX) -->
+                  <div class="channel-card channel-pc">
+                    <div class="ch-header">
+                      <span class="ch-title">PC Audio</span>
+                      <span class="status-pill listening" id="pcStatusPill">
+                        <span class="pill-dot" aria-hidden="true"></span>
+                        <span id="pcStatusText">LISTENING</span>
+                      </span>
+                    </div>
+
+                    <div class="fader-block">
+                      <div class="fader-head">
+                        <span class="fader-label">Volume</span>
+                        <span class="fader-val mono" id="pcVolText">100%</span>
+                      </div>
+                      <div
+                        class="fader-track-hit"
+                        id="pcFader"
+                        role="slider"
+                        tabindex="0"
+                        aria-label="PC Audio volume"
+                        aria-valuemin="0"
+                        aria-valuemax="200"
+                        aria-valuenow="100"
+                        aria-valuetext="100 percent"
+                        title="Drag to adjust, double-click or Home/End to reset"
+                      >
+                        <div class="fader-rail">
+                          <div class="fader-fill active" id="pcFaderFill" style="width: 50%"></div>
+                          <div class="fader-detent" aria-hidden="true"></div>
+                          <div class="fader-thumb" id="pcFaderThumb" style="left: 50%"></div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button class="flush-row mono" id="sourceRow" type="button" title="Cycle PC audio source">
+                      <span id="sourceSummary">Source · System default</span>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m9 18 6-6-6-6"/>
+                      </svg>
+                    </button>
+
+                    <div class="pad-spacer"></div>
+                    <button class="hw-pad hw-pad-listening" id="pcPadBtn" type="button">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/>
+                        <path d="M16 9a5 5 0 0 1 0 6"/>
+                        <path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>
+                      </svg>
+                      <span>Stop PC Audio</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="phone-footer mono">4.8 ms · 48 kHz · 0 drops</div>
+              </div>
+            </div>
+
+            <!-- COL 2: BI-DIRECTIONAL QUIC SIGNAL BRIDGE -->
+            <div class="bridge-col" aria-label="Encrypted local QUIC signal flow">
+              <div class="bridge-lane">
+                <div class="bridge-lane-label mono live" id="txLabel">
+                  <span>MIC</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14"/>
+                    <path d="m13 6 6 6-6 6"/>
+                  </svg>
+                  <span>PC</span>
+                </div>
+                <div class="bridge-track tx live" id="txTrack">
+                  <div class="bridge-line"></div>
+                  <div class="packet-stream" aria-hidden="true">
+                    <span class="packet"></span>
+                    <span class="packet"></span>
+                    <span class="packet"></span>
+                  </div>
+                  <span class="bridge-cut-badge mono">MUTED</span>
+                </div>
+              </div>
+
+              <div class="bridge-pill mono">
+                <div class="bridge-pill-row">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="4" y="11" width="16" height="10" rx="2"/>
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+                  </svg>
+                  <span>4.8 ms · QUIC</span>
+                </div>
+                <div class="bridge-pill-sub">LAN ONLY</div>
+              </div>
+
+              <div class="bridge-lane">
+                <div class="bridge-lane-label mono live" id="rxLabel">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>
+                  </svg>
+                  <span>PHONE</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M19 12H5"/>
+                    <path d="m11 6-6 6 6 6"/>
+                  </svg>
+                  <span>PC</span>
+                </div>
+                <div class="bridge-track rx live" id="rxTrack">
+                  <div class="bridge-line"></div>
+                  <div class="packet-stream" aria-hidden="true">
+                    <span class="packet"></span>
+                    <span class="packet"></span>
+                    <span class="packet"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- COL 3: SYNCHRONIZED DESKTOP MONITOR -->
+            <div class="monitor-frame" aria-label="Synchronized desktop monitor preview">
+              <div class="monitor-screen">
+                <div class="monitor-bar mono">
+                  <span class="monitor-host">
+                    <span class="host-dot" aria-hidden="true"></span>
+                    <span>beast · Omarchy Linux</span>
+                  </span>
+                  <span class="monitor-status" id="monitorInputStatus">PipeWire: omamic Mic (48 kHz · DFN3)</span>
+                </div>
+
+                <div class="monitor-body">
+                  <!-- MODE 1: AI DICTATION -->
+                  <div class="mode-panel active" id="panel-ai" role="tabpanel">
+                    <div class="panel-header">
+                      <span class="panel-title">OpenCode / Voxtype — Voice Prompt</span>
+                      <span class="status-pill live" id="aiPill">
+                        <span class="pill-dot" aria-hidden="true"></span>
+                        <span id="aiPillText">omamic Mic · DFN3</span>
+                      </span>
+                    </div>
+                    <div class="ai-terminal mono">
+                      <div class="ai-prompt-line">
+                        <span class="ai-prompt-glyph">&gt; </span>
+                        <span id="aiTranscript"></span><span class="ai-caret" id="aiCaret" aria-hidden="true"></span>
+                      </div>
+                      <div class="ai-meta-row">
+                        <span id="aiStateNote">Input: omamic Microphone · DFN3 active · EQ Warm</span>
+                        <span>Local Whisper · 0 cloud hops</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- MODE 2: GAMING -->
+                  <div class="mode-panel" id="panel-gaming" role="tabpanel">
+                    <div class="game-stage">
+                      <img
+                        src="https://omamic.m4marvin.com/assets/media/game-valorant.webp"
+                        width="1280"
+                        height="720"
+                        alt="Valorant tactical match frame with omamic squad voice overlay"
+                        class="game-bg-img"
+                      >
+                      <div class="game-scrim" aria-hidden="true"></div>
+
+                      <div class="game-hud-top mono">
+                        <span class="hud-tag">VALORANT · 144 FPS</span>
+                        <span class="hud-tag hud-comms live" id="gameMicHud">
+                          <span class="pill-dot" aria-hidden="true"></span>
+                          <span id="gameMicHudText">COMMS LIVE</span>
+                        </span>
+                      </div>
+
+                      <div class="squad-box" aria-label="Squad voice activity">
+                        <div class="squad-title mono">Squad Voice</div>
+                        <div class="squad-member speaking" id="squadMarv">
+                          <div class="squad-row-top">
+                            <span class="squad-name">marv <span class="squad-you">(you)</span></span>
+                            <span class="squad-badge mono" id="squadMarvBadge">SPEAKING</span>
+                          </div>
+                          <div class="squad-meter" aria-hidden="true">
+                            <span class="squad-meter-fill" id="squadMarvMeter"></span>
+                          </div>
+                        </div>
+                        <div class="squad-member">
+                          <div class="squad-row-top">
+                            <span class="squad-name">kyle</span>
+                            <span class="squad-badge mono">IDLE</span>
+                          </div>
+                        </div>
+                        <div class="squad-member">
+                          <div class="squad-row-top">
+                            <span class="squad-name">lena</span>
+                            <span class="squad-badge mono">IDLE</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- MODE 3: STREAMING -->
+                  <div class="mode-panel" id="panel-streaming" role="tabpanel">
+                    <div class="panel-header">
+                      <span class="panel-title">OBS Studio · PipeWire Virtual Mic</span>
+                      <div class="stream-dn-pills" role="group" aria-label="Denoiser preset">
+                        <button class="dn-pill mono" type="button" data-dn-idx="0">Off</button>
+                        <button class="dn-pill mono" type="button" data-dn-idx="1">RNNoise</button>
+                        <button class="dn-pill mono active" type="button" data-dn-idx="2">DFN3</button>
+                      </div>
+                    </div>
+
+                    <div class="stream-wave-well">
+                      <canvas id="streamWaveCanvas" aria-label="Broadcast denoiser waveform"></canvas>
+                      <span class="stream-well-tag mono" id="streamPillText">DFN3 Active</span>
+                    </div>
+
+                    <div class="eq-well" aria-label="3-Band EQ curve">
+                      <div class="eq-well-head mono">
+                        <span>3-Band EQ</span>
+                        <span id="streamEqLabel">Warm</span>
+                      </div>
+                      <svg class="eq-svg" id="eqCurveSvg" viewBox="0 0 360 54" preserveAspectRatio="none" aria-hidden="true">
+                        <line x1="0" y1="27" x2="360" y2="27" class="eq-zero-line"/>
+                        <line x1="90" y1="0" x2="90" y2="54" class="eq-grid-line"/>
+                        <line x1="180" y1="0" x2="180" y2="54" class="eq-grid-line"/>
+                        <line x1="270" y1="0" x2="270" y2="54" class="eq-grid-line"/>
+                        <path id="eqCurveArea" class="eq-area" d=""/>
+                        <path id="eqCurvePath" class="eq-path" d=""/>
+                      </svg>
+                    </div>
+
+                    <div class="stream-metrics mono">
+                      <div class="metric-cell">
+                        <div class="metric-k">Denoiser</div>
+                        <div class="metric-v" id="streamDenoiserVal">DFN3</div>
+                      </div>
+                      <div class="metric-cell">
+                        <div class="metric-k">Noise Floor</div>
+                        <div class="metric-v" id="streamFloorVal">-68 dB</div>
+                      </div>
+                      <div class="metric-cell">
+                        <div class="metric-k">Clarity</div>
+                        <div class="metric-v" id="streamClarityVal">Broadcast</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- SHARED MONITOR AUDIO-OUT STRIP -->
+                  <div class="monitor-rx-strip active" id="monitorRxStrip">
+                    <div class="rx-strip-left">
+                      <img
+                        src="https://omamic.m4marvin.com/assets/media/game-pc-audio.webp"
+                        width="1280"
+                        height="720"
+                        alt=""
+                        class="rx-thumb"
+                        id="rxGameThumb"
+                        hidden
+                      >
+                      <div class="rx-strip-meta">
+                        <span class="rx-context-label" id="monitorRxContext">AI Voice &amp; System Audio</span>
+                        <span class="rx-state-label mono" id="monitorRxText">Streaming to phone (100%)</span>
+                      </div>
+                    </div>
+                    <div class="rx-bars" id="rxBars" aria-hidden="true">
+                      <span class="rx-bar"></span>
+                      <span class="rx-bar"></span>
+                      <span class="rx-bar"></span>
+                      <span class="rx-bar"></span>
+                      <span class="rx-bar"></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <div class="wrap">
-      <figure class="showcase">
-        <div class="phones">
-          <img src="https://resume.m4marvin.com/phone-home.png" alt="omamic Android app home screen: mute, noise suppression, EQ and monitor controls" width="540" height="1200">
-          <img src="https://resume.m4marvin.com/phone-settings.png" alt="omamic Android app settings screen" width="540" height="1200">
+    <!-- 25 OMARCHY THEMES -->
+    <section class="section" id="themes">
+      <div class="container">
+        <div class="section-head section-head-row">
+          <div>
+            <div class="eyebrow mono">25 OMARCHY THEMES</div>
+            <h2 class="section-title">Matches your desktop. Switches in one slice.</h2>
+            <p class="section-sub">Every semantic surface, meter bar, and hardware key follows your active Omarchy theme across desktop and phone.</p>
+          </div>
+          <button class="btn btn-secondary" id="sectionOpenPickerBtn" type="button">Open Theme Deck (T)</button>
         </div>
-        <figcaption>Control everything from your phone — mute with one tap, clean up background noise, tune your voice, and adjust desktop volume from one screen.</figcaption>
-      </figure>
-    </div>
+        <div class="theme-strip-frame">
+          <div id="inlineThemeStrip"></div>
+        </div>
+      </div>
+    </section>
 
-    <section id="install" class="install">
-      <div class="wrap">
+    <!-- BAKU 3D STUDIO HARDWARE GALLERY -->
+    <section class="section" id="hardware">
+      <div class="container">
         <div class="section-head">
-          <h2>Up and running in a minute</h2>
-          <a href="https://omamic.m4marvin.com/install.html">Full guide &amp; troubleshooting →</a>
+          <div class="eyebrow mono">HARDWARE CONSOLE</div>
+          <h2 class="section-title">Built like an instrument you leave on your desk.</h2>
+          <p class="section-sub">Zero scroll. Crisp matte surfaces. Unmistakable live and muted states in portrait or landscape.</p>
         </div>
-        <div class="install-grid">
-          <div class="card">
-            <h3>Arch / Omarchy (pacman)</h3>
-            <p>Install the desktop service, then open the Android app to pair.</p>
-            <div class="codeblock">
-              <pre><code><span class="prompt">$ </span>echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' \
+
+        <div class="gallery-grid">
+          <figure class="gallery-card">
+            <div class="gallery-media">
+              <img
+                src="https://omamic.m4marvin.com/assets/media/hero-desk-portrait.webp"
+                width="1600"
+                height="1000"
+                loading="lazy"
+                alt="omamic 60/40 portrait hardware console on a matte studio desk"
+              >
+            </div>
+            <figcaption class="gallery-caption">
+              <span class="gallery-title">60/40 Portrait Console</span>
+              <span class="gallery-meta mono">MIC CHANNEL · PC AUDIO</span>
+            </figcaption>
+          </figure>
+
+          <figure class="gallery-card">
+            <div class="gallery-media">
+              <img
+                src="https://omamic.m4marvin.com/assets/media/hero-desk-landscape.webp"
+                width="1600"
+                height="1000"
+                loading="lazy"
+                alt="omamic 50/50 landscape desk-stand mode side by side"
+              >
+            </div>
+            <figcaption class="gallery-caption">
+              <span class="gallery-title">50/50 Landscape Desk-Stand</span>
+              <span class="gallery-meta mono">SIDE-BY-SIDE CHANNELS</span>
+            </figcaption>
+          </figure>
+
+          <figure class="gallery-card">
+            <div class="gallery-media gallery-media-wide">
+              <img
+                src="https://omamic.m4marvin.com/assets/media/showcase-dual-mode.webp"
+                width="1600"
+                height="900"
+                loading="lazy"
+                alt="omamic rendered in dark and light Omarchy theme polarity"
+              >
+            </div>
+            <figcaption class="gallery-caption">
+              <span class="gallery-title">Dark &amp; Light Polarity</span>
+              <span class="gallery-meta mono">25 SEMANTIC TOKENS</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-STEP INSTALL -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-head section-head-row">
+          <div>
+            <div class="eyebrow mono">3-STEP INSTALL</div>
+            <h2 class="section-title">From zero to live in under a minute.</h2>
+            <p class="section-sub">No accounts, no cloud relays, and no fragile setup wizards. Just your desktop and local network.</p>
+          </div>
+          <a href="https://omamic.m4marvin.com/install.html" class="section-link mono">Full guide &amp; troubleshooting →</a>
+        </div>
+
+        <div class="setup-grid">
+          <!-- CARD 01: DESKTOP SERVICE -->
+          <div class="setup-card">
+            <div class="step-num mono">01 · DESKTOP SERVICE</div>
+            <h3>Install the host daemon</h3>
+            <p>Exposes a native PipeWire virtual mic on Linux or WASAPI endpoint on Windows and advertises over local mDNS.</p>
+
+            <div class="os-tabs" role="tablist" aria-label="Operating system install options">
+              <button class="os-tab active" type="button" role="tab" aria-selected="true" data-os="arch">Arch / Omarchy</button>
+              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="linux">Linux</button>
+              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="windows">Windows</button>
+              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="agent">AI Agent</button>
+            </div>
+
+            <div class="cli-panel" id="cliPanelCode">
+              <div class="cli-box mono">
+                <pre><code id="cliCmd">echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' \
   | sudo tee -a /etc/pacman.conf
-<span class="prompt">$ </span>sudo pacman -Sy omamic-bin
-<span class="prompt">$ </span>systemctl --user enable --now omamic</code></pre>
-              <button class="copy" data-label="Copy pacman commands" aria-label="Copy pacman commands">
-                <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
-                <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
-              </button>
+sudo pacman -Sy omamic-bin
+systemctl --user enable --now omamic</code></pre>
+              </div>
+              <div class="cli-footer">
+                <span class="cli-hint mono" id="cliHint">pacman repo · systemd user service</span>
+                <button class="copy-btn" id="copyCliBtn" type="button">Copy</button>
+              </div>
+            </div>
+
+            <div class="cli-panel" id="cliPanelWindows" hidden>
+              <div class="win-box">
+                <p class="win-note">Download the latest Windows binary and tray installer from GitHub Releases. Uses WASAPI loopback and pairs with VB-Cable if you want a virtual microphone input.</p>
+                <a href="https://github.com/M4Marvin/omamic/releases" target="_blank" rel="noreferrer" class="btn btn-secondary btn-full">Download from GitHub Releases</a>
+              </div>
             </div>
           </div>
-          <div class="card">
-            <h3>Let your coding agent set it up</h3>
-            <p>Paste this into Claude Code, Codex, or Cursor to install and verify everything automatically.</p>
-            <div class="codeblock">
-              <pre><code>Open https://omamic.m4marvin.com/install.html, follow the Linux install instructions for omamic, start the systemd user service, and run `omamic doctor` to verify the setup.</code></pre>
-              <button class="copy" data-label="Copy agent prompt" aria-label="Copy agent prompt">
-                <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
-                <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
-              </button>
+
+          <!-- CARD 02: ANDROID APP -->
+          <div class="setup-card">
+            <div class="step-num mono">02 · ANDROID APP</div>
+            <h3>Install the signed FOSS APK</h3>
+            <p>Zero telemetry and zero Play Services requirement. Install directly or track updates automatically through GitHub Releases.</p>
+            <div class="download-stack">
+              <a href="https://github.com/M4Marvin/omamic/releases/download/v@VERSION@/omamic-@VERSION@.apk" class="btn btn-ink btn-full">Download omamic APK</a>
+              <a href="https://github.com/M4Marvin/omamic/releases" target="_blank" rel="noreferrer" class="btn btn-secondary btn-full">GitHub Releases</a>
+              <a href="install.html#android" class="btn btn-ghost btn-full">Full Android guide →</a>
             </div>
+          </div>
+
+          <!-- CARD 03: LOCAL TOFU PAIRING -->
+          <div class="setup-card">
+            <div class="step-num mono">03 · LOCAL TOFU PAIRING</div>
+            <h3>Verify once, zero accounts</h3>
+            <p>Auto-discovers your PC over LAN via mDNS, or connect straight over USB. Confirm the 6-digit code once to pin the encrypted QUIC certificate.</p>
+            <div class="tofu-mini">
+              <div class="tofu-label mono">Verify pairing · beast</div>
+              <div class="tofu-code mono">093 · 977</div>
+              <div class="tofu-sub mono">mDNS Wi-Fi · USB Ready</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE SPECS + FAQ -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow mono">ARCHITECTURE &amp; SPECS</div>
+          <h2 class="section-title">Engineered like studio hardware.</h2>
+          <p class="section-sub">Every meter bar, latency readout, and control maps directly to the Rust and Oboe audio engine.</p>
+        </div>
+
+        <div class="cap-grid">
+          <div class="cap-card">
+            <span class="cap-tag mono">TRANSPORT · LAN ONLY</span>
+            <h3>4.8 ms Encrypted Local QUIC</h3>
+            <p>Direct peer-to-peer bidirectional audio over Wi-Fi QUIC or USB with TLS certificate pinning, zero cloud relays, and zero accounts.</p>
+          </div>
+          <div class="cap-card">
+            <span class="cap-tag mono">ON-DEVICE &amp; HOST DSP</span>
+            <h3>RNNoise + DeepFilterNet3 + 3-Band EQ</h3>
+            <p>Suppress keyboard clatter and room fan noise in real time with switchable neural denoising, HPF, gate, auto gain, and 3-band EQ.</p>
+          </div>
+          <div class="cap-card">
+            <span class="cap-tag mono">NATIVE AUDIO BACKENDS</span>
+            <h3>PipeWire &amp; WASAPI</h3>
+            <p>Exposes a clean 48 kHz virtual microphone and loopback monitor directly to Discord, OBS, Zoom, games, and local AI dictation tools.</p>
+          </div>
+          <div class="cap-card">
+            <span class="cap-tag mono">DESIGN SYSTEM</span>
+            <h3>25 Omarchy Themes</h3>
+            <p>Zero-scroll 2-channel console with 60 fps scope metering, unmistakable mute polarity, and live dark/light theme synchronization.</p>
+          </div>
+        </div>
+
+        <div class="faq-block">
+          <h3 class="faq-heading">Frequently asked questions</h3>
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>What is the real latency over Wi-Fi vs USB?</summary>
+              <p>On a clean 5 GHz local Wi-Fi link, end-to-end audio typically hovers around 4.8–12 ms depending on phone Oboe buffer size and jitter settings. Over USB forwarding, latency drops lower and avoids wireless interference completely.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Does any audio or telemetry leave my network?</summary>
+              <p>No. Audio streams stay strictly between your phone and computer on your local network or USB cable using encrypted QUIC with trust-on-first-use certificate pinning. There are no accounts, relays, or analytics.</p>
+            </details>
+            <details class="faq-item">
+              <summary>Which Linux and Windows setups are supported?</summary>
+              <p>Linux uses PipeWire (native Arch / Omarchy pacman repository and generic install script). Windows builds are published on GitHub Releases with WASAPI audio capture and virtual microphone routing support.</p>
+            </details>
+            <details class="faq-item">
+              <summary>How do I install and update the Android app?</summary>
+              <p>Download the signed FOSS APK directly from Step 02 or GitHub Releases. No Google Play Services are required, and you can track new releases automatically with Obtainium or your preferred updater.</p>
+            </details>
           </div>
         </div>
       </div>
     </section>
   </main>
 
-  <footer>
-    <div class="wrap">
-      <span class="copyright">omamic · Free &amp; open-source (GPL-3.0)</span>
-      <nav>
-        <a href="https://omamic.m4marvin.com/#install">Install</a>
-        <a href="https://git.m4marvin.com/m4marvin/omamic">Source</a>
-        <a href="https://github.com/M4Marvin/omamic">GitHub</a>
-        <a href="https://omamic.m4marvin.com/install.html">Agent playbook</a>
-      </nav>
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand mono">omamic · GPL-3.0 · Local-Only Audio Bridge</div>
+      <div class="footer-links">
+        <a href="#install">Install</a>
+        <a href="https://omamic.m4marvin.com/install.html">Agent Playbook</a>
+        <a href="https://github.com/M4Marvin/omamic" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://git.m4marvin.com/m4marvin/omamic" target="_blank" rel="noreferrer">Source</a>
+        <a href="https://github.com/M4Marvin/omamic/releases" target="_blank" rel="noreferrer">Releases</a>
+        <a href="https://github.com/M4Marvin/omamic/blob/main/DESIGN_PHILOSOPHY.md" target="_blank" rel="noreferrer">Design Philosophy</a>
+        <button class="footer-theme-btn" id="footerThemeBtn" type="button">Press T for themes</button>
+      </div>
     </div>
   </footer>
-
-  <script>
-    // Copy the block's text without the "$ " prompt characters
-    for (const button of document.querySelectorAll(".copy")) {
-      button.addEventListener("click", async () => {
-        const text = button.previousElementSibling.textContent.replace(/^\$ /gm, "");
-        try {
-          await navigator.clipboard.writeText(text);
-          button.classList.add("copied");
-          button.setAttribute("aria-label", "Copied");
-          setTimeout(() => {
-            button.classList.remove("copied");
-            button.setAttribute("aria-label", button.dataset.label || "Copy command");
-          }, 1600);
-        } catch {
-          button.setAttribute("aria-label", "Copy failed, select the command instead");
-        }
-      });
-    }
-  </script>
 </body>
 </html>

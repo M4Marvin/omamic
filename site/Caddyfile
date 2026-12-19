@@ -8,8 +8,8 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Cache-Control "max-age=300"
 	}
-	@png path *.png
-	header @png Cache-Control "max-age=31536000, immutable"
+	@assets path *.png *.webp *.woff2 *.ttf *.otf *.svg *.css *.js
+	header @assets Cache-Control "max-age=31536000, immutable"
 
 	redir /install /install.html 302
 }

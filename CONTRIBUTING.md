@@ -6,6 +6,17 @@ Before making UI or design-system changes, please read [`DESIGN_PHILOSOPHY.md`](
 
 ---
 
+## Branching and releases
+
+- `dev` is the integration branch. Branch features from it: `feat/<name>`, `fix/<name>`.
+- Open pull requests against `dev`, and squash merge them. The PR title must be a Conventional Commit (`feat:`, `fix:`, `perf:`, `docs:`). `packaging/release-notes.sh` builds release notes from commit subjects, and merge commits are invisible to it.
+- `main` is the release line. It only receives merges from `dev` (or a hotfix branch) and release tags.
+- Release: on `dev`, bump the workspace version in `Cargo.toml` and `versionCode` in `android/app/build.gradle.kts`. `versionName` is read from `Cargo.toml`. Commit, merge `dev` into `main`, tag `vX.Y.Z` on `main`, and push the tag. `.forgejo/workflows/release.yml` builds and publishes it.
+- Hotfix: branch `hotfix/<name>` from `main`, fix, tag, then merge back into `dev` so the next release keeps the fix.
+- `gh-pages` only feeds GitHub Pages. Do not use it for source.
+
+`packaging/check-version.sh` runs in CI and fails when the workspace version changed without a higher Android `versionCode`.
+
 ## 1. Development Environment
 
 The workspace is pinned to Rust 1.99.0 (`rust-toolchain.toml`), edition 2024. The workspace has no optional Cargo features; `--all-features` is used by CI for uniformity.

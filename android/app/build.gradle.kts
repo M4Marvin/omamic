@@ -9,6 +9,11 @@ plugins {
 }
 
 val cmakeVersionName = "3.22.1"
+val workspaceVersion = providers.fileContents(layout.projectDirectory.file("../../Cargo.toml"))
+    .asText.map { toml ->
+        Regex("(?m)^version = \"([^\"]+)\"$").find(toml)?.groupValues?.get(1)
+            ?: error("workspace version not found in Cargo.toml")
+    }
 val minimumAndroidApi = providers.environmentVariable("OMAMIC_ANDROID_MIN_API").orElse("23").get().toInt()
 val nativeAbis = (groovy.json.JsonSlurper().parseText(providers.environmentVariable("OMAMIC_ANDROID_TARGETS").orElse("""{"arm64-v8a":"aarch64-linux-android","x86_64":"x86_64-linux-android"}""").get()) as Map<*, *>)
     .entries.associate { it.key.toString() to it.value.toString() }
@@ -26,8 +31,9 @@ android {
         applicationId = "audio.omamic"
         minSdk = minimumAndroidApi
         targetSdk = 37
+        // Play never allows a versionCode to be reused; bump it on every release.
         versionCode = 7
-        versionName = "0.7.0"
+        versionName = workspaceVersion.get()
 
 
         ndk { abiFilters += nativeAbis.keys }

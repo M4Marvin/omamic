@@ -11,6 +11,10 @@ jobs:
     runs-on: beast
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Version code
+        run: packaging/check-version.sh
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy

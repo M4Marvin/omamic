@@ -25,6 +25,16 @@ jobs:
           grep -q "^version = \"$version\"" Cargo.toml || {
             echo "tag v$version does not match the workspace version"; exit 1; }
 
+      - name: Release tag on main
+        run: |
+          set -eu
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD FETCH_HEAD || {
+            echo "release tag must point to a commit on main"; exit 1; }
+
+      - name: Version code
+        run: packaging/check-version.sh
+
       - name: Formatting
         run: cargo fmt --all -- --check
 

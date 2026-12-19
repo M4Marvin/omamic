@@ -1,0 +1,106 @@
+{
+  "resolution": {
+    "width": 1920,
+    "height": 1080
+  },
+  "phoneAspect": 0.45150502,
+  "monitorAspect": 1.77777778,
+  "engine": "CYCLES_OPTIX",
+  "samples": 128,
+  "plates": {
+    "plate-desk-pov": {
+      "file": "plate-desk-pov.png",
+      "phoneScreen": {
+        "x": 132,
+        "y": 262.208,
+        "width": 296,
+        "height": 655.585,
+        "rx": 13.06
+      },
+      "phoneKeystonePx": 0,
+      "monitorScreen": {
+        "x": 675,
+        "y": 81.063,
+        "width": 1070,
+        "height": 601.875,
+        "rx": 1.62
+      },
+      "monitorKeystonePx": 0,
+      "cableAnchor": {
+        "x": 284.41,
+        "y": 925.23
+      }
+    },
+    "plate-pc-audio-iem": {
+      "file": "plate-pc-audio-iem.png",
+      "phoneScreen": {
+        "x": 171,
+        "y": 222.844,
+        "width": 318,
+        "height": 704.311,
+        "rx": 14.03
+      },
+      "phoneKeystonePx": 0,
+      "monitorScreen": {
+        "x": 770,
+        "y": 97.938,
+        "width": 1010,
+        "height": 568.125,
+        "rx": 1.53
+      },
+      "monitorKeystonePx": 0,
+      "cableAnchor": {
+        "x": 334.39,
+        "y": 935
+      },
+      "cablePath": [
+        {
+          "x": 334.39,
+          "y": 935
+        },
+        {
+          "x": 380.02,
+          "y": 984.12
+        },
+        {
+          "x": 527.67,
+          "y": 1021.24
+        },
+        {
+          "x": 863.11,
+          "y": 997.01
+        },
+        {
+          "x": 1309.69,
+          "y": 1005.72
+        },
+        {
+          "x": 1736.8,
+          "y": 1052.94
+        },
+        {
+          "x": 2357.85,
+          "y": 1197.19
+        }
+      ]
+    },
+    "plate-landscape-stand": {
+      "file": "plate-landscape-stand.png",
+      "phoneScreen": {
+        "x": 425,
+        "y": 271.99,
+        "width": 1010,
+        "height": 456.02,
+        "rx": 20.12
+      },
+      "phoneKeystonePx": 0,
+      "cableAnchor": {
+        "x": 1444.88,
+        "y": 493.6
+      }
+    },
+    "plate-endcard-silhouette": {
+      "file": "plate-endcard-silhouette.png"
+    }
+  }
+}

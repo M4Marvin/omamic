@@ -11,10 +11,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -27,19 +29,10 @@ import audio.omamic.design.theme.LocalThemeColors
 import audio.omamic.design.tokens.GeometryTokens
 import audio.omamic.design.tokens.TypeTokens
 
-private const val MARK_VIEW_UNITS = 59f
-private const val MARK_STROKE_UNITS = 8f
-private const val MARK_ARC_DIAMETER_UNITS = MARK_VIEW_UNITS - MARK_STROKE_UNITS
-private const val MARK_RING_START_DEG = -82.5f
-private const val MARK_RING_SWEEP_DEG = 345f
-private const val MARK_BAR_WIDTH_UNITS = 7.5f
-private const val MARK_BAR_CORNER_UNITS = 2f
-private const val MARK_LEFT_BAR_X_OFFSET_UNITS = -10.5f
-private const val MARK_LEFT_BAR_TOP_OFFSET_UNITS = -14f
-private const val MARK_LEFT_BAR_HEIGHT_UNITS = 28f
-private const val MARK_RIGHT_BAR_X_OFFSET_UNITS = 3f
-private const val MARK_RIGHT_BAR_TOP_OFFSET_UNITS = -5f
-private const val MARK_RIGHT_BAR_HEIGHT_UNITS = 19f
+private const val MARK_VIEW_UNITS = 51f
+private const val MARK_RING_STROKE_UNITS = 5.5f
+private const val MARK_RING_RADIUS_UNITS = 22.75f
+private const val MARK_CAPSULE_ANGLE_DEG = -35f
 
 @Composable
 fun OmamicMark(
@@ -65,40 +58,51 @@ fun OmamicMark(
         val unit = diameter / MARK_VIEW_UNITS
         val centerX = this.size.width / 2f
         val centerY = this.size.height / 2f
-        val strokeWidth = MARK_STROKE_UNITS * unit
-        val arcDiameter = MARK_ARC_DIAMETER_UNITS * unit
-        val arcTopLeft = Offset(centerX - arcDiameter / 2f, centerY - arcDiameter / 2f)
-        drawArc(
+        drawCircle(
             color = ringColor,
-            startAngle = MARK_RING_START_DEG,
-            sweepAngle = MARK_RING_SWEEP_DEG,
-            useCenter = false,
-            topLeft = arcTopLeft,
-            size = Size(arcDiameter, arcDiameter),
-            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt),
+            radius = MARK_RING_RADIUS_UNITS * unit,
+            center = Offset(centerX, centerY),
+            style = Stroke(width = MARK_RING_STROKE_UNITS * unit),
         )
-        val barWidth = MARK_BAR_WIDTH_UNITS * unit
-        val barCorner = CornerRadius(MARK_BAR_CORNER_UNITS * unit, MARK_BAR_CORNER_UNITS * unit)
-        drawRoundRect(
-            color = barAccentColor,
-            topLeft =
-                Offset(
-                    centerX + MARK_LEFT_BAR_X_OFFSET_UNITS * unit,
-                    centerY + MARK_LEFT_BAR_TOP_OFFSET_UNITS * unit,
-                ),
-            size = Size(barWidth, MARK_LEFT_BAR_HEIGHT_UNITS * unit),
-            cornerRadius = barCorner,
-        )
-        drawRoundRect(
-            color = barSecondaryColor,
-            topLeft =
-                Offset(
-                    centerX + MARK_RIGHT_BAR_X_OFFSET_UNITS * unit,
-                    centerY + MARK_RIGHT_BAR_TOP_OFFSET_UNITS * unit,
-                ),
-            size = Size(barWidth, MARK_RIGHT_BAR_HEIGHT_UNITS * unit),
-            cornerRadius = barCorner,
-        )
+        rotate(degrees = MARK_CAPSULE_ANGLE_DEG, pivot = Offset(centerX, centerY)) {
+            drawRect(
+                color = barSecondaryColor,
+                topLeft = Offset(centerX - 22f * unit, centerY - 2.25f * unit),
+                size = Size(9f * unit, 4.5f * unit),
+            )
+            val rearBodyPath =
+                Path().apply {
+                    addRoundRect(
+                        RoundRect(
+                            left = centerX - 14.5f * unit,
+                            top = centerY - 8f * unit,
+                            right = centerX - 3f * unit,
+                            bottom = centerY + 8f * unit,
+                            topLeftCornerRadius = CornerRadius(3.5f * unit),
+                            topRightCornerRadius = CornerRadius.Zero,
+                            bottomRightCornerRadius = CornerRadius.Zero,
+                            bottomLeftCornerRadius = CornerRadius(3.5f * unit),
+                        )
+                    )
+                }
+            drawPath(rearBodyPath, color = barSecondaryColor)
+            val frontDomePath =
+                Path().apply {
+                    addRoundRect(
+                        RoundRect(
+                            left = centerX + 0.5f * unit,
+                            top = centerY - 8f * unit,
+                            right = centerX + 16.5f * unit,
+                            bottom = centerY + 8f * unit,
+                            topLeftCornerRadius = CornerRadius.Zero,
+                            topRightCornerRadius = CornerRadius(8f * unit),
+                            bottomRightCornerRadius = CornerRadius(8f * unit),
+                            bottomLeftCornerRadius = CornerRadius.Zero,
+                        )
+                    )
+                }
+            drawPath(frontDomePath, color = barAccentColor)
+        }
     }
 }
 

@@ -11,3 +11,17 @@
 /android/app/src/main/jniLibs/
 /android/local.properties
 omamic-release.keystore
+
+# Launch media renders & caches
+/media/**/target/
+/media/**/out/
+/media/**/deliverables/
+/media/**/frames/
+/media/**/*.blend
+/media/**/*.blend1
+/media/fframes/media/*.wav
+*.mp4
+!docs/media/
+!docs/media/**/*.mp4
+__pycache__/
+*.pyc

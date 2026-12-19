@@ -533,6 +533,7 @@ pub struct CommandSender {
     commands: mpsc::Sender<CaptureCommand>,
     device: mpsc::Sender<DeviceWork>,
     signal: Option<Arc<Signal>>,
+    power_resume: Arc<AtomicBool>,
 }
 
 impl CommandSender {
@@ -540,12 +541,29 @@ impl CommandSender {
         commands: mpsc::Sender<CaptureCommand>,
         device: mpsc::Sender<DeviceWork>,
         signal: Arc<Signal>,
+        power_resume: Arc<AtomicBool>,
     ) -> Self {
         Self {
             commands,
             device,
             signal: Some(signal),
+            power_resume,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<CaptureCommand>) {
+        let (commands, commands_rx) = mpsc::channel();
+        let (device, _device_rx) = mpsc::channel();
+        (
+            Self {
+                commands,
+                device,
+                signal: None,
+                power_resume: Arc::new(AtomicBool::new(false)),
+            },
+            commands_rx,
+        )
     }
 
     pub fn send(&self, command: CaptureCommand) -> std::result::Result<(), CaptureCommand> {
@@ -559,7 +577,11 @@ impl CommandSender {
     }
 
     pub fn notify_power_resume(&self) {
+        self.power_resume.store(true, Ordering::Release);
         let _ = self.device.send(DeviceWork::PowerResume);
+        if let Some(signal) = &self.signal {
+            signal.set();
+        }
     }
 }
 
@@ -897,7 +919,13 @@ fn serve(
     let fatal_error = Arc::new(Mutex::new(None));
     let fatal = fatal_error.clone();
     let fatal_signal = stop_signal.clone();
-    let commands = CommandSender::new(commands_tx, device_notify.clone(), stop_signal.clone());
+    let power_resume = Arc::new(AtomicBool::new(false));
+    let commands = CommandSender::new(
+        commands_tx,
+        device_notify.clone(),
+        stop_signal.clone(),
+        power_resume.clone(),
+    );
     let network = match crate::server::start(
         claim,
         AudioHardware {
@@ -964,7 +992,28 @@ fn serve(
     let mut mic_open_in_flight = false;
     let mut worker_disconnected = false;
     let mut audio_error: Option<Box<dyn std::error::Error>> = None;
+    let mut was_suspended = ui.status_telemetry().suspended;
+    if was_suspended {
+        dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::PowerSuspend);
+    }
     while !STOP.load(Ordering::Acquire) && !worker_disconnected && !fatal_pending(&fatal_error) {
+        let suspended = ui.status_telemetry().suspended;
+        if suspended && !was_suspended {
+            was_suspended = true;
+            dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::PowerSuspend);
+        } else if !suspended && was_suspended {
+            was_suspended = false;
+            dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::PowerResume);
+        }
+        if power_resume.swap(false, Ordering::AcqRel)
+            && matches!(
+                supervisor.state(),
+                SupervisorState::Rebinding { reason, .. } if reason == "power_suspend"
+            )
+        {
+            was_suspended = false;
+            dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::PowerResume);
+        }
         loop {
             let Ok((ticket, operation, permit)) = commands_rx.try_recv() else {
                 break;
@@ -1072,6 +1121,25 @@ fn serve(
                                 generation,
                                 route: current_route.clone(),
                             });
+                        } else if matches!(
+                            supervisor.state(),
+                            SupervisorState::Rebinding { reason, .. } if reason == "power_resume"
+                        ) {
+                            if let Some(cap) = capture.as_ref() {
+                                dispatch_supervisor(
+                                    supervisor,
+                                    Some(&ui),
+                                    SupervisorEvent::Running {
+                                        endpoint_id: Some(cap.id.clone()),
+                                    },
+                                );
+                            } else if render.is_some() {
+                                dispatch_supervisor(
+                                    supervisor,
+                                    Some(&ui),
+                                    SupervisorEvent::Running { endpoint_id: None },
+                                );
+                            }
                         } else if capture.is_none()
                             && capture_producer.is_some()
                             && pending_route.is_none()
@@ -1095,6 +1163,25 @@ fn serve(
                                 generation,
                                 route: current_route.clone(),
                             });
+                        } else if matches!(
+                            supervisor.state(),
+                            SupervisorState::Rebinding { reason, .. } if reason == "power_resume"
+                        ) {
+                            if let Some(cap) = capture.as_ref() {
+                                dispatch_supervisor(
+                                    supervisor,
+                                    Some(&ui),
+                                    SupervisorEvent::Running {
+                                        endpoint_id: Some(cap.id.clone()),
+                                    },
+                                );
+                            } else if render.is_some() {
+                                dispatch_supervisor(
+                                    supervisor,
+                                    Some(&ui),
+                                    SupervisorEvent::Running { endpoint_id: None },
+                                );
+                            }
                         }
                     }
                     Ready::CaptureOpened {

@@ -127,8 +127,8 @@ pub struct TrayHandle {
 
 impl Drop for TrayHandle {
     fn drop(&mut self) {
-        TRAY_QUIT_REQUESTED.store(true, Ordering::Release);
-        let raw = TRAY_HWND.load(Ordering::Acquire);
+        TRAY_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+        let raw = TRAY_HWND.load(Ordering::SeqCst);
         if raw != 0 {
             // SAFETY: a modal TrackPopupMenu would swallow the quit message
             // and leave the thread (and this join) blocked, so cancel it first.
@@ -239,9 +239,9 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
         return;
     }
 
-    TRAY_HWND.store(hwnd as isize, Ordering::Release);
+    TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
-    if TRAY_QUIT_REQUESTED.load(Ordering::Acquire) {
+    if TRAY_QUIT_REQUESTED.load(Ordering::SeqCst) {
         pairing_window::close_if_open();
         // SAFETY: no message loop was entered, so nothing else owns `hwnd`.
         unsafe { DestroyWindow(hwnd) };

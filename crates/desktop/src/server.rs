@@ -2302,10 +2302,8 @@ mod tests {
         std::thread::Builder::new()
             .name("test-fake-capture".into())
             .spawn(move || {
-                while let Ok(work) = receiver.recv() {
-                    if let crate::audio::wasapi::DeviceWork::Command(command) = work {
-                        answer(command);
-                    }
+                while let Ok(command) = receiver.recv() {
+                    answer(command);
                 }
             })
             .expect("fake backend thread");
@@ -2992,10 +2990,8 @@ mod tests {
         std::thread::Builder::new()
             .name("test-recording-capture".into())
             .spawn(move || {
-                while let Ok(work) = receiver.recv() {
-                    if let crate::audio::wasapi::DeviceWork::Command(command) = work {
-                        answer(command);
-                    }
+                while let Ok(command) = receiver.recv() {
+                    answer(command);
                 }
             })
             .expect("fake backend thread");
@@ -3088,6 +3084,7 @@ mod tests {
         (runtime, pump_rx)
     }
 
+    #[cfg(target_os = "linux")]
     async fn expect_start_playback(
         pump_rx: &mut mpsc::UnboundedReceiver<MediaPumpCmd>,
         expected_gen: u64,

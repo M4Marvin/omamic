@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HFONT, InvalidateRect, NULL_BRUSH,
-    PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HFONT,
+    InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -107,6 +108,28 @@ fn scale_rect(r: RECT, dpi: u32) -> RECT {
     }
 }
 
+fn adjust_window_rect_for_dpi(rect: &mut RECT, style: u32, menu: i32, ex_style: u32, dpi: u32) {
+    type AdjustWindowRectExForDpiFn =
+        unsafe extern "system" fn(*mut RECT, u32, i32, u32, u32) -> i32;
+    let user32 = wide("user32.dll");
+    // SAFETY: `user32.dll` is already loaded in every Win32 GUI process.
+    let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+    if !module.is_null() {
+        // SAFETY: looks up optional Windows 10 1607+ `AdjustWindowRectExForDpi` symbol.
+        let proc = unsafe { GetProcAddress(module, c"AdjustWindowRectExForDpi".as_ptr().cast()) };
+        if let Some(raw_fn) = proc {
+            // SAFETY: `AdjustWindowRectExForDpi` matches the documented Win32 ABI.
+            let adjust_for_dpi: AdjustWindowRectExForDpiFn = unsafe { std::mem::transmute(raw_fn) };
+            // SAFETY: `rect` is a valid mutable RECT for the duration of the call.
+            if unsafe { adjust_for_dpi(rect, style, menu, ex_style, dpi) } != 0 {
+                return;
+            }
+        }
+    }
+    // SAFETY: fallback computes outer window frame size when `AdjustWindowRectExForDpi` is unavailable.
+    unsafe { AdjustWindowRectEx(rect, style, menu, ex_style) };
+}
+
 fn outer_window_size(dpi: u32) -> (i32, i32) {
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let mut rect = RECT {
@@ -115,8 +138,7 @@ fn outer_window_size(dpi: u32) -> (i32, i32) {
         right: scale_px(CLIENT_W, dpi),
         bottom: scale_px(CLIENT_H, dpi),
     };
-    // SAFETY: computes outer window frame size for the DPI-scaled client area.
-    unsafe { AdjustWindowRectEx(&mut rect, style, 0, WS_EX_APPWINDOW) };
+    adjust_window_rect_for_dpi(&mut rect, style, 0, WS_EX_APPWINDOW, dpi);
     (rect.right - rect.left, rect.bottom - rect.top)
 }
 
@@ -180,16 +202,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     unsafe { RegisterClassExW(&wc) };
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: CLIENT_W,
-        bottom: CLIENT_H,
-    };
-    // SAFETY: computes outer window frame size for fixed 480x360 client area.
-    unsafe { AdjustWindowRectEx(&mut rect, style, 0, WS_EX_APPWINDOW) };
-    let win_w = rect.right - rect.left;
-    let win_h = rect.bottom - rect.top;
+    let (win_w, win_h) = outer_window_size(BASE_DPI);
 
     let mut work = RECT {
         left: 0,
@@ -245,16 +258,18 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
         state_ref.dpi = actual_dpi;
         state_ref.fonts = WindowFonts::new(actual_dpi);
         let (scaled_w, scaled_h) = outer_window_size(actual_dpi);
-        // SAFETY: resizes window frame to match actual monitor DPI.
+        let scaled_x = (work.left + ((work.right - work.left) - scaled_w) / 2).max(work.left);
+        let scaled_y = (work.top + ((work.bottom - work.top) - scaled_h) / 2).max(work.top);
+        // SAFETY: resizes and re-centers window frame to match actual monitor DPI.
         unsafe {
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
-                0,
-                0,
+                scaled_x,
+                scaled_y,
                 scaled_w,
                 scaled_h,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }
@@ -431,10 +446,10 @@ unsafe extern "system" fn wnd_proc(
                 state.dpi = dpi;
                 state.fonts = WindowFonts::new(dpi);
             }
+            let (win_w, win_h) = outer_window_size(dpi);
             if lparam != 0 {
                 // SAFETY: `lparam` points to the suggested RECT provided by Windows for `WM_DPICHANGED`.
                 let suggested = unsafe { &*(lparam as *const RECT) };
-                let (win_w, win_h) = outer_window_size(dpi);
                 // SAFETY: resizes and moves window to the new monitor's suggested position.
                 unsafe {
                     SetWindowPos(
@@ -445,6 +460,19 @@ unsafe extern "system" fn wnd_proc(
                         win_w,
                         win_h,
                         SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            } else {
+                // SAFETY: resizes window in place when Windows did not supply a suggested RECT.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        win_w,
+                        win_h,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
             }
@@ -673,7 +701,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             COL_PEACH
         },
         *font_small,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
     let net_pill = net_pill_rect(dpi);
@@ -693,7 +721,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             COL_PEACH
         },
         *font_small,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
     if let Some(phone) = state.ui.just_paired_phone() {
@@ -712,7 +740,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             title_r,
             COL_TEXT,
             *font_bold,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let meter_bg = scale_rect(
@@ -755,7 +783,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             hint_r,
             COL_SUBTEXT0,
             *font_regular,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let btn_mic = default_mic_btn_rect(dpi);
@@ -775,7 +803,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
                 COL_TEXT
             },
             *font_small,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let btn_done = done_btn_rect(dpi);
@@ -786,7 +814,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             btn_done,
             COL_BASE,
             *font_bold,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     } else {
         let title_r = scale_rect(
@@ -804,7 +832,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             title_r,
             COL_TEXT,
             *font_bold,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let code = state
@@ -815,7 +843,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             let width = code.width() as i32;
             let quiet = 2;
             let card_size = scale_px(196, dpi);
-            let module_px = (card_size / (width + quiet * 2)).max(2);
+            let module_px = (card_size / (width + quiet * 2)).max(1);
             let total_px = (width + quiet * 2) * module_px;
             let ox = (client_w - total_px) / 2;
             let oy = scale_px(90, dpi);
@@ -866,7 +894,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
                 card,
                 COL_SUBTEXT0,
                 *font_regular,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
 
@@ -889,7 +917,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             ep_r,
             COL_MAUVE,
             *font_mono,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let sub_r = scale_rect(
@@ -907,7 +935,7 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             sub_r,
             COL_SUBTEXT0,
             *font_small,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
 }

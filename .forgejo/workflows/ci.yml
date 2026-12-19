@@ -25,6 +25,75 @@ jobs:
         run: cargo deny check
       - name: License notices
         run: packaging/licenses.sh && git diff --exit-code -- licenses/
+      - name: Lint Linux installer scripts (shellcheck)
+        run: shellcheck -S warning scripts/install.sh scripts/uninstall.sh
+      - name: Smoke test Linux installer dry-run
+        run: ./scripts/install.sh --dry-run --no-anim
+      - name: Build omamic binary for installer smoke tests
+        run: cargo build --locked -p omamic
+      - name: Local round-trip install and uninstall smoke test
+        run: |
+          set -euo pipefail
+          tmp_home=$(mktemp -d)
+          trap 'rm -rf "$tmp_home"' EXIT
+
+          HOME="$tmp_home" \
+          XDG_CONFIG_HOME="$tmp_home/.config" \
+          XDG_STATE_HOME="$tmp_home/.local/state" \
+            ./scripts/install.sh --user --local-bin "$PWD/target/debug/omamic" --no-anim --yes
+
+          test -x "$tmp_home/.local/bin/omamic"
+          "$tmp_home/.local/bin/omamic" --version
+
+          HOME="$tmp_home" \
+          XDG_CONFIG_HOME="$tmp_home/.config" \
+          XDG_STATE_HOME="$tmp_home/.local/state" \
+            ./scripts/uninstall.sh --user --yes
+
+          test ! -e "$tmp_home/.local/bin/omamic"
+          test ! -e "$tmp_home/.config/systemd/user/omamic.service"
+      - name: Tampered tarball SHA-256 rejection smoke test
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          ws_version=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')
+          tmp_home="$tmp_dir/home"
+          pkg_name="omamic-${ws_version}-linux-x86_64"
+          pkg_dir="$tmp_dir/$pkg_name"
+          mkdir -p "$tmp_home" "$pkg_dir/bin"
+          cp "$PWD/target/debug/omamic" "$pkg_dir/bin/omamic"
+          tar -C "$tmp_dir" -czf "$tmp_dir/${pkg_name}.tar.gz" "$pkg_name"
+          (cd "$tmp_dir" && sha256sum "${pkg_name}.tar.gz" > SHA256SUMS)
+
+          # Deterministically flip 1 byte inside the tarball after generating SHA256SUMS.
+          python3 - "$tmp_dir/${pkg_name}.tar.gz" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          data = bytearray(p.read_bytes())
+          mid = len(data) // 2
+          data[mid] ^= 0x01
+          p.write_bytes(data)
+          PY
+
+          set +e
+          HOME="$tmp_home" \
+          XDG_CONFIG_HOME="$tmp_home/.config" \
+          XDG_STATE_HOME="$tmp_home/.local/state" \
+            ./scripts/install.sh --user \
+              --local-tarball "$tmp_dir/${pkg_name}.tar.gz" \
+              --sha256sums "$tmp_dir/SHA256SUMS" \
+              --no-anim --yes
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            echo "ERROR: install.sh accepted a tampered tarball!" >&2
+            exit 1
+          fi
+          test ! -e "$tmp_home/.local/bin/omamic"
 
   android:
     runs-on: beast
@@ -33,3 +102,150 @@ jobs:
       - name: Format, JVM tests and lint
         run: ./gradlew checkKotlinFormat :app:testFossDebugUnitTest :app:testPlayDebugUnitTest :app:lintFossDebug :app:lintPlayDebug --no-daemon
         working-directory: android
+
+  # Self-hosted Windows Forgejo runner job.
+  # Set repository variable ENABLE_WINDOWS_RUNNER=true once a runner labeled
+  # `windows` is registered so pushes do not stall waiting for an offline label.
+  windows:
+    if: ${{ vars.ENABLE_WINDOWS_RUNNER == 'true' }}
+    runs-on: windows
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --all-features --locked
+      - name: Build release Windows binaries
+        run: cargo build --locked --release -p omamic
+      - name: Install WiX Toolset v5
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+          }
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          if ($env:GITHUB_PATH) {
+            $dotnetTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          $env:PATH = "$dotnetTools;$env:PATH"
+          wix --version
+      - name: Build WiX MSI and Burn bundle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if (-not $match) {
+            throw "Could not read workspace version from Cargo.toml"
+          }
+          $wsVersion = $match.Matches[0].Groups[1].Value
+          pwsh -NoProfile -File packaging/windows/wix/build-msi.ps1 `
+            -Version $wsVersion `
+            -BinDir target/release `
+            -OutDir dist `
+            -AllowMissingModel
+          if (-not (Test-Path "dist\omamic-x64.msi")) {
+            throw "Expected dist\omamic-x64.msi to exist"
+          }
+          if (-not (Test-Path "dist\omamic-setup-x64.exe")) {
+            throw "Expected dist\omamic-setup-x64.exe to exist"
+          }
+      - name: Live MSI install, doctor JSON, firewall, and uninstall smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Resolve-Path "dist\omamic-x64.msi").Path
+          $exe = "C:\Program Files\omamic\omamic.exe"
+          $fwRuleName = "omamic Wireless Audio (UDP 47165)"
+
+          $installProc = Start-Process -FilePath "msiexec.exe" `
+            -ArgumentList @("/i", "`"$msi`"", "/qn", "/l*v", "install.log", "INSTALL_VBCABLE=0") `
+            -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "MSI install failed with exit code $($installProc.ExitCode)"
+          }
+
+          if (-not (Test-Path $exe)) {
+            throw "Expected installed binary at $exe"
+          }
+
+          $rule = Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction Stop
+          Write-Host "Verified firewall rule: $($rule.DisplayName)"
+
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "omamic.exe --version failed with exit code $LASTEXITCODE"
+          }
+
+          $doctorRaw = (& $exe doctor --json) -join "`n"
+          $doctorExit = $LASTEXITCODE
+          if ($doctorExit -notin @(0, 1)) {
+            throw "omamic.exe doctor --json returned unexpected exit code $doctorExit"
+          }
+          $doctor = $doctorRaw | ConvertFrom-Json
+          if ($null -eq $doctor.version -or $null -eq $doctor.checks) {
+            throw "doctor --json output missing required 'version' or 'checks' keys: $doctorRaw"
+          }
+          Write-Host "Verified doctor JSON for version $($doctor.version) ($($doctor.checks.Count) checks, exit $doctorExit)"
+
+          $uninstallProc = Start-Process -FilePath "msiexec.exe" `
+            -ArgumentList @("/x", "`"$msi`"", "/qn", "/l*v", "uninstall.log") `
+            -Wait -PassThru
+          if ($uninstallProc.ExitCode -ne 0) {
+            throw "MSI uninstall failed with exit code $($uninstallProc.ExitCode)"
+          }
+
+          if (Test-Path $exe) {
+            throw "Expected $exe to be removed after MSI uninstall"
+          }
+          if (Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue) {
+            throw "Expected firewall rule '$fwRuleName' to be removed after MSI uninstall"
+          }
+      - name: Lint PowerShell installer scripts (PSScriptAnalyzer)
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
+          }
+          $issues = @(Invoke-ScriptAnalyzer -Path scripts\install.ps1, scripts\uninstall.ps1 -Severity Error)
+          if ($issues.Count -gt 0) {
+            $issues | Format-Table -AutoSize
+            throw "PSScriptAnalyzer reported $($issues.Count) error(s)"
+          }
+      - name: Smoke test PowerShell installer dry-run
+        run: |
+          pwsh -NoProfile -File scripts\install.ps1 -DryRun -NoAnim
+          if ($LASTEXITCODE -ne 0) {
+            throw "install.ps1 -DryRun -NoAnim failed with exit code $LASTEXITCODE"
+          }
+      - name: Tampered MSI SHA-256 rejection smoke test
+        run: |
+          $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $tmpDir = Join-Path $baseTmp "omamic-tamper-test"
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+          try {
+            $tamperedMsi = Join-Path $tmpDir "omamic-x64.msi"
+            $sumsFile = Join-Path $tmpDir "SHA256SUMS"
+            Copy-Item "dist\omamic-x64.msi" $tamperedMsi -Force
+
+            $validHash = (Get-FileHash -Path $tamperedMsi -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$validHash  omamic-x64.msi" | Set-Content -Path $sumsFile -Encoding ascii
+
+            # Deterministically flip 1 byte inside the copied MSI after writing SHA256SUMS.
+            $bytes = [System.IO.File]::ReadAllBytes($tamperedMsi)
+            $mid = [int]([Math]::Floor($bytes.Length / 2))
+            $bytes[$mid] = $bytes[$mid] -bxor 0x01
+            [System.IO.File]::WriteAllBytes($tamperedMsi, $bytes)
+
+            pwsh -NoProfile -File scripts\install.ps1 -LocalMsi $tamperedMsi -Sha256Sums $sumsFile -NoAnim -Yes
+            if ($LASTEXITCODE -eq 0) {
+              throw "install.ps1 accepted a tampered MSI!"
+            }
+            if (Test-Path "C:\Program Files\omamic\omamic.exe") {
+              throw "install.ps1 installed omamic.exe despite SHA-256 mismatch!"
+            }
+          } finally {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }

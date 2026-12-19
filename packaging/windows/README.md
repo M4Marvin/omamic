@@ -46,7 +46,7 @@ WiX Toolset v5 produces both the enterprise/silent MSI (`omamic-x64.msi`) and th
 
 ## Local & CI Builds
 
-Prerequisites on Windows (or `windows-latest` runner): .NET SDK and WiX Toolset v5 CLI (`dotnet tool install --global wix --version 5.0.2`).
+Prerequisites on Windows (or the `windows` Forgejo Actions runner used by `.forgejo/workflows/ci.yml` and `.forgejo/workflows/release.yml`): .NET SDK and WiX Toolset v5 CLI (`dotnet tool install --global wix --version 5.0.2`).
 
 ```powershell
 # Release build (requires DeepFilterNet3_onnx.tar.gz)

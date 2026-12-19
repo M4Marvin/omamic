@@ -21,7 +21,7 @@ Branch chain from `dev` (`9b72289`):
 | Phase 4 | `feat/omamic-doctor` | `ee6be54` | `feat(doctor): add cross-platform Linux and Windows root-cause diagnostics, JSON, soak, and fixes` (8 files, +2526/-281) |
 | Phase 5 | `feat/windows-msi-wix` | `988ae9a` | `feat(windows): add WiX v5 MSI package, Burn bootstrapper, winget manifests, and signing guide` (9 files, +726/-2) |
 | Phase 6 | `feat/cli-installers` | `a570de5` | `feat(installers): add animated single-elevation Linux and Windows CLI installers and uninstallers` (5 files, +3529/-1) |
-| Phase 7 | `feat/ci-and-verification` | *(this commit)* | `ci(desktop): add Linux glibc-2.35 and Windows WiX MSI workflows, planted-bug proofs, and final report` (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `crates/desktop/src/doctor/linux.rs`, `crates/state/src/desktop.rs`, `crates/state/tests/model_sim.proptest-regressions`, `docs/reports/phase-6-desktop-hardening.md`, `progress_and_blockers.md`) |
+| Phase 7 | `feat/ci-and-verification` | *(this branch)* | `ci(forgejo): remove GitHub Actions workflows and migrate desktop/Windows CI to Forgejo Actions` (`.forgejo/workflows/ci.yml`, `.forgejo/workflows/release.yml`, removed `.github/workflows/`, `crates/desktop/src/doctor/linux.rs`, `crates/state/src/desktop.rs`, `crates/state/tests/model_sim.proptest-regressions`, `docs/RELEASE_SIGNING.md`, `packaging/windows/README.md`, `docs/reports/phase-6-desktop-hardening.md`, `progress_and_blockers.md`) |
 
 ### `git log --oneline 9b72289..HEAD` (before Phase 7 commit)
 
@@ -99,8 +99,9 @@ bd0aa3a (feat/desktop-hardening-core) feat(desktop): add clock-skew PI controlle
 ```
 
 Phase 7 changes in `feat/ci-and-verification`:
-- `.github/workflows/ci.yml` — Linux (`ubuntu-22.04` / `glibc 2.35`, with `ppa:pipewire-debian/pipewire-upstream` for `libpipewire-0.3-dev >= 1.0`) and Windows (`windows-latest`, WiX v5.0.2 MSI/Burn build, live `msiexec` install/firewall/`doctor --json`/uninstall smoke test, `PSScriptAnalyzer`, tampered-MSI rejection).
-- `.github/workflows/release.yml` — Linux (`ubuntu-22.04` / `glibc 2.35`, with `ppa:pipewire-debian/pipewire-upstream`, tarball + DEB + RPM), Windows (`windows-latest`, dist build + SHA-256-verified DeepFilterNet3 fetch + optional Authenticode signing hooks + MSI/Burn + portable zip), and `publish` job merging unified `SHA256SUMS`.
+- `.forgejo/workflows/ci.yml` — Forgejo Actions CI preserving `runs-on: beast` (`rust` and `android` jobs with `https://code.forgejo.org/actions/checkout@v4`, `fetch-depth: 0`, `packaging/check-version.sh`), plus Linux installer checks (`shellcheck`, dry-run, isolated round-trip install/uninstall, 1-byte tampered-tarball rejection) and a `windows` Forgejo runner job (gated on `vars.ENABLE_WINDOWS_RUNNER == 'true'`, WiX v5.0.2 MSI/Burn build, live `msiexec` install/firewall/`doctor --json`/uninstall smoke test, `PSScriptAnalyzer`, tampered-MSI rejection).
+- `.forgejo/workflows/release.yml` — Forgejo Actions release preserving `runs-on: beast` (`Release tag on main`, `packaging/check-version.sh`, Linux dist + CMake/CPack tarball/DEB/RPM, Android FOSS APK signing, Forgejo release publish, optional GitHub mirror) with optional `ubuntu-22.04` (`glibc 2.35`) portability note, plus a `windows` Forgejo runner job (`needs: build`, gated on `vars.ENABLE_WINDOWS_RUNNER == 'true'`, dist build + SHA-256-verified DeepFilterNet3 fetch + optional Authenticode/SignPath `env:` secret hooks + MSI/Burn + portable zip + Forgejo asset upload and merged `SHA256SUMS`).
+- Deleted `.github/workflows/ci.yml` and `.github/workflows/release.yml` (this repo uses Forgejo Actions exclusively, never GitHub Actions).
 - `crates/desktop/src/doctor/linux.rs` — pass `is_daemon_running || service_active` to `check_udp_port_and_mdns(...)` and reuse `service_active` in `check_service_and_socket(...)` so an active pre-upgrade `omamic.service` holding UDP 47165 reports `[PASS]` instead of a false `[FAIL]`.
 - `crates/state/src/desktop.rs` & `crates/state/tests/model_sim.proptest-regressions` — bonus `omamic-state` proptest invariant fix (regression seed `10811690841624588792`, zero wire changes): in `acquire` handover and `release`, call `reset_voice_runtime_and_push` while `self.lease` is still `LeaseState::Owned` (matching `disconnect`, `audio_pump_failed`, and `storage_failed`) instead of after `std::mem::replace(&mut self.lease, LeaseState::Free)`, so `DesktopRoutes { voice_runtime: Off }` is pushed before lease teardown instead of silently dropped.
 - `docs/reports/phase-6-desktop-hardening.md` — this report.
@@ -119,7 +120,7 @@ Phase 7 changes in `feat/ci-and-verification`:
 | `cargo-machete --with-metadata` (`0.10.1`) | Exit `0` — 0 unused dependencies (note: plain `cargo-machete` without `--with-metadata` flags `deep_filter` because package `deep_filter` exports library crate `df`) |
 | `shellcheck -S warning scripts/install.sh scripts/uninstall.sh` (`0.12.0`) | Exit `0`, 0 warnings / 0 errors |
 | WiX XML validation (`Package.wxs`, `Bundle.wxs`) | **2/2 valid** (`xml.etree.ElementTree`) |
-| YAML validation (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, 3 WinGet manifests) | **5/5 valid** (`yaml.safe_load`) |
+| YAML validation (`.forgejo/workflows/ci.yml`, `.forgejo/workflows/release.yml`, 3 WinGet manifests) | **5/5 valid** (`yaml.safe_load`) |
 | VB-CABLE binary scan (`git ls-files` and `git log --all --name-only`) | `TREE_CLEAN`, `HISTORY_CLEAN` (0 binaries in tree or history) |
 | `git diff --check` | Exit `0` (no whitespace errors) |
 
@@ -291,7 +292,7 @@ VERIFIED: /tmp/omamic-proof4.f4tWDj/home/.local/bin/omamic does NOT exist
 Windows (`scripts/install.ps1`):
 - `Test-Sha256FromSumsFile` (`scripts/install.ps1:651-691`) throws on missing entry (`L682-684`) and throws `"SHA-256 checksum mismatch for '$ExpectedFileName'! Expected: $expectedHash  Actual: $actualHash. Aborting before msiexec."` (`L687-689`).
 - Invoked at `scripts/install.ps1:1168` before `msiexec.exe` is launched at `scripts/install.ps1:1174`.
-- End-to-end runtime tamper test is also wired into `.github/workflows/ci.yml` (`Tampered MSI SHA-256 rejection smoke test`).
+- End-to-end runtime tamper test is also wired into `.forgejo/workflows/ci.yml` (`Tampered MSI SHA-256 rejection smoke test`).
 
 ---
 
@@ -421,7 +422,7 @@ XDG_STATE_HOME="$tmp_home/.local/state" \
 rm -rf "$tmp_home"
 ```
 
-### Push stacked feature branches to trigger `windows-latest` CI (MSI/Burn + `msiexec` + `PSScriptAnalyzer`)
+### Push stacked feature branches to trigger Forgejo Actions CI (and enable `windows` runner for MSI/Burn + `msiexec` + `PSScriptAnalyzer`)
 
 ```bash
 git push origin \

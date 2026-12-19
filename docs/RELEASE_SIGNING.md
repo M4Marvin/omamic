@@ -21,16 +21,16 @@ Always timestamp signatures with an RFC 3161 server (for example `http://timesta
 
 ## Option 1: SignPath Foundation (Free for Open Source)
 
-[SignPath Foundation](https://signpath.org/) provides free HSM-backed Authenticode signing for qualifying open-source projects with transparent GitHub Actions release builds.
+[SignPath Foundation](https://signpath.org/) provides free HSM-backed Authenticode signing for qualifying open-source projects with transparent release builds.
 
-1. Apply for an OSS project account at `signpath.org` referencing `https://github.com/M4Marvin/omamic` and its `GPL-3.0-or-later` license.
-2. Configure a signing policy in SignPath tied to GitHub Actions workflow artifacts (approver review required before release promotion).
-3. Add the GitHub repository secrets:
+1. Apply for an OSS project account at `signpath.org` referencing `https://git.m4marvin.com/M4Marvin/omamic` and its `GPL-3.0-or-later` license.
+2. Configure a signing policy in SignPath tied to Forgejo Actions (`.forgejo/workflows/release.yml`) workflow artifacts (approver review required before release promotion).
+3. Add the Forgejo repository secrets:
    - `SIGNPATH_API_TOKEN`
    - `SIGNPATH_ORGANIZATION_ID`
    - `SIGNPATH_PROJECT_SLUG`
    - `SIGNPATH_SIGNING_POLICY_SLUG`
-4. Invoke `signpath/github-action-submit-signing-request@v1` in the release workflow to sign `omamic.exe`, `omamicw.exe`, `omamic-x64.msi`, and `omamic-setup-x64.exe`.
+4. Submit `omamic.exe`, `omamicw.exe`, `omamic-x64.msi`, and `omamic-setup-x64.exe` from `.forgejo/workflows/release.yml` (via the SignPath API or `SIGNING_CERT_PFX` + `signtool.exe`).
 
 ## Option 2: Azure Artifact Signing (Trusted Signing)
 
@@ -38,26 +38,32 @@ Always timestamp signatures with an RFC 3161 server (for example `http://timesta
 
 1. Create an Artifact Signing account and validate your identity/organization profile.
 2. Create a Certificate Profile (`Public Trust`).
-3. Configure GitHub Actions OIDC federation (no long-lived client secrets) with secrets/variables:
+3. Configure Forgejo Actions repository secrets for Azure Artifact Signing (or OIDC federation where supported):
    - `AZURE_CLIENT_ID`
    - `AZURE_TENANT_ID`
    - `AZURE_SUBSCRIPTION_ID`
    - `AZURE_ARTIFACT_SIGNING_ENDPOINT`
    - `AZURE_ARTIFACT_SIGNING_ACCOUNT`
    - `AZURE_ARTIFACT_SIGNING_PROFILE`
-4. Sign with `azure/artifact-signing-action@v1` (or `signtool.exe sign /dlib Azure.CodeSigning.Dlib.dll /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256`).
+4. Sign inside `.forgejo/workflows/release.yml` with `signtool.exe sign /dlib Azure.CodeSigning.Dlib.dll /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256`.
 
-## GitHub Actions Secret Hooks
+## Forgejo Actions Secret Hooks
 
-Release workflows should treat signing secrets as optional on fork/PR builds and required on tagged production releases:
+Release workflows in `.forgejo/workflows/release.yml` pass signing secrets through `env:` so PR/unsigned builds skip signing cleanly while tagged production releases sign automatically when configured:
 
 ```yaml
 - name: Sign Windows binaries (if configured)
-  if: ${{ secrets.SIGNPATH_API_TOKEN != '' || secrets.AZURE_CLIENT_ID != '' }}
-  shell: pwsh
+  env:
+    SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+    SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+    SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
   run: |
+    if (-not $env:SIGNING_CERT_PFX -and -not $env:SIGNPATH_API_TOKEN) {
+      Write-Host "No Windows signing secrets configured; skipping signing."
+      exit 0
+    }
     Write-Host "Dispatching Authenticode signing for omamic artifacts..."
-    # Call SignPath action or Azure Artifact Signing step here.
+    # Call signtool.exe, SignPath API, or Azure Artifact Signing step here.
 ```
 
 ## Verification Command (Windows)

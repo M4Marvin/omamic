@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>v3 engine — module 1</title>
+<style>
+:root{
+  --bg:#0f1115; --fg:#e6e8ee; --dim:#8b93a7; --line:#2a3040;
+  --pele-bg:transparent; --pele-fg:#e6e8ee; --pele-muted:#8b93a7; --pele-line:#7a8399;
+  --pele-surface:#171a21; --pele-surface-alt:#1d2230; --pele-border:#2a3040;
+  --pele-accent:#7aa2ff; --pele-font:ui-sans-serif,system-ui,sans-serif; --pele-radius:6px;
+}
+@media (prefers-color-scheme:light){:root{
+  --bg:#fbfbfa; --fg:#1b1f2a; --dim:#5d6478; --line:#d7dbe6;
+  --pele-fg:#1b1f2a; --pele-muted:#5d6478; --pele-line:#8a90a3;
+  --pele-surface:#f2f4f8; --pele-surface-alt:#e9edf5; --pele-border:#d7dbe6;
+  --pele-accent:#2f5bd7;
+}}
+body{margin:0;padding:28px 32px;background:var(--bg);color:var(--fg);
+  font:15px/1.5 ui-sans-serif,system-ui,sans-serif;max-width:1000px}
+h1{font-size:19px;margin:0 0 2px}
+h2{font-size:12px;letter-spacing:.09em;text-transform:uppercase;color:var(--dim);margin:36px 0 8px;font-weight:600}
+p,li{color:var(--dim);margin:4px 0}
+.d{background:var(--pele-surface);border:1px solid var(--pele-border);border-radius:10px;padding:14px 16px;overflow:auto}
+.grid{display:grid;grid-template-columns:1fr;gap:12px}
+@media (min-width:900px){.grid{grid-template-columns:1fr 1fr}}
+.cap{font:11px ui-monospace,monospace;color:var(--dim);margin-bottom:6px;text-transform:uppercase;letter-spacing:.06em}
+.err{color:#d9480f;font:12px ui-monospace,monospace}
+pre.src{font:11px ui-monospace,monospace;color:var(--dim);background:none;margin:10px 0 0;white-space:pre-wrap}
+</style></head><body>
+<h1>v3 engine — module 1: transport</h1>
+<p>Frames only. The receiver's behaviour stays blank: that is your job in exercise 1.</p>
+
+<h2>1 · the engine as two mirrored halves</h2>
+<div class="grid">
+<div class="d"><div class="cap">sending — you</div><pre class="mermaid">
+flowchart LR
+  mic --> capture --> ring --> opus --> datagram
+</pre></div>
+<div class="d"><div class="cap">receiving — you</div><pre class="mermaid">
+flowchart LR
+  bucket --> resample --> dsp --> ring2[ring] --> playout
+</pre></div>
+</div>
+<p>Between the two halves sits the network: one datagram per 20 ms frame. Only the network loses packets. Everything else in the engine must survive that.</p>
+<p>Read the arrows as ownership: each box hands audio to the next without waiting. Count the places a queue or bucket absorbs a mismatch.</p>
+
+<h2>2 · exercise frame: one packet dies</h2>
+<div class="d"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant S as sender
+  participant N as network
+  participant R as receiver
+  S->>N: packet 4
+  S->>N: packet 5
+  Note over N: 5 is dropped
+  S->>N: packet 6
+  S->>N: packet 7
+  N-->>R: packet 4
+  N-->>R: packet 6
+  N-->>R: packet 7
+  Note over R: ???
+</pre></div>
+<p>Draw two answers on top of this frame: what a TCP stream forces R to do before it sees 6, and what a datagram lets R do instead. Then the header question: which field must packet 6 carry so R can put it in the right place?</p>
+
+<h2>open questions</h2>
+<ol>
+  <li>At 50 packets/s and 2% loss, how often does a packet die?</li>
+  <li>Your note says a redundant packet goes further into the stream. How much bandwidth hides most single losses, and why not the neighbour slot?</li>
+  <li>What does QUIC's 20-byte header give you that the UDP header cannot?</li>
+</ol>
+
+<script src="vendor/pele.global.js"></script>
+<script>
+  for (const el of document.querySelectorAll('pre.mermaid')) {
+    try { pele.mount(el, el.textContent); }
+    catch (e) { const p = document.createElement('div'); p.className='err'; p.textContent='render error: '+e.message; el.replaceWith(p); }
+  }
+</script>
+</body></html>

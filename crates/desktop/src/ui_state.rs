@@ -130,6 +130,7 @@ impl UiState {
         self.bump_change();
     }
 
+    #[cfg(test)]
     pub fn take_reload_requested(&self) -> bool {
         self.reload_requested.swap(false, Ordering::AcqRel)
     }
@@ -141,6 +142,7 @@ impl UiState {
         self.bump_change();
     }
 
+    #[cfg(test)]
     pub fn take_stop_requested(&self) -> bool {
         self.stop_requested.swap(false, Ordering::AcqRel)
     }
@@ -326,6 +328,7 @@ impl UiState {
         lock_unpoisoned(&self.snapshot).pc_listening
     }
 
+    #[cfg(test)]
     pub fn set_active_endpoint(&self, endpoint: Option<String>) {
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
@@ -411,6 +414,7 @@ impl UiState {
         }
     }
 
+    #[cfg(test)]
     pub fn paired_empty(&self) -> bool {
         lock_unpoisoned(&self.snapshot).paired_empty
     }

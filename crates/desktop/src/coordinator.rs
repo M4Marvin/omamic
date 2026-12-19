@@ -255,7 +255,7 @@ impl CoordinatorHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub fn spawn(
     config: DesktopConfig,
     trust: TrustStore,

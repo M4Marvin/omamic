@@ -7,6 +7,8 @@ use omamic_state::trust::{SavedPeer as StateSavedPeer, TrustStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -815,6 +817,7 @@ async fn serve_coordinator_at(
     crate::platform::create_directory(path.parent().ok_or("socket directory")?)?;
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600))?;
     // SAFETY: getuid has no preconditions and cannot fail.
     let user = unsafe { libc::getuid() };
     loop {
@@ -1079,6 +1082,8 @@ mod tests {
         CertDer, DisplayName, EndpointList, EndpointText, PlatformText, Suppression,
         SuppressionList, UnixSecs, VoiceRuntime,
     };
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1529,5 +1534,48 @@ mod tests {
         let now = Instant::now();
         assert!(pair_deadline(now, u64::MAX).is_err());
         assert!(pair_deadline(now, 5).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn serve_coordinator_at_sets_socket_permissions_to_0600() {
+        let dir = scratch("socket-perms");
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).expect("set 0o700 dir");
+        let (handle, task, ui) = test_coordinator(&dir, vec![]);
+        let (signals, _stop_rx, _reload_rx) = test_signals(ui);
+        let socket = dir.join("omamic.sock");
+        let serve_task = tokio::spawn({
+            let socket = socket.clone();
+            let handle = handle.clone();
+            async move {
+                let _ = serve_coordinator_at(socket, handle, signals).await;
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let dir_mode = std::fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let sock_mode = std::fs::metadata(&socket)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600);
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        serve_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

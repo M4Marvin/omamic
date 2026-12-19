@@ -36,6 +36,7 @@ pub(super) fn run(opts: DoctorOptions) -> Result<ExitCode, Box<dyn std::error::E
     }
 
     let is_daemon_running = daemon_running();
+    let service_active = user_unit_active("omamic.service");
     let daemon_info = if is_daemon_running {
         query_daemon_info()
     } else {
@@ -61,10 +62,11 @@ pub(super) fn run(opts: DoctorOptions) -> Result<ExitCode, Box<dyn std::error::E
         check_loopback_sinks(parsed_nodes.as_deref()),
         check_network_nics(),
     ];
-    checks.extend(check_udp_port_and_mdns(is_daemon_running));
+    checks.extend(check_udp_port_and_mdns(is_daemon_running || service_active));
     checks.push(check_firewall());
     checks.push(check_service_and_socket(
         is_daemon_running,
+        service_active,
         daemon_info.as_ref(),
     ));
     checks.push(Check::models());
@@ -649,10 +651,10 @@ fn format_ipc_summary(info: Option<&DaemonInfoResponse>) -> String {
 
 fn check_service_and_socket(
     is_daemon_running: bool,
+    service_active: bool,
     daemon_info: Option<&DaemonInfoResponse>,
 ) -> Check {
     let label = "service & control socket";
-    let service_active = user_unit_active("omamic.service");
     let service_installed = user_unit_installed("omamic.service");
     let sock_path = expected_socket_path();
 

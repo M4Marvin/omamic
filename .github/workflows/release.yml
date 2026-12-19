@@ -1,0 +1,375 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
+
+jobs:
+  # ubuntu-22.04 enforces the glibc 2.35 portability floor for released Linux binaries.
+  # Optional future matrix entry: add `ubuntu-22.04-arm` for linux-aarch64 once verified
+  # on target repository runner availability.
+  linux:
+    name: Build Linux release (ubuntu-22.04 / glibc 2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate version
+        id: meta
+        run: |
+          set -euo pipefail
+          ws_version=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            case "$GITHUB_REF_NAME" in
+              v*) ;;
+              *) echo "Tag '$GITHUB_REF_NAME' must start with 'v'" >&2; exit 1 ;;
+            esac
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            if [[ "$version" != "$ws_version" ]]; then
+              echo "Tag $tag does not match workspace version $ws_version in Cargo.toml" >&2
+              exit 1
+            fi
+          else
+            version="$ws_version"
+            tag="v${ws_version}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo add-apt-repository -y ppa:pipewire-debian/pipewire-upstream
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libpulse-dev \
+            libclang-dev \
+            cmake
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build dist binary and fetch DeepFilterNet3 model
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile dist -p omamic
+          packaging/fetch-model.sh target/model
+
+      - name: Package Linux tarball, DEB, and RPM
+        env:
+          OMAMIC_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Matches scripts/install.sh, packaging/arch/omamic-bin/PKGBUILD, and .forgejo/workflows/release.yml.
+          name="omamic-${OMAMIC_VERSION}-linux-x86_64"
+          cmake -S packaging/linux -B build \
+            -DOMAMIC_BINARY="$PWD/target/dist/omamic" \
+            -DOMAMIC_MODEL="$PWD/target/model/DeepFilterNet3_onnx.tar.gz" \
+            -DOMAMIC_VERSION="$OMAMIC_VERSION"
+          cmake --install build --prefix "$PWD/dist/$name"
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+          rm -rf "dist/$name"
+          (cd build && cpack -G "DEB;RPM" >/dev/null)
+          mv build/*.deb build/*.rpm dist/
+
+      - name: Generate SHA256SUMS-linux
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum omamic-*.tar.gz *.deb *.rpm > SHA256SUMS-linux
+          cat SHA256SUMS-linux
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows release (windows-latest)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+      HAS_SIGNING_CERT: ${{ secrets.SIGNING_CERT_PFX != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if (-not $match) {
+            throw "Could not read workspace version from Cargo.toml"
+          }
+          $wsVersion = $match.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if (-not $env:GITHUB_REF_NAME.StartsWith('v')) {
+              throw "Tag '$($env:GITHUB_REF_NAME)' must start with 'v'"
+            }
+            $tag = $env:GITHUB_REF_NAME
+            $version = $tag.Substring(1)
+            if ($version -ne $wsVersion) {
+              throw "Tag $tag does not match workspace version $wsVersion in Cargo.toml"
+            }
+          } else {
+            $version = $wsVersion
+            $tag = "v$wsVersion"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Setup Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build dist Windows binaries
+        run: cargo build --locked --profile dist -p omamic
+
+      - name: Fetch DeepFilterNet3 model (verified against packaging/models.json)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $destDir = "target\model"
+          New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+          $manifest = Get-Content -Path "packaging\models.json" -Raw | ConvertFrom-Json
+          foreach ($prop in $manifest.PSObject.Properties) {
+            $spec = $prop.Value
+            $outFile = Join-Path $destDir $spec.file
+            if (-not (Test-Path $outFile)) {
+              $part = "$outFile.part"
+              $downloaded = $false
+              for ($i = 1; $i -le 3; $i++) {
+                try {
+                  Invoke-WebRequest -Uri $spec.url -OutFile $part -Headers @{ "User-Agent" = "omamic-fetch-model" } -TimeoutSec 120 -UseBasicParsing
+                  Move-Item -Path $part -Destination $outFile -Force
+                  $downloaded = $true
+                  break
+                } catch {
+                  Write-Warning "Download attempt $i failed for $($prop.Name): $_"
+                }
+              }
+              if (-not $downloaded) {
+                throw "Failed to download model '$($prop.Name)'"
+              }
+            }
+            $actual = (Get-FileHash -Path $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $spec.sha256.ToLowerInvariant()) {
+              throw "$($prop.Name): sha256 mismatch (got $actual, want $($spec.sha256))"
+            }
+            Write-Host "${outFile}: OK"
+          }
+
+      # Authenticode signing order (see docs/RELEASE_SIGNING.md):
+      #   1. Sign omamic.exe and omamicw.exe before building the MSI.
+      #   2. Sign omamic-x64.msi before building the Burn bundle.
+      #   3. Sign omamic-setup-x64.exe (plus detached Burn engine).
+      - name: Sign Windows executables (optional Authenticode / SignPath)
+        if: env.HAS_SIGNPATH == 'true' || env.HAS_SIGNING_CERT == 'true'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          Write-Host "Signing secrets detected; Authenticode signing hook active for omamic.exe and omamicw.exe."
+          # Wire SignPath (`signpath/github-action-submit-signing-request@v1`) or
+          # signtool.exe with RFC 3161 timestamping (http://timestamp.digicert.com).
+          # See docs/RELEASE_SIGNING.md for full configuration.
+          if ($env:SIGNING_CERT_PFX) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "omamic-signing.pfx"
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
+            try {
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) {
+                throw "signtool.exe not found on runner"
+              }
+              foreach ($bin in @("target\dist\omamic.exe", "target\dist\omamicw.exe")) {
+                & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+                if ($LASTEXITCODE -ne 0) {
+                  throw "signtool failed on $bin (exit $LASTEXITCODE)"
+                }
+              }
+            } finally {
+              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "SIGNPATH_API_TOKEN configured; use SignPath action submission step per docs/RELEASE_SIGNING.md."
+          }
+
+      - name: Install WiX Toolset v5
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build WiX MSI and Burn bundle
+        env:
+          OMAMIC_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          pwsh -NoProfile -File packaging/windows/wix/build-msi.ps1 `
+            -Version $env:OMAMIC_VERSION `
+            -BinDir target/dist `
+            -ModelPath target/model/DeepFilterNet3_onnx.tar.gz `
+            -OutDir dist
+
+      - name: Sign Windows installers (optional Authenticode / SignPath)
+        if: env.HAS_SIGNPATH == 'true' || env.HAS_SIGNING_CERT == 'true'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if ($env:SIGNING_CERT_PFX) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "omamic-signing.pfx"
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
+            try {
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) {
+                throw "signtool.exe not found on runner"
+              }
+              foreach ($installer in @("dist\omamic-x64.msi", "dist\omamic-setup-x64.exe")) {
+                & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $installer
+                if ($LASTEXITCODE -ne 0) {
+                  throw "signtool failed on $installer (exit $LASTEXITCODE)"
+                }
+              }
+            } finally {
+              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "SIGNPATH_API_TOKEN configured; submit dist\omamic-x64.msi and dist\omamic-setup-x64.exe per docs/RELEASE_SIGNING.md."
+          }
+
+      - name: Package Windows portable zip
+        env:
+          OMAMIC_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist\omamic-${env:OMAMIC_TAG}-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target\dist\omamic.exe" $stage
+          Copy-Item "target\dist\omamicw.exe" $stage
+          Copy-Item "target\model\DeepFilterNet3_onnx.tar.gz" $stage
+          Copy-Item "LICENSE" $stage
+          Copy-Item "THIRD_PARTY_NOTICES" $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
+          Remove-Item -Path $stage -Recurse -Force
+
+      - name: Generate SHA256SUMS-windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = Get-ChildItem -Path "dist" -File |
+            Where-Object { $_.Name -in @("omamic-x64.msi", "omamic-setup-x64.exe") -or $_.Name -like "omamic-*-x86_64-pc-windows-msvc.zip" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          $lines | Set-Content -Path "dist\SHA256SUMS-windows" -Encoding ascii
+          Get-Content "dist\SHA256SUMS-windows"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs:
+      - linux
+      - windows
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+
+      - name: Merge and verify unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cat dist/SHA256SUMS-linux dist/SHA256SUMS-windows | tr -d '\r' | LC_ALL=C sort -k2,2 -u > dist/SHA256SUMS
+          rm -f dist/SHA256SUMS-linux dist/SHA256SUMS-windows
+          (cd dist && sha256sum -c SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload verified unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-unified
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          packaging/release-notes.sh "$tag" > notes.md
+          assets=(
+            dist/omamic-x64.msi
+            dist/omamic-setup-x64.exe
+            dist/omamic-*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/omamic-*-x86_64-pc-windows-msvc.zip
+            dist/SHA256SUMS
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber "${assets[@]}"
+          else
+            gh release create "$tag" \
+              --title "omamic ${version}" \
+              --notes-file notes.md \
+              "${assets[@]}"
+          fi

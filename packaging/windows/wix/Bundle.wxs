@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  omamic Burn Bootstrapper Bundle (WiX Toolset v5) -> omamic-setup-x64.exe
+
+  PERMANENTLY LOCKED Bundle UpgradeCode — DO NOT CHANGE across releases:
+    B2A4E891-3C17-4D62-9F05-8A1C7E4D3B20
+
+  Legal compliance:
+    VB-CABLE is NEVER vendored, committed, mirrored, or embedded inside this
+    bundle. This bootstrapper provides a single UAC elevation, chains
+    omamic-x64.msi, and passes INSTALL_VBCABLE=1 so the MSI triggers
+    `omamic.exe internal setup-vbcable` (with snapshot-restore flag) when VB-CABLE is
+    not already present on the machine.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Bundle
+      Name="omamic Setup"
+      Version="$(var.ProductVersion)"
+      Manufacturer="omamic contributors"
+      UpgradeCode="B2A4E891-3C17-4D62-9F05-8A1C7E4D3B20"
+      IconSourceFile="$(var.IconPath)">
+
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication
+          Theme="hyperlinkLicense"
+          LicenseUrl="https://github.com/M4Marvin/omamic/blob/main/LICENSE"
+          SuppressOptionsUI="no" />
+    </BootstrapperApplication>
+
+    <!-- Detect existing VB-CABLE kernel drivers -->
+    <util:RegistrySearch
+        Id="FindVBCableMME"
+        Variable="VBCableInstalledMME"
+        Root="HKLM"
+        Key="SYSTEM\CurrentControlSet\Services\VBAudioVACMME"
+        Value="ImagePath"
+        Result="exists"
+        Bitness="always64" />
+    <util:RegistrySearch
+        Id="FindVBCableWDM"
+        Variable="VBCableInstalledWDM"
+        Root="HKLM"
+        Key="SYSTEM\CurrentControlSet\Services\VBAudioVACWDM"
+        Value="ImagePath"
+        Result="exists"
+        Bitness="always64" />
+
+    <Chain>
+      <MsiPackage
+          Id="OmamicMsi"
+          SourceFile="$(var.MsiPath)"
+          DisplayInternalUI="no"
+          Vital="yes">
+        <MsiProperty Name="INSTALL_VBCABLE" Value="1" />
+      </MsiPackage>
+    </Chain>
+
+  </Bundle>
+</Wix>

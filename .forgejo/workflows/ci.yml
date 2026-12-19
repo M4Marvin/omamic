@@ -26,7 +26,7 @@ jobs:
       - name: License notices
         run: packaging/licenses.sh && git diff --exit-code -- licenses/
       - name: Lint Linux installer scripts (shellcheck)
-        run: shellcheck -S warning scripts/install.sh scripts/uninstall.sh
+        run: shellcheck -s sh -S warning scripts/install.sh scripts/uninstall.sh
       - name: Smoke test Linux installer dry-run
         run: ./scripts/install.sh --dry-run --no-anim
       - name: Build omamic binary for installer smoke tests

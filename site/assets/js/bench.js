@@ -7,7 +7,6 @@
     { id: 'broadcast', label: 'Broadcast', short: 'EQ Broadcast', low: -2.6, mid: 2.6, high: 3.2 },
     { id: 'flat', label: 'Flat', short: 'EQ Flat', low: 0, mid: 0, high: 0 },
   ];
-  var SOURCES = ['System default', 'Game Audio', 'Analog Stereo', 'HDMI Audio'];
   var MODES = ['ai', 'gaming', 'streaming'];
   var TOUR_DURATION_MS = 7000;
 
@@ -36,31 +35,38 @@
     },
   };
 
+  var reducedMotion =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
   var state = {
     micState: 'live', // 'off' | 'live' | 'muted'
     pcListening: true,
     pcVolume: 100, // 0..200
     denoiserIdx: 2, // 0=Off, 1=RNNoise, 2=DFN3
     eqIdx: 0, // 0=Warm, 1=Broadcast, 2=Flat
-    sourceIdx: 0,
     mode: 'ai',
-    autoTour: true,
+    autoTour: !reducedMotion,
     tourElapsedMs: 0,
-    sessionSeconds: 12,
+    sessionSeconds: 14,
     lastTimerTick: performance.now(),
     currentEq: { low: 3.5, mid: -1.0, high: 0.6 },
-    currentDb: -28.4,
+    currentDb: -18.4,
     aiLineIdx: 0,
-    aiCharIdx: 32,
+    aiCharIdx: 38,
     aiCharAccum: 0,
   };
 
   var HISTORY_LEN = 96;
   var scopeHistory = new Float32Array(HISTORY_LEN);
-  scopeHistory.fill(-48);
+  for (var initIdx = 0; initIdx < HISTORY_LEN; initIdx++) {
+    var seedPhase = initIdx * 0.24;
+    var seedCadence = Math.max(0, Math.sin(seedPhase) * Math.sin(seedPhase * 2.1) + 0.3);
+    scopeHistory[initIdx] = Math.max(-47, Math.min(-6, -42 + seedCadence * 28));
+  }
   var scopeSampleAccum = 0;
 
-  var WAVE_LEN = 120;
+  var WAVE_LEN = 128;
   var waveBuffer = new Float32Array(WAVE_LEN);
 
   function $(id) {
@@ -71,6 +77,7 @@
     navThemeName: $('navThemeName'),
     phoneThemeName: $('phoneThemeName'),
     openThemePickerBtn: $('openThemePickerBtn'),
+    heroThemeCueBtn: $('heroThemeCueBtn'),
     sectionOpenPickerBtn: $('sectionOpenPickerBtn'),
     footerThemeBtn: $('footerThemeBtn'),
     phoneThemePrev: $('phoneThemePrev'),
@@ -78,12 +85,15 @@
     phoneThemePick: $('phoneThemePick'),
     inlineThemeStrip: $('inlineThemeStrip'),
 
+    modeSegmented: $('modeSegmented'),
+    stageLinkDot: $('stageLinkDot'),
+    phoneHostDot: $('phoneHostDot'),
     tourToggle: $('tourToggle'),
     tourLabel: $('tourLabel'),
+    tourTrack: $('tourTrack'),
     tourProgressBar: $('tourProgressBar'),
     prevModeBtn: $('prevModeBtn'),
     nextModeBtn: $('nextModeBtn'),
-    resetBenchBtn: $('resetBenchBtn'),
 
     micStatusPill: $('micStatusPill'),
     micStatusText: $('micStatusText'),
@@ -101,21 +111,16 @@
     pcFader: $('pcFader'),
     pcFaderFill: $('pcFaderFill'),
     pcFaderThumb: $('pcFaderThumb'),
-    sourceRow: $('sourceRow'),
-    sourceSummary: $('sourceSummary'),
     pcPadBtn: $('pcPadBtn'),
 
-    txLabel: $('txLabel'),
     txTrack: $('txTrack'),
-    rxLabel: $('rxLabel'),
     rxTrack: $('rxTrack'),
 
     monitorInputStatus: $('monitorInputStatus'),
-    aiPill: $('aiPill'),
-    aiPillText: $('aiPillText'),
     aiTranscript: $('aiTranscript'),
     aiCaret: $('aiCaret'),
     aiStateNote: $('aiStateNote'),
+    aiDspNote: $('aiDspNote'),
 
     gameMicHud: $('gameMicHud'),
     gameMicHudText: $('gameMicHudText'),
@@ -125,9 +130,7 @@
 
     streamPillText: $('streamPillText'),
     streamEqLabel: $('streamEqLabel'),
-    streamDenoiserVal: $('streamDenoiserVal'),
-    streamFloorVal: $('streamFloorVal'),
-    streamClarityVal: $('streamClarityVal'),
+    streamSpecFooter: $('streamSpecFooter'),
     eqCurvePath: $('eqCurvePath'),
     eqCurveArea: $('eqCurveArea'),
 
@@ -159,6 +162,23 @@
     return val || fallback || '';
   }
 
+  function hexToRgba(hex, alpha) {
+    var clean = String(hex || '').replace('#', '').trim();
+    if (clean.length === 3) {
+      clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+    }
+    if (clean.length !== 6) {
+      return 'rgba(200, 200, 200, ' + alpha + ')';
+    }
+    var r = parseInt(clean.slice(0, 2), 16);
+    var g = parseInt(clean.slice(2, 4), 16);
+    var b = parseInt(clean.slice(4, 6), 16);
+    if (isNaN(r) || isNaN(g) || isNaN(b)) {
+      return 'rgba(200, 200, 200, ' + alpha + ')';
+    }
+    return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
+  }
+
   function themeApi() {
     return window.OmamicThemes || null;
   }
@@ -176,7 +196,7 @@
   }
 
   function spawnRipple(button, clientX, clientY) {
-    if (!button) return;
+    if (!button || reducedMotion) return;
     var rect = button.getBoundingClientRect();
     var size = Math.max(rect.width, rect.height);
     var dot = document.createElement('span');
@@ -190,7 +210,13 @@
     button.appendChild(dot);
     window.setTimeout(function () {
       if (dot.parentNode) dot.parentNode.removeChild(dot);
-    }, 180);
+    }, 190);
+  }
+
+  function setTourProgress(fraction) {
+    if (!els.tourProgressBar) return;
+    var clamped = Math.max(0, Math.min(1, fraction));
+    els.tourProgressBar.style.transform = 'scaleX(' + clamped.toFixed(4) + ')';
   }
 
   function stopAutoTour() {
@@ -202,7 +228,18 @@
       els.tourToggle.setAttribute('aria-pressed', 'false');
     }
     if (els.tourLabel) els.tourLabel.textContent = 'Manual';
-    if (els.tourProgressBar) els.tourProgressBar.style.width = '0%';
+    if (els.tourTrack) els.tourTrack.classList.remove('active');
+    setTourProgress(0);
+  }
+
+  function syncTourUi() {
+    if (els.tourToggle) {
+      els.tourToggle.classList.toggle('auto-on', state.autoTour);
+      els.tourToggle.setAttribute('aria-pressed', state.autoTour ? 'true' : 'false');
+    }
+    if (els.tourLabel) els.tourLabel.textContent = state.autoTour ? 'Auto' : 'Manual';
+    if (els.tourTrack) els.tourTrack.classList.toggle('active', state.autoTour);
+    if (!state.autoTour) setTourProgress(0);
   }
 
   function formatTimer(sec) {
@@ -214,14 +251,17 @@
 
   function svgIcon(inner) {
     return (
-      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
       'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
       inner +
       '</svg>'
     );
   }
 
-  var ICON_MIC = '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/>';
+  var ICON_MIC =
+    '<rect x="9" y="3" width="6" height="11" rx="3"/>' +
+    '<path d="M5 11a7 7 0 0 0 14 0"/>' +
+    '<path d="M12 18v3"/>';
   var ICON_MIC_OFF =
     '<line x1="3" y1="3" x2="21" y2="21"/>' +
     '<path d="M9 9v2a3 3 0 0 0 5.12 2.12"/>' +
@@ -300,9 +340,9 @@
 
   function updateEqCurveSvg() {
     if (!els.eqCurvePath || !els.eqCurveArea) return;
-    var lowY = 27 - state.currentEq.low * 4.5;
-    var midY = 27 - state.currentEq.mid * 4.5;
-    var highY = 27 - state.currentEq.high * 4.5;
+    var lowY = 28 - state.currentEq.low * 4.5;
+    var midY = 28 - state.currentEq.mid * 4.5;
+    var highY = 28 - state.currentEq.high * 4.5;
     var d =
       'M 0 ' + lowY.toFixed(2) +
       ' C 45 ' + lowY.toFixed(2) + ', 65 ' + lowY.toFixed(2) + ', 105 ' + ((lowY + midY) / 2).toFixed(2) +
@@ -310,18 +350,23 @@
       ' C 205 ' + midY.toFixed(2) + ', 230 ' + midY.toFixed(2) + ', 255 ' + ((midY + highY) / 2).toFixed(2) +
       ' C 295 ' + highY.toFixed(2) + ', 320 ' + highY.toFixed(2) + ', 360 ' + highY.toFixed(2);
     els.eqCurvePath.setAttribute('d', d);
-    els.eqCurveArea.setAttribute('d', d + ' L 360 54 L 0 54 Z');
+    els.eqCurveArea.setAttribute('d', d + ' L 360 56 L 0 56 Z');
   }
 
   function syncUI() {
     var denoiser = DENOISERS[state.denoiserIdx];
     var eq = EQ_PRESETS[state.eqIdx];
-    var source = SOURCES[state.sourceIdx];
+    var modeIdx = Math.max(0, MODES.indexOf(state.mode));
 
-    // 1. Microphone card
+    // Stage status dots
+    var dotClass = 'status-dot' + (state.micState === 'live' ? ' live' : state.micState === 'muted' ? ' muted' : '');
+    if (els.stageLinkDot) els.stageLinkDot.className = dotClass;
+    if (els.phoneHostDot) els.phoneHostDot.className = dotClass;
+
+    // 1. Microphone surface
     if (els.micStatusPill) {
       els.micStatusPill.className =
-        'status-pill ' + (state.micState === 'live' ? 'live' : state.micState === 'muted' ? 'muted' : '');
+        'ch-state mono ' + (state.micState === 'live' ? 'live' : state.micState === 'muted' ? 'muted' : '');
     }
     if (els.micStatusText) {
       els.micStatusText.textContent =
@@ -337,9 +382,9 @@
     if (els.eqBtnLabel) els.eqBtnLabel.textContent = eq.short;
     renderMicDeck();
 
-    // 2. PC Audio card
+    // 2. PC Audio surface
     if (els.pcStatusPill) {
-      els.pcStatusPill.className = 'status-pill ' + (state.pcListening ? 'listening' : '');
+      els.pcStatusPill.className = 'ch-state mono ' + (state.pcListening ? 'listening' : '');
     }
     if (els.pcStatusText) {
       els.pcStatusText.textContent = state.pcListening ? 'LISTENING' : 'OFF';
@@ -355,7 +400,6 @@
       els.pcFader.setAttribute('aria-valuenow', String(state.pcVolume));
       els.pcFader.setAttribute('aria-valuetext', state.pcVolume + ' percent');
     }
-    if (els.sourceSummary) els.sourceSummary.textContent = 'Source · ' + source;
 
     if (els.pcPadBtn) {
       if (state.pcListening) {
@@ -367,25 +411,21 @@
       }
     }
 
-    // 3. QUIC Bridge
+    // 3. Whisper-quiet QUIC signal lines
     if (els.txTrack) {
       els.txTrack.className =
-        'bridge-track tx ' + (state.micState === 'live' ? 'live' : state.micState === 'muted' ? 'muted' : '');
-    }
-    if (els.txLabel) {
-      els.txLabel.className =
-        'bridge-lane-label mono ' + (state.micState === 'live' ? 'live' : state.micState === 'muted' ? 'muted' : '');
+        'signal-lane tx ' + (state.micState === 'live' ? 'live' : state.micState === 'muted' ? 'muted' : '');
     }
     if (els.rxTrack) {
-      els.rxTrack.className = 'bridge-track rx ' + (state.pcListening ? 'live' : '');
-      var speedSec = Math.max(0.55, 1.5 - (state.pcVolume / 200) * 0.9).toFixed(2);
+      els.rxTrack.className = 'signal-lane rx ' + (state.pcListening ? 'live' : '');
+      var speedSec = Math.max(0.6, 1.7 - (state.pcVolume / 200) * 1.05).toFixed(2);
       els.rxTrack.style.setProperty('--rx-speed', speedSec + 's');
     }
-    if (els.rxLabel) {
-      els.rxLabel.className = 'bridge-lane-label mono ' + (state.pcListening ? 'live' : '');
-    }
 
-    // 4. Mode tabs & panels
+    // 4. Sliding mode pill & panels
+    if (els.modeSegmented) {
+      els.modeSegmented.style.setProperty('--mode-idx', String(modeIdx));
+    }
     for (var i = 0; i < modeButtons.length; i++) {
       var btn = modeButtons[i];
       var active = btn.getAttribute('data-mode') === state.mode;
@@ -397,73 +437,65 @@
       panel.classList.toggle('active', panel.id === 'panel-' + state.mode);
     }
 
+    // Monitor topbar dynamic state
     if (els.monitorInputStatus) {
+      els.monitorInputStatus.className =
+        'monitor-state mono ' + (state.micState === 'live' ? 'live' : state.micState === 'muted' ? 'muted' : '');
       els.monitorInputStatus.textContent =
         state.micState === 'live'
-          ? 'PipeWire: omamic Mic (48 kHz · ' + denoiser + ')'
+          ? 'omamic Mic · ' + denoiser
           : state.micState === 'muted'
-            ? 'PipeWire: omamic Mic (MUTED)'
-            : 'PipeWire: Standby';
+            ? 'MUTED'
+            : 'Standby';
     }
 
-    // AI Dictation
-    if (els.aiPill && els.aiPillText && els.aiCaret && els.aiStateNote) {
+    // Mode 1: AI Dictation
+    if (els.aiCaret && els.aiStateNote && els.aiDspNote) {
       if (state.micState === 'live') {
-        els.aiPill.className = 'status-pill live';
-        els.aiPillText.textContent = 'omamic Mic · ' + denoiser;
         els.aiCaret.style.display = 'inline-block';
-        els.aiStateNote.textContent = 'Input: omamic Microphone · ' + denoiser + ' active · ' + eq.short;
+        els.aiStateNote.textContent = 'Local Whisper · 0 cloud hops';
+        els.aiDspNote.textContent = denoiser + ' · ' + eq.short;
       } else if (state.micState === 'muted') {
-        els.aiPill.className = 'status-pill muted';
-        els.aiPillText.textContent = 'Mic muted';
         els.aiCaret.style.display = 'none';
-        els.aiStateNote.textContent = 'Transcription paused — tap Unmute on phone';
+        els.aiStateNote.textContent = 'Paused — tap Unmute on phone';
+        els.aiDspNote.textContent = 'Muted';
       } else {
-        els.aiPill.className = 'status-pill';
-        els.aiPillText.textContent = 'Standby';
         els.aiCaret.style.display = 'none';
-        els.aiStateNote.textContent = 'Waiting for omamic microphone...';
+        els.aiStateNote.textContent = 'Waiting for omamic microphone';
+        els.aiDspNote.textContent = 'Standby';
       }
     }
 
-    // Gaming
+    // Mode 2: Gaming
     if (els.gameMicHud && els.gameMicHudText && els.squadMarv && els.squadMarvBadge) {
       if (state.micState === 'muted') {
-        els.gameMicHud.className = 'hud-tag hud-comms muted';
+        els.gameMicHud.className = 'game-pill game-comms muted';
         els.gameMicHudText.textContent = 'COMMS MUTED';
-        els.squadMarv.className = 'squad-member muted-user';
+        els.squadMarv.className = 'squad-row muted-user';
         els.squadMarvBadge.textContent = 'MUTED';
-        if (els.squadMarvMeter) els.squadMarvMeter.style.width = '0%';
+        if (els.squadMarvMeter) els.squadMarvMeter.style.transform = 'scaleX(0)';
       } else if (state.micState === 'off') {
-        els.gameMicHud.className = 'hud-tag hud-comms';
+        els.gameMicHud.className = 'game-pill game-comms';
         els.gameMicHudText.textContent = 'COMMS OFF';
-        els.squadMarv.className = 'squad-member';
+        els.squadMarv.className = 'squad-row';
         els.squadMarvBadge.textContent = 'OFF';
-        if (els.squadMarvMeter) els.squadMarvMeter.style.width = '0%';
+        if (els.squadMarvMeter) els.squadMarvMeter.style.transform = 'scaleX(0)';
       } else {
-        els.gameMicHud.className = 'hud-tag hud-comms live';
+        els.gameMicHud.className = 'game-pill game-comms live';
         els.gameMicHudText.textContent = 'COMMS LIVE';
       }
     }
 
-    // Streaming
+    // Mode 3: Streaming
     for (var d = 0; d < streamDnButtons.length; d++) {
       var dnBtn = streamDnButtons[d];
       dnBtn.classList.toggle('active', Number(dnBtn.getAttribute('data-dn-idx')) === state.denoiserIdx);
     }
-    if (els.streamDenoiserVal) els.streamDenoiserVal.textContent = denoiser;
     if (els.streamEqLabel) els.streamEqLabel.textContent = eq.label;
-    if (els.streamFloorVal && els.streamClarityVal) {
-      if (denoiser === 'Off') {
-        els.streamFloorVal.textContent = '-34 dB';
-        els.streamClarityVal.textContent = 'Raw Room';
-      } else if (denoiser === 'RNNoise') {
-        els.streamFloorVal.textContent = '-52 dB';
-        els.streamClarityVal.textContent = 'Clean';
-      } else {
-        els.streamFloorVal.textContent = '-68 dB';
-        els.streamClarityVal.textContent = 'Broadcast';
-      }
+    if (els.streamSpecFooter) {
+      var floorLabel = denoiser === 'Off' ? '-34 dB' : denoiser === 'RNNoise' ? '-52 dB' : '-68 dB';
+      var clarityLabel = denoiser === 'Off' ? 'Raw room' : denoiser === 'RNNoise' ? 'Clean voice' : 'Broadcast clarity';
+      els.streamSpecFooter.textContent = 'Noise Floor ' + floorLabel + ' · ' + clarityLabel;
     }
     if (els.streamPillText) {
       els.streamPillText.textContent =
@@ -474,13 +506,13 @@
             : 'Standby';
     }
 
-    // Monitor audio-out strip
+    // Monitor bottom audio-out footer strip
     if (els.monitorRxStrip) {
       els.monitorRxStrip.classList.toggle('active', state.pcListening);
     }
     var contextLabel =
       state.mode === 'ai'
-        ? 'AI Voice & System Audio'
+        ? 'System & Voice Audio'
         : state.mode === 'gaming'
           ? 'Cyberpunk 2077 · Game Audio'
           : 'OBS Monitor & Alerts';
@@ -488,8 +520,35 @@
     if (els.rxGameThumb) els.rxGameThumb.hidden = state.mode !== 'gaming';
     if (els.monitorRxText) {
       els.monitorRxText.textContent = state.pcListening
-        ? 'Streaming to phone (' + state.pcVolume + '%)'
+        ? 'Phone \u2190 ' + state.pcVolume + '%'
         : 'Local speakers';
+    }
+
+    syncTourUi();
+    if (reducedMotion) {
+      var targetEqNow = EQ_PRESETS[state.eqIdx];
+      state.currentEq.low = targetEqNow.low;
+      state.currentEq.mid = targetEqNow.mid;
+      state.currentEq.high = targetEqNow.high;
+      updateEqCurveSvg();
+      updateRxBars(performance.now() / 1000);
+      drawPhoneScope();
+      drawStreamWave();
+    }
+  }
+
+  function updateRxBars(t) {
+    var volScale = state.pcListening ? Math.max(0.2, state.pcVolume / 150) : 0;
+    for (var b = 0; b < els.rxBars.length; b++) {
+      if (!state.pcListening) {
+        els.rxBars[b].style.transform = 'scaleY(0.18)';
+      } else if (reducedMotion) {
+        var staticScale = 0.35 + ((b % 3) * 0.22);
+        els.rxBars[b].style.transform = 'scaleY(' + Math.min(1, staticScale * volScale).toFixed(3) + ')';
+      } else {
+        var scale = 0.2 + Math.abs(Math.sin(t * 7.2 + b * 1.35)) * 0.8 * volScale;
+        els.rxBars[b].style.transform = 'scaleY(' + Math.min(1, scale).toFixed(3) + ')';
+      }
     }
   }
 
@@ -498,12 +557,12 @@
     var idx = MODES.indexOf(state.mode);
     state.mode = MODES[(idx + delta + MODES.length) % MODES.length];
     state.tourElapsedMs = 0;
-    if (els.tourProgressBar) els.tourProgressBar.style.width = '0%';
+    setTourProgress(0);
     syncUI();
   }
 
   /* ==========================================================================
-     Canvases (HiDPI 60 fps + immediate theme redraw)
+     HiDPI Canvases (Immediate redraw on theme switch & resize)
      ========================================================================== */
 
   function resizeCanvas(canvas) {
@@ -529,36 +588,36 @@
 
     phoneCtx.clearRect(0, 0, w, h);
 
-    var borderSubtle = getCssVar('--border-subtle', '#263027');
+    var fg = getCssVar('--fg-primary', '#c1c497');
+    var hairline = hexToRgba(fg, 0.09);
+    var mutedBar = hexToRgba(fg, 0.12);
     var accent = getCssVar('--accent-primary', '#509475');
     var warning = getCssVar('--status-warning', '#e5c736');
     var danger = getCssVar('--status-danger', '#dca19e');
 
-    phoneCtx.strokeStyle = borderSubtle;
-    phoneCtx.lineWidth = Math.max(1, dpr);
+    phoneCtx.strokeStyle = hairline;
+    phoneCtx.lineWidth = Math.max(1, Math.round(dpr));
     [-24, -12, -6].forEach(function (db) {
       var norm = (db + 48) / 48;
-      var y = Math.round(h - norm * (h - 8 * dpr) - 4 * dpr) + 0.5;
+      var y = Math.round(h - norm * (h - 6 * dpr) - 3 * dpr) + 0.5;
       phoneCtx.beginPath();
       phoneCtx.moveTo(0, y);
       phoneCtx.lineTo(w, y);
       phoneCtx.stroke();
     });
 
-    var padX = 4 * dpr;
-    var usableW = w - padX * 2;
-    var step = usableW / HISTORY_LEN;
-    var barW = Math.max(1.5 * dpr, step * 0.58);
+    var step = w / HISTORY_LEN;
+    var barW = Math.max(1.25 * dpr, step * 0.56);
 
     for (var i = 0; i < HISTORY_LEN; i++) {
       var db = scopeHistory[i];
       var norm = Math.max(0, Math.min(1, (db + 48) / 48));
-      var barH = Math.max(2 * dpr, norm * (h - 8 * dpr));
-      var x = padX + i * step;
-      var y = h - 4 * dpr - barH;
+      var barH = Math.max(2 * dpr, norm * (h - 6 * dpr));
+      var x = i * step;
+      var y = h - 3 * dpr - barH;
 
       if (state.micState !== 'live') {
-        phoneCtx.fillStyle = borderSubtle;
+        phoneCtx.fillStyle = mutedBar;
       } else if (db >= -2) {
         phoneCtx.fillStyle = danger;
       } else if (db >= -6) {
@@ -580,25 +639,28 @@
 
     streamCtx.clearRect(0, 0, w, h);
 
-    var borderSubtle = getCssVar('--border-subtle', '#263027');
+    var fg = getCssVar('--fg-primary', '#c1c497');
+    var hairline = hexToRgba(fg, 0.11);
     var accent = getCssVar('--accent-primary', '#509475');
     var muted = getCssVar('--fg-muted', '#6d7f74');
 
-    // Axis line
-    streamCtx.strokeStyle = borderSubtle;
-    streamCtx.lineWidth = Math.max(1, dpr);
+    // Center axis hairline
+    streamCtx.strokeStyle = hairline;
+    streamCtx.lineWidth = Math.max(1, Math.round(dpr));
+    var midY = Math.round(h / 2) + 0.5;
     streamCtx.beginPath();
-    streamCtx.moveTo(0, h / 2);
-    streamCtx.lineTo(w, h / 2);
+    streamCtx.moveTo(0, midY);
+    streamCtx.lineTo(w, midY);
     streamCtx.stroke();
 
     // Waveform
     streamCtx.strokeStyle = state.micState === 'live' ? accent : muted;
-    streamCtx.lineWidth = 1.75 * dpr;
+    streamCtx.lineWidth = 1.65 * dpr;
+    streamCtx.lineJoin = 'round';
     streamCtx.beginPath();
     for (var i = 0; i < WAVE_LEN; i++) {
       var x = (i / (WAVE_LEN - 1)) * w;
-      var amp = waveBuffer[i] * (h * 0.41);
+      var amp = waveBuffer[i] * (h * 0.42);
       var y = h / 2 - amp;
       if (i === 0) streamCtx.moveTo(x, y);
       else streamCtx.lineTo(x, y);
@@ -607,32 +669,23 @@
   }
 
   /* ==========================================================================
-     Event wiring
+     Event Wiring
      ========================================================================== */
 
-  if (els.openThemePickerBtn) {
-    els.openThemePickerBtn.addEventListener('click', function () {
-      var api = themeApi();
-      if (api) api.openPicker();
-    });
+  function openPicker() {
+    var api = themeApi();
+    if (api) api.openPicker();
   }
-  if (els.sectionOpenPickerBtn) {
-    els.sectionOpenPickerBtn.addEventListener('click', function () {
-      var api = themeApi();
-      if (api) api.openPicker();
-    });
-  }
-  if (els.footerThemeBtn) {
-    els.footerThemeBtn.addEventListener('click', function () {
-      var api = themeApi();
-      if (api) api.openPicker();
-    });
-  }
+
+  if (els.openThemePickerBtn) els.openThemePickerBtn.addEventListener('click', openPicker);
+  if (els.heroThemeCueBtn) els.heroThemeCueBtn.addEventListener('click', openPicker);
+  if (els.sectionOpenPickerBtn) els.sectionOpenPickerBtn.addEventListener('click', openPicker);
+  if (els.footerThemeBtn) els.footerThemeBtn.addEventListener('click', openPicker);
+
   if (els.phoneThemePick) {
     els.phoneThemePick.addEventListener('click', function () {
       stopAutoTour();
-      var api = themeApi();
-      if (api) api.openPicker();
+      openPicker();
     });
   }
   if (els.phoneThemePrev) {
@@ -664,13 +717,6 @@
       syncUI();
     });
   }
-  if (els.sourceRow) {
-    els.sourceRow.addEventListener('click', function () {
-      stopAutoTour();
-      state.sourceIdx = (state.sourceIdx + 1) % SOURCES.length;
-      syncUI();
-    });
-  }
   if (els.pcPadBtn) {
     els.pcPadBtn.addEventListener('click', function (e) {
       spawnRipple(e.currentTarget, e.clientX, e.clientY);
@@ -685,16 +731,19 @@
       stopAutoTour();
       state.mode = this.getAttribute('data-mode');
       syncUI();
+      drawStreamWave();
     });
   }
   if (els.prevModeBtn) {
     els.prevModeBtn.addEventListener('click', function () {
       stepMode(-1, true);
+      drawStreamWave();
     });
   }
   if (els.nextModeBtn) {
     els.nextModeBtn.addEventListener('click', function () {
       stepMode(1, true);
+      drawStreamWave();
     });
   }
 
@@ -710,25 +759,8 @@
     els.tourToggle.addEventListener('click', function () {
       state.autoTour = !state.autoTour;
       state.tourElapsedMs = 0;
-      els.tourToggle.classList.toggle('auto-on', state.autoTour);
-      els.tourToggle.setAttribute('aria-pressed', state.autoTour ? 'true' : 'false');
-      if (els.tourLabel) els.tourLabel.textContent = state.autoTour ? 'Auto Tour' : 'Manual';
-      if (els.tourProgressBar) els.tourProgressBar.style.width = '0%';
-    });
-  }
-
-  if (els.resetBenchBtn) {
-    els.resetBenchBtn.addEventListener('click', function () {
-      stopAutoTour();
-      state.micState = 'live';
-      state.pcListening = true;
-      state.pcVolume = 100;
-      state.denoiserIdx = 2;
-      state.eqIdx = 0;
-      state.sourceIdx = 0;
-      state.sessionSeconds = 0;
-      state.lastTimerTick = performance.now();
-      syncUI();
+      setTourProgress(0);
+      syncTourUi();
     });
   }
 
@@ -864,7 +896,6 @@
     });
   }
 
-  /* Redraw live theme-bound canvases and labels on every Omarchy theme change */
   window.addEventListener('omamic-theme', function (event) {
     syncThemeLabels(event && event.detail);
     drawPhoneScope();
@@ -886,13 +917,10 @@
     lastFrame = now;
     var t = now / 1000;
 
-    // 1. Auto Tour progress & advance (7s per mode)
+    // 1. Auto Tour progress & advance (7s per mode, GPU scaleX)
     if (state.autoTour) {
       state.tourElapsedMs += dt * 1000;
-      if (els.tourProgressBar) {
-        var progress = Math.min(100, (state.tourElapsedMs / TOUR_DURATION_MS) * 100);
-        els.tourProgressBar.style.width = progress.toFixed(2) + '%';
-      }
+      setTourProgress(state.tourElapsedMs / TOUR_DURATION_MS);
       if (state.tourElapsedMs >= TOUR_DURATION_MS) {
         stepMode(1, false);
       }
@@ -913,7 +941,7 @@
     state.currentEq.high += (targetEq.high - state.currentEq.high) * lerp;
     if (state.mode === 'streaming') updateEqCurveSvg();
 
-    // 4. Synthesize speech cadence + denoiser noise floor
+    // 4. Synthesize speech cadence + denoiser floor
     var denoiser = DENOISERS[state.denoiserIdx];
     var speechCadence = Math.max(0, Math.sin(t * 2.15) * Math.sin(t * 5.6) + 0.36);
     var noiseFloorDb = denoiser === 'Off' ? -33 : denoiser === 'RNNoise' ? -44 : -47.5;
@@ -940,8 +968,8 @@
         els.squadMarv.classList.toggle('speaking', talking);
         els.squadMarvBadge.textContent = talking ? 'SPEAKING' : 'LIVE';
         if (els.squadMarvMeter) {
-          var meterPct = Math.max(0, Math.min(100, ((db + 48) / 46) * 100));
-          els.squadMarvMeter.style.width = talking ? meterPct.toFixed(0) + '%' : '10%';
+          var meterRatio = Math.max(0, Math.min(1, (db + 48) / 46));
+          els.squadMarvMeter.style.transform = 'scaleX(' + (talking ? meterRatio.toFixed(3) : '0.100') + ')';
         }
       }
     }
@@ -949,8 +977,8 @@
     // 5. Streaming denoiser waveform
     waveBuffer.copyWithin(0, 1);
     if (state.micState === 'live') {
-      var noiseAmp = denoiser === 'Off' ? 0.25 : denoiser === 'RNNoise' ? 0.07 : 0.015;
-      var voiceAmp = speechCadence * 0.66 * Math.sin(t * 36);
+      var noiseAmp = denoiser === 'Off' ? 0.25 : denoiser === 'RNNoise' ? 0.07 : 0.014;
+      var voiceAmp = speechCadence * 0.68 * Math.sin(t * 36);
       waveBuffer[WAVE_LEN - 1] = Math.max(-0.95, Math.min(0.95, voiceAmp + (Math.random() - 0.5) * noiseAmp));
     } else {
       waveBuffer[WAVE_LEN - 1] = 0;
@@ -958,7 +986,7 @@
 
     // 6. AI Dictation live typing
     if (els.aiTranscript) {
-      if (state.mode === 'ai' && state.micState === 'live') {
+      if (state.mode === 'ai' && state.micState === 'live' && !reducedMotion) {
         state.aiCharAccum += dt * 24;
         if (state.aiCharAccum >= 1) {
           var chars = Math.floor(state.aiCharAccum);
@@ -976,20 +1004,14 @@
       }
     }
 
-    // 7. PC Audio output bars on monitor
-    var volScale = state.pcListening ? Math.max(0.18, state.pcVolume / 150) : 0;
-    for (var b = 0; b < els.rxBars.length; b++) {
-      if (!state.pcListening) {
-        els.rxBars[b].style.height = '3px';
-      } else {
-        var barH = 3 + Math.abs(Math.sin(t * 7.2 + b * 1.35)) * 12 * volScale;
-        els.rxBars[b].style.height = Math.min(16, Math.round(barH)) + 'px';
-      }
-    }
+    // 7. PC Audio output level bars (GPU scaleY)
+    updateRxBars(t);
 
-    drawPhoneScope();
-    drawStreamWave();
-    window.requestAnimationFrame(animate);
+    if (!reducedMotion) {
+      drawPhoneScope();
+      drawStreamWave();
+      window.requestAnimationFrame(animate);
+    }
   }
 
   function init() {
@@ -1001,11 +1023,15 @@
     syncUI();
     updateEqCurveSvg();
     if (els.aiTranscript) {
-      els.aiTranscript.textContent = AI_LINES[0].slice(0, state.aiCharIdx);
+      els.aiTranscript.textContent = reducedMotion
+        ? AI_LINES[0]
+        : AI_LINES[0].slice(0, state.aiCharIdx);
     }
     drawPhoneScope();
     drawStreamWave();
-    window.requestAnimationFrame(animate);
+    if (!reducedMotion) {
+      window.requestAnimationFrame(animate);
+    }
   }
 
   if (document.readyState === 'loading') {

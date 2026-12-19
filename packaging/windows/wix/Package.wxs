@@ -114,10 +114,11 @@
           Condition="NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;" />
       <ScheduleReboot
           After="InstallFinalize"
-          Condition="VBCABLE_JUST_INSTALLED = &quot;1&quot;" />
+          Condition="VBCABLE_JUST_INSTALLED = &quot;1&quot; OR (NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;)" />
     </InstallExecuteSequence>
 
-    <!-- Standard WiX v5 install-directory wizard (uses built-in default RTF unless WixUILicenseRtf is supplied) -->
+    <!-- Standard WiX v5 install-directory wizard using GPL-3.0-or-later License.rtf -->
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
 
     <StandardDirectory Id="ProgramFiles64Folder">

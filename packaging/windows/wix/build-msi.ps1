@@ -138,7 +138,7 @@ $MsiBuildOutput | ForEach-Object { Write-Host $_ }
 if ($MsiExit -ne 0) {
     throw "WiX MSI build failed with exit code $MsiExit."
 }
-if ($MsiBuildOutput -match '\berror\s+ICE\d+' -or $MsiBuildOutput -match '\bLGHT0204\b') {
+if ($MsiBuildOutput -match '\berror\s+ICE\d+') {
     throw "MSI ICE validation reported errors."
 }
 

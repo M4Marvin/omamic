@@ -52,7 +52,6 @@
       <MsiPackage
           Id="OmamicMsi"
           SourceFile="$(var.MsiPath)"
-          DisplayInternalUI="no"
           Vital="yes">
         <MsiProperty Name="INSTALL_VBCABLE" Value="1" />
       </MsiPackage>

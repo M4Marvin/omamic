@@ -1,0 +1,25 @@
+pkgname=omamic
+pkgver=0.7.0
+pkgrel=1
+pkgdesc='Use your Android phone as a microphone and listen to your computer'
+arch=('x86_64' 'aarch64')
+url='https://github.com/M4Marvin/omamic'
+license=('GPL-3.0-or-later')
+depends=('pipewire' 'libpulse' 'glibc' 'gcc-libs')
+makedepends=('cargo' 'clang' 'pkgconf')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/M4Marvin/omamic/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --locked --profile dist -p omamic
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/dist/omamic "$pkgdir/usr/bin/omamic"
+  sed 's|@BINDIR@|/usr/bin|g' packaging/linux/omamic.service.in |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/omamic.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

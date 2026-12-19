@@ -1,8 +1,11 @@
 mod capture;
 
 use super::mic::{Control, render};
-use crate::audio::supervisor::{AudioBackend, BoxError, ServeOutcome, classify_serve_outcome};
-use crate::log::{debug, error, warning};
+use crate::audio::supervisor::{
+    AudioBackend, AudioSupervisor, BoxError, ServeOutcome, SupervisorAction, SupervisorEvent,
+    SupervisorState, classify_serve_outcome,
+};
+use crate::log::{debug, error, info, warning};
 use crate::server::{
     ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, Demand,
     route_reply_open,
@@ -22,6 +25,92 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone)]
+pub struct CommandSender {
+    commands: pw::channel::Sender<CaptureCommand>,
+    power_resume: Option<pw::channel::Sender<()>>,
+}
+
+impl CommandSender {
+    pub(super) fn new(
+        commands: pw::channel::Sender<CaptureCommand>,
+        power_resume: pw::channel::Sender<()>,
+    ) -> Self {
+        Self {
+            commands,
+            power_resume: Some(power_resume),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_commands(commands: pw::channel::Sender<CaptureCommand>) -> Self {
+        Self {
+            commands,
+            power_resume: None,
+        }
+    }
+
+    pub fn send(&self, command: CaptureCommand) -> std::result::Result<(), CaptureCommand> {
+        self.commands.send(command)
+    }
+
+    pub fn notify_power_resume(&self) {
+        if let Some(power_resume) = &self.power_resume {
+            let _ = power_resume.send(());
+        }
+    }
+}
+
+fn dispatch_supervisor(
+    supervisor: &RefCell<AudioSupervisor>,
+    ui: Option<&crate::ui_state::UiState>,
+    event: SupervisorEvent,
+) {
+    let (action, label, generation, state_summary) = {
+        let mut sup = supervisor.borrow_mut();
+        let action = sup.transition(event);
+        let summary = match sup.state() {
+            SupervisorState::Stopped => "stopped".to_owned(),
+            SupervisorState::Starting => "starting".to_owned(),
+            SupervisorState::Running {
+                endpoint_id,
+                generation,
+            } => format!("running(gen={generation}, endpoint={endpoint_id:?})"),
+            SupervisorState::Rebinding { reason, attempt } => {
+                format!("rebinding(attempt={attempt}, reason={reason})")
+            }
+            SupervisorState::Faulted { code, remediation } => {
+                format!("faulted(code={code}, remediation={remediation})")
+            }
+        };
+        (action, sup.state_label(), sup.generation(), summary)
+    };
+    if let Some(ui) = ui {
+        ui.set_audio_state(label);
+    }
+    match action {
+        SupervisorAction::None => {}
+        SupervisorAction::StartBackend => debug!("audio supervisor: {state_summary}"),
+        SupervisorAction::RebindAfter { delay, attempt } => {
+            info!(
+                "audio supervisor: {state_summary}; retry attempt {attempt} in {} ms (gen={generation})",
+                delay.as_millis()
+            );
+        }
+        SupervisorAction::PauseForSuspend => debug!("audio supervisor: {state_summary}"),
+        SupervisorAction::ResumeAfterSettle { settle } => {
+            info!(
+                "audio supervisor: {state_summary}; settling for {} ms",
+                settle.as_millis()
+            );
+        }
+        SupervisorAction::EmitFault { code, remediation } => {
+            error!("audio supervisor fault [{code}]: {remediation}");
+        }
+        SupervisorAction::Shutdown => info!("audio supervisor: {state_summary}"),
+    }
+}
 
 #[derive(Clone)]
 struct LoopExit {
@@ -84,6 +173,8 @@ pub struct PipeWireBackend {
     claim: crate::server::Claim,
     route: Option<Route>,
     trusted: Option<bool>,
+    supervisor: Rc<RefCell<AudioSupervisor>>,
+    last_ui: Option<Arc<crate::ui_state::UiState>>,
 }
 
 impl PipeWireBackend {
@@ -129,6 +220,8 @@ impl PipeWireBackend {
             claim,
             route,
             trusted,
+            supervisor: Rc::new(RefCell::new(AudioSupervisor::new())),
+            last_ui: None,
         })
     }
 }
@@ -140,6 +233,11 @@ impl AudioBackend for PipeWireBackend {
 
     fn serve_once(&mut self) -> ServeOutcome {
         if self.stopped.get() {
+            dispatch_supervisor(
+                &self.supervisor,
+                self.last_ui.as_deref(),
+                SupervisorEvent::Stop,
+            );
             return ServeOutcome::CleanStop;
         }
         serve(
@@ -148,13 +246,27 @@ impl AudioBackend for PipeWireBackend {
             &self.stopped,
             self.route.as_ref(),
             self.trusted,
+            &self.supervisor,
+            &mut self.last_ui,
         )
     }
 
     fn wait_for_retry(&mut self, delay: Duration) -> bool {
         if self.stopped.get() {
+            dispatch_supervisor(
+                &self.supervisor,
+                self.last_ui.as_deref(),
+                SupervisorEvent::Stop,
+            );
             return true;
         }
+        dispatch_supervisor(
+            &self.supervisor,
+            self.last_ui.as_deref(),
+            SupervisorEvent::AudioServerRestart {
+                reason: "pipewire_retry".into(),
+            },
+        );
         let deadline = Instant::now() + delay;
         loop {
             if self.stopped.get() {
@@ -198,6 +310,8 @@ fn serve(
     stopped: &Rc<Cell<bool>>,
     route: Option<&Route>,
     trusted: Option<bool>,
+    supervisor: &Rc<RefCell<AudioSupervisor>>,
+    last_ui: &mut Option<Arc<crate::ui_state::UiState>>,
 ) -> ServeOutcome {
     let exit = LoopExit::new(stopped);
     let saved = crate::server::load_startup_settings(claim);
@@ -208,20 +322,56 @@ fn serve(
     let route_state = crate::server::state_route(&route);
     let label = crate::server::saved_label(&saved.settings, &route_state);
     let paired_empty = saved.paired_empty;
+    let ui = {
+        let ui = crate::ui_state::UiState::new(true);
+        ui.set_paired_empty(paired_empty);
+        ui
+    };
+    *last_ui = Some(ui.clone());
+    dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::Start);
     let context = match pw::context::ContextRc::new(mainloop, None) {
         Ok(context) => context,
-        Err(error) => return exit.classify(Ok(()), Some(error.into())),
+        Err(error) => {
+            dispatch_supervisor(
+                supervisor,
+                Some(&ui),
+                SupervisorEvent::Fault {
+                    code: "pipewire_context".into(),
+                    remediation: error.to_string(),
+                },
+            );
+            return exit.classify(Ok(()), Some(error.into()));
+        }
     };
     let core = match context.connect_rc(None) {
         Ok(core) => core,
-        Err(error) => return exit.classify(Ok(()), Some(error.into())),
+        Err(error) => {
+            dispatch_supervisor(
+                supervisor,
+                Some(&ui),
+                SupervisorEvent::AudioServerRestart {
+                    reason: format!("pipewire_connect:{error}"),
+                },
+            );
+            return exit.classify(Ok(()), Some(error.into()));
+        }
     };
-    let _core_listener = watch_core(&core, mainloop, &exit);
+    let _core_listener = watch_core(&core, mainloop, &exit, supervisor, &ui);
     let graph = match capture::Graph::new(&core, mainloop) {
         Ok(graph) => Rc::new(graph),
-        Err(error) => return exit.classify(Ok(()), Some(error)),
+        Err(error) => {
+            dispatch_supervisor(
+                supervisor,
+                Some(&ui),
+                SupervisorEvent::AudioServerRestart {
+                    reason: format!("pipewire_graph:{error}"),
+                },
+            );
+            return exit.classify(Ok(()), Some(error));
+        }
     };
     if !exit.should_run() {
+        dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::Stop);
         return exit.classify(Ok(()), None);
     }
     let wake = match Wake::try_new() {
@@ -237,24 +387,75 @@ fn serve(
             warning!(
                 "desktop output capture unavailable at startup ({error}); playback will reject with RouteConflict until a valid route is opened"
             );
+            let endpoint_id = match &route {
+                Route::Mirror { name: Some(name) } => name.clone(),
+                Route::Mirror { name: None } => "default".to_owned(),
+            };
+            dispatch_supervisor(
+                supervisor,
+                Some(&ui),
+                SupervisorEvent::DeviceUnplugged {
+                    endpoint_id,
+                    fallback_available: true,
+                },
+            );
             (None, None)
         }
     };
     let capture_slot = Rc::new(RefCell::new(capture));
+    let capture_active = Rc::new(Cell::new(false));
     let (commands, operations) = pw::channel::channel::<CaptureCommand>();
+    let (power_resume_tx, power_resume_rx) = pw::channel::channel::<()>();
     let commands_attachment = operations.attach(
         mainloop.loop_(),
         answer(
             core.clone(),
             graph.clone(),
             capture_slot.clone(),
+            capture_active.clone(),
             wake.clone(),
         ),
     );
+    let last_followed = Rc::new(RefCell::new(graph.followed()));
+    let _power_resume_attachment = power_resume_rx.attach(mainloop.loop_(), {
+        let graph = graph.clone();
+        let capture_slot = capture_slot.clone();
+        let capture_active = capture_active.clone();
+        let supervisor = supervisor.clone();
+        let ui = ui.clone();
+        let last_followed = last_followed.clone();
+        move |()| {
+            let needs_suspend = !matches!(
+                supervisor.borrow().state(),
+                SupervisorState::Rebinding { reason, .. } if reason == "power_suspend"
+            );
+            if needs_suspend {
+                dispatch_supervisor(&supervisor, Some(&ui), SupervisorEvent::PowerSuspend);
+            }
+            dispatch_supervisor(&supervisor, Some(&ui), SupervisorEvent::PowerResume);
+            let followed = graph.followed();
+            if *last_followed.borrow() != followed {
+                *last_followed.borrow_mut() = followed.clone();
+                dispatch_supervisor(
+                    &supervisor,
+                    Some(&ui),
+                    SupervisorEvent::DefaultDeviceChanged {
+                        endpoint_id: followed,
+                    },
+                );
+            }
+            if let Some(capture) = capture_slot.borrow_mut().as_mut()
+                && let Err(error) = capture.revalidate_follow(&graph, capture_active.get())
+            {
+                warning!("capture follow revalidate after wake failed: {error}");
+            }
+        }
+    });
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let (demand, demands) = rtrb::RingBuffer::new(8);
     let backend_closed = Arc::new(AtomicBool::new(false));
+    let mic_available = Arc::new(AtomicBool::new(true));
     let hardware = AudioHardware {
         rig: crate::media_pump::SessionAudioRig {
             mic: producer,
@@ -263,25 +464,34 @@ fn serve(
             reset: control.reset.clone(),
             capture: opened,
         },
-        mic_available: Arc::new(AtomicBool::new(true)),
+        mic_available: mic_available.clone(),
         route: route_state.clone(),
         label,
         outputs: graph.changes(),
-        commands: crate::audio::CommandSender::PipeWire(commands),
+        commands: crate::audio::CommandSender::PipeWire(CommandSender::new(
+            commands,
+            power_resume_tx,
+        )),
         command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         backend_closed: backend_closed.clone(),
         loaded: saved,
         trusted_override,
-        ui: {
-            let ui = crate::ui_state::UiState::new(true);
-            ui.set_paired_empty(paired_empty);
-            ui
-        },
+        ui: ui.clone(),
     };
     let (failed, failure) = pw::channel::channel::<String>();
     let _failure = failure.attach(mainloop.loop_(), {
         let (mainloop, fatal) = (mainloop.clone(), exit.fatal.clone());
+        let supervisor = supervisor.clone();
+        let ui = ui.clone();
         move |message: String| {
+            dispatch_supervisor(
+                &supervisor,
+                Some(&ui),
+                SupervisorEvent::Fault {
+                    code: "engine_fatal".into(),
+                    remediation: message.clone(),
+                },
+            );
             *fatal.borrow_mut() = Some(message);
             mainloop.quit();
         }
@@ -289,12 +499,19 @@ fn serve(
     let failed = move |message: String| {
         let _ = failed.send(message);
     };
-    let Started {
-        network,
-        on_streaming,
-    } = match start(claim, hardware, failed) {
-        Ok(started) => started,
-        Err(error) => return exit.classify(Ok(()), Some(error)),
+    let network = match crate::server::start(claim, hardware, failed) {
+        Ok(network) => Some(network),
+        Err(error) => {
+            dispatch_supervisor(
+                supervisor,
+                Some(&ui),
+                SupervisorEvent::Fault {
+                    code: "server_start".into(),
+                    remediation: error.to_string(),
+                },
+            );
+            return exit.classify(Ok(()), Some(error));
+        }
     };
     if !exit.should_run() {
         backend_closed.store(true, Ordering::Release);
@@ -302,8 +519,55 @@ fn serve(
         drop(capture_slot.borrow_mut().take());
         let finished = network.map_or(Ok(()), crate::server::Network::finish);
         control.report();
+        dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::Stop);
         return exit.classify(finished, None);
     }
+    let priority = claim.default_priority().unwrap_or(500);
+    let on_available = {
+        let mic_available = mic_available.clone();
+        let ui = ui.clone();
+        let supervisor = supervisor.clone();
+        Box::new(move |available: bool| {
+            mic_available.store(available, Ordering::Release);
+            ui.set_mic_available(available);
+            if available {
+                dispatch_supervisor(
+                    &supervisor,
+                    Some(&ui),
+                    SupervisorEvent::Running {
+                        endpoint_id: Some("omamic.microphone".into()),
+                    },
+                );
+            }
+        })
+    };
+    let on_unconnected = {
+        let supervisor = supervisor.clone();
+        let ui = ui.clone();
+        Box::new(move || {
+            dispatch_supervisor(
+                &supervisor,
+                Some(&ui),
+                SupervisorEvent::AudioServerRestart {
+                    reason: "microphone_unconnected".into(),
+                },
+            );
+        })
+    };
+    let on_error = {
+        let supervisor = supervisor.clone();
+        let ui = ui.clone();
+        Box::new(move |message: String| {
+            dispatch_supervisor(
+                &supervisor,
+                Some(&ui),
+                SupervisorEvent::Fault {
+                    code: "microphone_error".into(),
+                    remediation: message,
+                },
+            );
+        })
+    };
     let microphone = match Microphone::open(
         &core,
         mainloop,
@@ -313,7 +577,10 @@ fn serve(
         wake,
         MicCallbacks {
             exit: exit.clone(),
-            on_streaming,
+            priority,
+            on_available,
+            on_unconnected,
+            on_error,
         },
     ) {
         Ok(microphone) => microphone,
@@ -323,6 +590,14 @@ fn serve(
             drop(capture_slot.borrow_mut().take());
             let finished = network.map_or(Ok(()), crate::server::Network::finish);
             control.report();
+            dispatch_supervisor(
+                supervisor,
+                Some(&ui),
+                SupervisorEvent::Fault {
+                    code: "microphone_open".into(),
+                    remediation: error.to_string(),
+                },
+            );
             return exit.classify(finished, Some(error));
         }
     };
@@ -333,6 +608,9 @@ fn serve(
     drop(microphone);
     let finished = network.map_or(Ok(()), crate::server::Network::finish);
     control.report();
+    if exit.stopped.get() {
+        dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::Stop);
+    }
     exit.classify(
         finished,
         Some("PipeWire main loop exited unexpectedly".into()),
@@ -342,13 +620,24 @@ fn watch_core(
     core: &pw::core::CoreRc,
     mainloop: &pw::main_loop::MainLoopRc,
     exit: &LoopExit,
+    supervisor: &Rc<RefCell<AudioSupervisor>>,
+    ui: &Arc<crate::ui_state::UiState>,
 ) -> pw::core::Listener {
     let mainloop = mainloop.clone();
     let core_fault = exit.core_fault.clone();
+    let supervisor = supervisor.clone();
+    let ui = ui.clone();
     core.add_listener_local()
         .error(move |id, _, res, message| {
             if core_failure_requires_restart(id, res) {
                 error!("PipeWire core error {res}: {message}");
+                dispatch_supervisor(
+                    &supervisor,
+                    Some(&ui),
+                    SupervisorEvent::AudioServerRestart {
+                        reason: format!("pipewire_core_error:{res}"),
+                    },
+                );
                 *core_fault.borrow_mut() = Some(format!("PipeWire core error {res}: {message}"));
                 mainloop.quit();
             }
@@ -356,30 +645,14 @@ fn watch_core(
         .register()
 }
 
-struct Started {
-    network: Option<crate::server::Network>,
-    on_streaming: Box<dyn Fn(bool)>,
-}
-
-fn start(
-    claim: &crate::server::Claim,
-    hardware: AudioHardware,
-    failed: impl FnOnce(String) + Send + 'static,
-) -> Result<Started> {
-    Ok(Started {
-        network: Some(crate::server::start(claim, hardware, failed)?),
-        on_streaming: Box::new(|_| {}),
-    })
-}
-
 fn answer(
     core: pw::core::CoreRc,
     graph: Rc<capture::Graph>,
     capture: Rc<RefCell<Option<capture::Capture>>>,
+    capture_active: Rc<Cell<bool>>,
     wake: Wake,
 ) -> impl Fn(CaptureCommand) {
     let active_seq = RefCell::new(ActiveSequencer::new());
-    let capture_active = Cell::new(false);
     move |(ticket, operation, _permit)| {
         if ticket.is_cancelled() {
             return;
@@ -443,7 +716,10 @@ fn answer(
 
 struct MicCallbacks {
     exit: LoopExit,
-    on_streaming: Box<dyn Fn(bool)>,
+    priority: i32,
+    on_available: Box<dyn Fn(bool)>,
+    on_unconnected: Box<dyn Fn()>,
+    on_error: Box<dyn Fn(String)>,
 }
 
 struct Microphone<'c> {
@@ -468,19 +744,23 @@ impl<'c> Microphone<'c> {
         wake: Wake,
         callbacks: MicCallbacks,
     ) -> Result<Self> {
+        let priority_str = callbacks.priority.to_string();
         let stream = pw::stream::StreamBox::new(
             core,
             "omamic Microphone",
             properties! {
                 "node.name" => "omamic.microphone",
                 "node.description" => "omamic Microphone",
-                "media.class" => "Audio/Source",
+                "media.name" => "omamic Microphone",
+                "media.class" => "Audio/Source/Virtual",
                 "media.type" => "Audio",
                 "media.category" => "Capture",
                 "media.role" => "Communication",
                 "node.virtual" => "true",
+                "audio.rate" => "48000",
                 "audio.channels" => "1",
                 "audio.position" => "[ MONO ]",
+                "priority.session" => priority_str.as_str(),
                 "node.latency" => "512/48000",
                 "node.always-process" => "false",
                 "node.pause-on-idle" => "true",
@@ -509,7 +789,13 @@ impl<'c> Microphone<'c> {
         mainloop: &pw::main_loop::MainLoopRc,
         callbacks: MicCallbacks,
     ) -> Result<pw::stream::StreamListener<()>> {
-        let MicCallbacks { exit, on_streaming } = callbacks;
+        let MicCallbacks {
+            exit,
+            priority: _,
+            on_available,
+            on_unconnected,
+            on_error,
+        } = callbacks;
         let state_fault = exit.mic_fault.clone();
         let param_fault = exit.mic_fault;
         let listener = stream
@@ -518,18 +804,25 @@ impl<'c> Microphone<'c> {
                 let (control, mainloop) = (control.clone(), mainloop.clone());
                 move |_, _, old, new| {
                     debug!("stream {old:?} -> {new:?}");
-                    let streaming = matches!(new, pw::stream::StreamState::Streaming);
-                    if !streaming {
+                    if !matches!(new, pw::stream::StreamState::Streaming) {
                         control.reset.store(true, Ordering::Release);
                     }
-                    on_streaming(streaming);
-                    if matches!(
-                        new,
-                        pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected
-                    ) {
-                        *state_fault.borrow_mut() =
-                            Some(format!("PipeWire microphone stream stopped: {new:?}"));
-                        mainloop.quit();
+                    on_available(stream_state_is_available(&new));
+                    match new {
+                        pw::stream::StreamState::Unconnected => {
+                            warning!(
+                                "PipeWire microphone stream unconnected; keeping QUIC server alive"
+                            );
+                            on_unconnected();
+                        }
+                        pw::stream::StreamState::Error(_) => {
+                            let message = format!("PipeWire microphone stream stopped: {new:?}");
+                            error!("{message}");
+                            on_error(message.clone());
+                            *state_fault.borrow_mut() = Some(message);
+                            mainloop.quit();
+                        }
+                        _ => {}
                     }
                 }
             })
@@ -627,6 +920,13 @@ fn core_failure_requires_restart(id: u32, result: i32) -> bool {
     id == pw::core::PW_ID_CORE && result != -libc::ENOENT
 }
 
+fn stream_state_is_available(state: &pw::stream::StreamState) -> bool {
+    matches!(
+        state,
+        pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +945,22 @@ mod tests {
             -libc::ECONNRESET
         ));
         assert!(!core_failure_requires_restart(7, -libc::ENOENT));
+    }
+
+    #[test]
+    fn stream_state_availability_includes_paused_and_streaming() {
+        assert!(stream_state_is_available(&pw::stream::StreamState::Paused));
+        assert!(stream_state_is_available(
+            &pw::stream::StreamState::Streaming
+        ));
+        assert!(!stream_state_is_available(
+            &pw::stream::StreamState::Connecting
+        ));
+        assert!(!stream_state_is_available(
+            &pw::stream::StreamState::Unconnected
+        ));
+        assert!(!stream_state_is_available(&pw::stream::StreamState::Error(
+            "fault".to_string()
+        )));
     }
 }

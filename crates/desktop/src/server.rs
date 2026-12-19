@@ -1662,7 +1662,6 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     fn on_power_resume(&self) {
         let next = self.resume_tx.borrow().saturating_add(1);
         let _ = self.resume_tx.send(next);
-        #[cfg(windows)]
         self.commands.notify_power_resume();
     }
 
@@ -1949,6 +1948,13 @@ async fn listen(
         }
     });
     #[cfg(target_os = "linux")]
+    let watchdog_task = {
+        tokio::task::yield_now().await;
+        let bound_addr = endpoint.local_addr().unwrap_or(bind_addr);
+        crate::sd_notify::notify_ready(&format!("listening on {bound_addr}"));
+        crate::sd_notify::spawn_watchdog_task()
+    };
+    #[cfg(target_os = "linux")]
     let logind_task = crate::power::spawn_logind_watcher(ui.clone());
     #[cfg(target_os = "linux")]
     tokio::spawn(crate::notification::welcome());
@@ -2054,7 +2060,7 @@ async fn listen(
     });
 
     let result: transport::Result<()> = loop {
-        tokio::select! {
+        let should_rebind = tokio::select! {
             biased;
             _ = &mut stop => break Ok(()),
             changed = stop_ipc_rx.changed() => {
@@ -2062,75 +2068,39 @@ async fn listen(
                     info!("graceful stop requested via control IPC");
                     break Ok(());
                 }
+                false
             }
             changed = reload_ipc_rx.changed() => {
                 if changed.is_ok() {
                     info!("reload requested via control IPC");
                     runtime.on_reload();
+                    false
+                } else {
+                    false
                 }
             }
             changed = resume_rx.changed() => {
                 if changed.is_err() {
                     break Err("power-resume watcher closed".into());
                 }
-                let preserved = ui.pairing_uri();
-                let current_port = endpoint
-                    .local_addr()
-                    .map_err(|e| e.to_string())
-                    .unwrap_or(bind_addr)
-                    .port();
-                project_pairing_uri(
-                    &ui,
-                    fingerprint,
-                    &desktop_name,
-                    current_port,
-                    preserved.as_deref(),
-                    bind_override,
+                let settle = crate::audio::supervisor::POWER_RESUME_SETTLE;
+                info!(
+                    "power resume detected; settling {} ms before rebinding",
+                    settle.as_millis()
                 );
-                match transport::server_endpoint_v3(server_config.clone(), bind_addr) {
-                    Ok(fresh) => {
-                        let old = std::mem::replace(&mut endpoint, fresh);
-                        old.close(close::ENDED, b"rebind");
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(2), old.wait_idle()).await;
-                    }
-                    Err(first_error) => {
-                        warning!(
-                            "power-resume bind failed ({first_error}); retiring old endpoint and retrying"
-                        );
-                        endpoint.close(close::ENDED, b"rebind");
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            endpoint.wait_idle(),
-                        )
-                        .await;
-                        match transport::server_endpoint_v3(server_config.clone(), bind_addr)
-                        {
-                            Ok(fresh) => endpoint = fresh,
-                            Err(error) => {
-                                break Err(format!("power-resume rebind failed: {error}").into());
-                            }
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break Ok(()),
+                    changed = stop_ipc_rx.changed() => {
+                        if changed.is_ok() && *stop_ipc_rx.borrow() {
+                            info!("graceful stop requested during power-resume settle");
+                            break Ok(());
                         }
                     }
+                    () = tokio::time::sleep(settle) => {}
                 }
-                let port = endpoint
-                    .local_addr()
-                    .map_err(|e| e.to_string())
-                    .unwrap_or(bind_addr)
-                    .port();
-                project_pairing_uri(
-                    &ui,
-                    fingerprint,
-                    &desktop_name,
-                    port,
-                    preserved.as_deref(),
-                    bind_override,
-                );
-                if let Some(fresh_publisher) =
-                    start_publisher(&service_name, &device_id, port, bind_override).await
-                {
-                    publisher = Some(fresh_publisher);
-                }
+                runtime.commands.notify_power_resume();
+                true
             }
             changed = discovery_rx.changed() => {
                 if changed.is_err() {
@@ -2146,6 +2116,7 @@ async fn listen(
                 {
                     publisher = Some(fresh_publisher);
                 }
+                false
             }
             changed = fatal_rx.changed() => {
                 if changed.is_err() {
@@ -2169,11 +2140,74 @@ async fn listen(
                         handle.accept_connection(conn, source);
                     }
                 });
+                false
+            }
+        };
+        if should_rebind {
+            let preserved = ui.pairing_uri();
+            let current_port = endpoint
+                .local_addr()
+                .map_err(|e| e.to_string())
+                .unwrap_or(bind_addr)
+                .port();
+            project_pairing_uri(
+                &ui,
+                fingerprint,
+                &desktop_name,
+                current_port,
+                preserved.as_deref(),
+                bind_override,
+            );
+            match transport::server_endpoint_v3(server_config.clone(), bind_addr) {
+                Ok(fresh) => {
+                    let old = std::mem::replace(&mut endpoint, fresh);
+                    old.close(close::ENDED, b"rebind");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), old.wait_idle()).await;
+                }
+                Err(first_error) => {
+                    warning!(
+                        "power-resume bind failed ({first_error}); retiring old endpoint and retrying"
+                    );
+                    endpoint.close(close::ENDED, b"rebind");
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+                    match transport::server_endpoint_v3(server_config.clone(), bind_addr) {
+                        Ok(fresh) => endpoint = fresh,
+                        Err(error) => {
+                            break Err(format!("power-resume rebind failed: {error}").into());
+                        }
+                    }
+                }
+            }
+            let port = endpoint
+                .local_addr()
+                .map_err(|e| e.to_string())
+                .unwrap_or(bind_addr)
+                .port();
+            project_pairing_uri(
+                &ui,
+                fingerprint,
+                &desktop_name,
+                port,
+                preserved.as_deref(),
+                bind_override,
+            );
+            if let Some(fresh_publisher) = start_publisher(&service_name, &device_id, port).await {
+                publisher = Some(fresh_publisher);
             }
         }
     };
 
     shutting_down.store(true, Ordering::Release);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(watchdog_task) = watchdog_task {
+            watchdog_task.abort();
+        }
+        if result.is_ok() {
+            crate::sd_notify::notify_stopping();
+        }
+    }
     drop(publisher);
     outputs_task.abort();
     mic_task.abort();
@@ -2254,7 +2288,9 @@ mod tests {
                 mainloop.run();
             })
             .expect("fake backend thread");
-        crate::audio::CommandSender::PipeWire(sender)
+        crate::audio::CommandSender::PipeWire(crate::audio::pipewire::CommandSender::from_commands(
+            sender,
+        ))
     }
 
     #[cfg(windows)]
@@ -2902,7 +2938,9 @@ mod tests {
             })
             .expect("fake backend thread");
         (
-            crate::audio::CommandSender::PipeWire(sender),
+            crate::audio::CommandSender::PipeWire(
+                crate::audio::pipewire::CommandSender::from_commands(sender),
+            ),
             log,
             notify_rx,
         )
@@ -2926,7 +2964,12 @@ mod tests {
                 mainloop.run();
             })
             .expect("fake backend thread");
-        (crate::audio::CommandSender::PipeWire(sender), log)
+        (
+            crate::audio::CommandSender::PipeWire(
+                crate::audio::pipewire::CommandSender::from_commands(sender),
+            ),
+            log,
+        )
     }
 
     #[cfg(windows)]
@@ -3071,7 +3114,9 @@ mod tests {
                 mainloop.run();
             })
             .expect("fake backend thread");
-        crate::audio::CommandSender::PipeWire(sender)
+        crate::audio::CommandSender::PipeWire(crate::audio::pipewire::CommandSender::from_commands(
+            sender,
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -3244,7 +3289,9 @@ mod tests {
                 mainloop.run();
             })
             .expect("fake backend thread");
-        let commands = crate::audio::CommandSender::PipeWire(sender);
+        let commands = crate::audio::CommandSender::PipeWire(
+            crate::audio::pipewire::CommandSender::from_commands(sender),
+        );
         let control = ActiveControl {
             gate: Arc::new(Mutex::new(ActiveGate::default())),
             commands: Arc::new(commands),
@@ -3298,7 +3345,9 @@ mod tests {
                 mainloop.run();
             })
             .expect("fake backend thread");
-        let commands = crate::audio::CommandSender::PipeWire(sender);
+        let commands = crate::audio::CommandSender::PipeWire(
+            crate::audio::pipewire::CommandSender::from_commands(sender),
+        );
         let runtime = test_runtime(commands, None);
         let (tx, mut rx) = mpsc::unbounded_channel::<CoordinatorInput>();
         runtime.release_session_hardware(&tx, OpId(9), false);
@@ -3468,7 +3517,9 @@ mod tests {
                 mainloop.run();
             })
             .expect("fake backend thread");
-        let commands = crate::audio::CommandSender::PipeWire(sender);
+        let commands = crate::audio::CommandSender::PipeWire(
+            crate::audio::pipewire::CommandSender::from_commands(sender),
+        );
         let control = ActiveControl {
             gate: Arc::new(Mutex::new(ActiveGate::default())),
             commands: Arc::new(commands),

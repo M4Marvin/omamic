@@ -57,8 +57,12 @@ pub(crate) fn classify_capture_state_change(
     }
 }
 
-fn ours(name: &str) -> bool {
+pub(crate) fn is_omamic_node(name: &str) -> bool {
     name.starts_with("omamic.")
+}
+
+fn ours(name: &str) -> bool {
+    is_omamic_node(name)
 }
 
 fn select_explicit_sink(sinks: &BTreeMap<u32, Sink>, name: &str) -> Option<u32> {
@@ -87,7 +91,9 @@ struct Watched {
 
 struct State {
     sinks: BTreeMap<u32, Sink>,
-    default: Option<String>,
+    default_sink: Option<String>,
+    configured_default_sink: Option<String>,
+    metadata_id: Option<u32>,
     metadata: Option<(pw::metadata::MetadataListener, pw::metadata::Metadata)>,
     changed: watch::Sender<()>,
     watched: Option<Watched>,
@@ -96,9 +102,12 @@ struct State {
 
 impl State {
     fn followed(&self) -> Option<String> {
-        self.default
-            .clone()
-            .filter(|name| self.sinks.values().any(|sink| &sink.name == name))
+        self.default_sink
+            .as_ref()
+            .or(self.configured_default_sink.as_ref())
+            .filter(|name| !ours(name))
+            .filter(|name| self.sinks.values().any(|sink| &sink.name == *name))
+            .cloned()
     }
 
     fn publish(&self) {
@@ -139,6 +148,10 @@ impl State {
     }
 
     fn remove(&mut self, id: u32) {
+        if self.metadata_id == Some(id) {
+            self.metadata = None;
+            self.metadata_id = None;
+        }
         if let Some(sink) = self.sinks.remove(&id) {
             if !ours(&sink.name) {
                 self.changed.send_replace(());
@@ -165,7 +178,9 @@ impl Graph {
         let registry = core.get_registry_rc()?;
         let state = Rc::new(RefCell::new(State {
             sinks: BTreeMap::new(),
-            default: None,
+            default_sink: None,
+            configured_default_sink: None,
+            metadata_id: None,
             metadata: None,
             changed: watch::channel(()).0,
             watched: None,
@@ -187,7 +202,11 @@ impl Graph {
                             && state.borrow().metadata.is_none() =>
                     {
                         match bind_default(&binder, global, Rc::downgrade(&state)) {
-                            Ok(metadata) => state.borrow_mut().metadata = Some(metadata),
+                            Ok(metadata) => {
+                                let mut state = state.borrow_mut();
+                                state.metadata_id = Some(global.id);
+                                state.metadata = Some(metadata);
+                            }
                             Err(error) => crate::log::warning!("default output unknown: {error}"),
                         }
                     }
@@ -211,6 +230,14 @@ impl Graph {
 
     pub fn changes(&self) -> watch::Receiver<()> {
         self.state.borrow().changed.subscribe()
+    }
+
+    pub(crate) fn followed(&self) -> Option<String> {
+        self.state.borrow().followed()
+    }
+
+    pub(crate) fn republish_follow(&self) {
+        self.state.borrow().publish();
     }
 
     fn target(&self, route: &Route) -> Result<(Target, Option<String>)> {
@@ -253,14 +280,26 @@ fn bind_default(
         .add_listener_local()
         .property(move |subject, key, _, value| {
             if subject == 0
-                && key == Some("default.audio.sink")
                 && let Some(state) = state.upgrade()
             {
-                let mut state = state.borrow_mut();
-                state.default = value
-                    .and_then(|value| serde_json::from_str::<DefaultNode>(value).ok())
-                    .map(|node| node.name);
-                state.publish();
+                let parse = || {
+                    value
+                        .and_then(|value| serde_json::from_str::<DefaultNode>(value).ok())
+                        .map(|node| node.name)
+                };
+                match key {
+                    Some("default.audio.sink") => {
+                        let mut state = state.borrow_mut();
+                        state.default_sink = parse();
+                        state.publish();
+                    }
+                    Some("default.configured.audio.sink") => {
+                        let mut state = state.borrow_mut();
+                        state.configured_default_sink = parse();
+                        state.publish();
+                    }
+                    _ => {}
+                }
             }
             0
         })
@@ -298,11 +337,54 @@ pub struct Capture {
     pub stream: pw::stream::StreamRc,
     pending_watch: Option<Watched>,
     closing: Rc<Cell<bool>>,
+    reconnecting: Rc<Cell<bool>>,
+    is_follow: bool,
+}
+
+struct ClearFlagOnDrop<'a>(&'a Cell<bool>);
+
+impl Drop for ClearFlagOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl Capture {
     pub fn set_active(&mut self, active: bool) -> Result<()> {
         self.stream.set_active(active)?;
+        Ok(())
+    }
+
+    pub(crate) fn revalidate_follow(&mut self, graph: &Graph, active: bool) -> Result<()> {
+        if !self.is_follow {
+            return Ok(());
+        }
+        let state = self.stream.state();
+        if matches!(
+            state,
+            pw::stream::StreamState::Unconnected | pw::stream::StreamState::Error(_)
+        ) {
+            self.reconnecting.set(true);
+            let _guard = ClearFlagOnDrop(&self.reconnecting);
+            if matches!(state, pw::stream::StreamState::Error(_)) {
+                let _ = self.stream.disconnect();
+            }
+            let flags = pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS
+                | pw::stream::StreamFlags::INACTIVE
+                | pw::stream::StreamFlags::AUTOCONNECT;
+            let format = super::format(&[
+                spa::sys::SPA_AUDIO_CHANNEL_FL,
+                spa::sys::SPA_AUDIO_CHANNEL_FR,
+            ])?;
+            let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
+            self.stream
+                .connect(spa::utils::Direction::Input, None, flags, &mut [pod])?;
+            if active {
+                self.stream.set_active(true)?;
+            }
+        }
+        graph.republish_follow();
         Ok(())
     }
 
@@ -349,12 +431,14 @@ fn open_inner(
     wake: Wake,
 ) -> Result<(Capture, CaptureRoute)> {
     let (target, output) = graph.target(route)?;
+    let is_follow = matches!(target, Target::Follow);
     let stream =
         pw::stream::StreamRc::new(core.clone(), "omamic Playback Capture", properties(route))?;
     let fault = Arc::new(AtomicBool::new(false));
     let gap = Arc::new(AtomicBool::new(false));
     let (producer, samples) = rtrb::RingBuffer::new(CAPACITY);
     let closing = Rc::new(Cell::new(false));
+    let reconnecting = Rc::new(Cell::new(false));
     let listener = listen(
         &stream,
         producer,
@@ -362,6 +446,7 @@ fn open_inner(
         gap.clone(),
         wake.clone(),
         closing.clone(),
+        reconnecting.clone(),
     )?;
     let flags = pw::stream::StreamFlags::MAP_BUFFERS
         | pw::stream::StreamFlags::RT_PROCESS
@@ -385,6 +470,8 @@ fn open_inner(
         stream,
         pending_watch: Some(pending_watch),
         closing,
+        reconnecting,
+        is_follow,
     };
     let route = CaptureRoute {
         samples,
@@ -424,6 +511,7 @@ fn listen(
     gap: Arc<AtomicBool>,
     wake: Wake,
     closing: Rc<Cell<bool>>,
+    reconnecting: Rc<Cell<bool>>,
 ) -> Result<pw::stream::StreamListener<rtrb::Producer<Captured>>> {
     let ready = Arc::new(AtomicBool::new(false));
     let accepted = ready.clone();
@@ -436,6 +524,10 @@ fn listen(
         .add_local_listener_with_user_data(producer)
         .state_changed(move |_, _, _, next| {
             debug!("capture stream state -> {next:?}");
+            if reconnecting.get() {
+                phase = CaptureStreamPhase::Initial;
+                return;
+            }
             let transition = match &next {
                 pw::stream::StreamState::Unconnected => CaptureStreamTransition::Unconnected,
                 pw::stream::StreamState::Connecting => CaptureStreamTransition::Connecting,
@@ -585,5 +677,90 @@ mod tests {
             true,
             CaptureStreamTransition::Error
         ));
+    }
+
+    fn test_state() -> State {
+        State {
+            sinks: BTreeMap::new(),
+            default_sink: None,
+            configured_default_sink: None,
+            metadata_id: None,
+            metadata: None,
+            changed: watch::channel(()).0,
+            watched: None,
+            retired: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn followed_rejects_omamic_node_to_prevent_loopback_feedback() {
+        assert!(is_omamic_node("omamic.microphone"));
+        assert!(is_omamic_node("omamic.sink"));
+        assert!(!is_omamic_node("alsa_output.pci-0000_00_1f.3"));
+
+        let mut state = test_state();
+        state.sinks.insert(
+            1,
+            Sink {
+                name: "omamic.virtual_sink".into(),
+                label: "omamic Virtual Sink".into(),
+            },
+        );
+        state.sinks.insert(
+            2,
+            Sink {
+                name: "alsa_output.speakers".into(),
+                label: "Speakers".into(),
+            },
+        );
+
+        state.default_sink = Some("omamic.virtual_sink".into());
+        assert_eq!(state.followed(), None);
+
+        state.default_sink = None;
+        state.configured_default_sink = Some("omamic.virtual_sink".into());
+        assert_eq!(state.followed(), None);
+
+        state.default_sink = Some("alsa_output.speakers".into());
+        assert_eq!(state.followed().as_deref(), Some("alsa_output.speakers"));
+    }
+
+    #[test]
+    fn remove_metadata_id_clears_metadata_for_wireplumber_restart_rebind() {
+        let mut state = test_state();
+        state.metadata_id = Some(42);
+        state.remove(7);
+        assert_eq!(state.metadata_id, Some(42));
+        state.remove(42);
+        assert_eq!(state.metadata_id, None);
+        assert!(state.metadata.is_none());
+    }
+
+    #[test]
+    fn configured_default_sink_fallback_when_default_sink_absent() {
+        let mut state = test_state();
+        state.sinks.insert(
+            1,
+            Sink {
+                name: "alsa_output.headphones".into(),
+                label: "Headphones".into(),
+            },
+        );
+        state.sinks.insert(
+            2,
+            Sink {
+                name: "alsa_output.speakers".into(),
+                label: "Speakers".into(),
+            },
+        );
+
+        state.configured_default_sink = Some("alsa_output.speakers".into());
+        assert_eq!(state.followed().as_deref(), Some("alsa_output.speakers"));
+
+        state.default_sink = Some("alsa_output.headphones".into());
+        assert_eq!(state.followed().as_deref(), Some("alsa_output.headphones"));
+
+        state.default_sink = None;
+        assert_eq!(state.followed().as_deref(), Some("alsa_output.speakers"));
     }
 }

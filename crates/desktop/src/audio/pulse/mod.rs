@@ -33,6 +33,7 @@ const MIC_SOURCE: &str = "omamic.microphone";
 #[derive(Clone)]
 pub struct CommandSender {
     queue: mpsc::Sender<CaptureCommand>,
+    power_resume: Arc<AtomicBool>,
     wake: Wake,
 }
 
@@ -41,6 +42,11 @@ impl CommandSender {
         self.queue.send(command).map_err(|error| error.0)?;
         self.wake.signal();
         Ok(())
+    }
+
+    pub fn notify_power_resume(&self) {
+        self.power_resume.store(true, Ordering::Release);
+        self.wake.signal();
     }
 }
 
@@ -581,6 +587,7 @@ fn serve_connected(
     };
     let (changed, outputs) = subscribe(server);
     let commands_wake = Wake::try_new()?;
+    let power_resume = Arc::new(AtomicBool::new(false));
     let (queue, commands) = mpsc::channel();
     let drained = commands_wake.clone();
     let _commands_event = server
@@ -613,6 +620,7 @@ fn serve_connected(
         outputs,
         commands: super::CommandSender::Pulse(CommandSender {
             queue,
+            power_resume: power_resume.clone(),
             wake: commands_wake,
         }),
         command_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -639,9 +647,12 @@ fn serve_connected(
             retired_watches: Vec::new(),
         },
         &commands,
-        &changed,
+        &PumpSignals {
+            power_resume: &power_resume,
+            changed: &changed,
+            fatal_error,
+        },
         &wake,
-        fatal_error,
     );
     backend_closed.store(true, Ordering::Release);
     drop(commands);
@@ -696,19 +707,24 @@ fn fatal_pending(fatal_error: &Mutex<Option<String>>) -> bool {
         .is_some()
 }
 
+struct PumpSignals<'a> {
+    power_resume: &'a AtomicBool,
+    changed: &'a Cell<bool>,
+    fatal_error: &'a Mutex<Option<String>>,
+}
+
 fn pump(
     server: &Server,
     microphone: &Microphone,
     capture: &mut PumpCapture,
     commands: &mpsc::Receiver<CaptureCommand>,
-    changed: &Cell<bool>,
+    signals: &PumpSignals<'_>,
     wake: &Wake,
-    fatal_error: &Mutex<Option<String>>,
 ) -> Result<()> {
     let mut active_seq = ActiveSequencer::new();
-    while !stopped() && !fatal_pending(fatal_error) {
+    while !stopped() && !fatal_pending(signals.fatal_error) {
         server.step(None)?;
-        if fatal_pending(fatal_error) {
+        if fatal_pending(signals.fatal_error) {
             break;
         }
         if !server.healthy() {
@@ -717,7 +733,10 @@ fn pump(
         if !microphone.alive() {
             return Err("PulseAudio closed the virtual microphone".into());
         }
-        if changed.replace(false)
+        if signals.power_resume.swap(false, Ordering::AcqRel) {
+            signals.changed.set(true);
+        }
+        if signals.changed.replace(false)
             && let Some(capture) = capture.current.as_mut()
         {
             let sink_res = server.default_sink();

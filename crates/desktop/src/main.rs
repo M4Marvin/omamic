@@ -16,6 +16,8 @@ mod persistence;
 mod platform;
 #[cfg(target_os = "linux")]
 mod power;
+#[cfg(target_os = "linux")]
+mod sd_notify;
 mod server;
 mod ui_state;
 mod update_check;

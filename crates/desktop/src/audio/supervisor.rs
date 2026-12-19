@@ -200,10 +200,8 @@ impl SingleOwnerRouteState {
     }
 }
 
-#[cfg(test)]
 pub const POWER_RESUME_SETTLE: Duration = Duration::from_millis(1_500);
 
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum SupervisorState {
     Stopped,
@@ -222,7 +220,6 @@ pub enum SupervisorState {
     },
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorEvent {
     Start,
@@ -248,7 +245,6 @@ pub enum SupervisorEvent {
     Stop,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorAction {
     None,
@@ -260,7 +256,6 @@ pub enum SupervisorAction {
     Shutdown,
 }
 
-#[cfg(test)]
 pub struct AudioSupervisor {
     state: SupervisorState,
     generation: u64,
@@ -269,14 +264,12 @@ pub struct AudioSupervisor {
     suspended: bool,
 }
 
-#[cfg(test)]
 impl Default for AudioSupervisor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(test)]
 impl AudioSupervisor {
     pub fn new() -> Self {
         Self {

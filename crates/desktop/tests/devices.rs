@@ -83,3 +83,31 @@ fn forgetting_every_saved_phone_without_the_daemon_leaves_none() {
     assert!(String::from_utf8_lossy(&forget.stdout).contains("Forgot 2 phones"));
     assert!(saved.devices().contains("No phones are paired"));
 }
+
+#[test]
+fn offline_status_json_and_human_report_offline_state() {
+    let saved = Saved::with("status-offline", &[]);
+    let json_out = saved.omamic(&["status", "--json"]);
+    assert!(json_out.status.success(), "{json_out:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid status JSON");
+    assert_eq!(parsed["v"], 1);
+    assert_eq!(parsed["running"], false);
+    assert_eq!(parsed["state"], "offline");
+
+    let watch_out = saved.omamic(&["status", "--json", "--watch"]);
+    assert!(watch_out.status.success(), "{watch_out:?}");
+    let watch_line = String::from_utf8(watch_out.stdout).expect("utf8 watch output");
+    let watch_parsed: serde_json::Value =
+        serde_json::from_str(watch_line.trim()).expect("valid watch offline JSON");
+    assert_eq!(watch_parsed["running"], false);
+    assert_eq!(watch_parsed["state"], "offline");
+
+    let human_out = saved.omamic(&["status"]);
+    assert!(human_out.status.success(), "{human_out:?}");
+    assert!(String::from_utf8_lossy(&human_out.stdout).contains("offline"));
+
+    let stop_out = saved.omamic(&["stop"]);
+    assert!(stop_out.status.success(), "{stop_out:?}");
+    assert!(String::from_utf8_lossy(&stop_out.stdout).contains("not running"));
+}

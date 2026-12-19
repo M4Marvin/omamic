@@ -3,6 +3,9 @@ use crate::coordinator::CoordinatorInput;
 use crate::log::warning;
 use crate::server::{CaptureRoute, Demand};
 use crate::ui_state::UiState;
+use omamic_core::media::clock_skew::{
+    ClockSkewConfig, ClockSkewController, FractionalResampler, SoftCrossfade,
+};
 use omamic_core::media::codec::Encoder;
 use omamic_core::media::receiver::{CHUNK, Receiver};
 use omamic_core::pcm::{self, PcmProducer};
@@ -232,6 +235,151 @@ impl MicBlock {
     }
 }
 
+const CAPTURE_SAMPLE_RATE: u32 = 48_000;
+const CAPTURE_TARGET_FILL_FRAMES: f64 = 960.0;
+const CAPTURE_STALL_THRESHOLD: Duration = Duration::from_millis(120);
+const SKEW_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+
+struct CapturePullOutcome {
+    produced_frames: usize,
+    gap: bool,
+    stalled: bool,
+    dropped: u64,
+    first_frame_after_gap: Option<[f32; 2]>,
+    publish_ppm: Option<f64>,
+}
+
+struct CaptureClockSkew {
+    controller: ClockSkewController,
+    resampler: FractionalResampler<2>,
+    crossfade: SoftCrossfade,
+    pending_fade_in: bool,
+    last_observe_at: Option<Instant>,
+    last_publish_at: Option<Instant>,
+}
+
+impl CaptureClockSkew {
+    fn new() -> Self {
+        let target_fill_frames = CAPTURE_TARGET_FILL_FRAMES.min(crate::audio::CAPACITY as f64);
+        let config = ClockSkewConfig {
+            sample_rate: CAPTURE_SAMPLE_RATE,
+            target_fill_frames,
+            ..ClockSkewConfig::default()
+        };
+        Self {
+            controller: ClockSkewController::new(config),
+            resampler: FractionalResampler::<2>::new(),
+            crossfade: SoftCrossfade::for_sample_rate(CAPTURE_SAMPLE_RATE),
+            pending_fade_in: false,
+            last_observe_at: None,
+            last_publish_at: None,
+        }
+    }
+
+    fn reset(&mut self, fade_in: bool) {
+        self.controller.reset();
+        self.resampler.reset();
+        self.pending_fade_in = fade_in;
+        self.last_observe_at = None;
+    }
+
+    fn observe_and_pull(
+        &mut self,
+        capture: &mut CaptureRoute,
+        out: &mut [[f32; 2]],
+        now: Instant,
+    ) -> CapturePullOutcome {
+        let stale = capture
+            .samples
+            .peek()
+            .is_ok_and(|frame| now.saturating_duration_since(frame.at) > CAPTURE_STALL_THRESHOLD);
+        if stale {
+            let mut dropped = 0u64;
+            while capture.samples.pop().is_ok() {
+                dropped += 1;
+            }
+            self.reset(true);
+            let publish_ppm = self.take_due_ppm(now);
+            return CapturePullOutcome {
+                produced_frames: 0,
+                gap: false,
+                stalled: true,
+                dropped,
+                first_frame_after_gap: None,
+                publish_ppm,
+            };
+        }
+
+        let fill = capture.samples.slots().min(crate::audio::CAPACITY) as f64;
+        let ratio = match self.last_observe_at.replace(now) {
+            Some(prev) => {
+                let dt_secs = now.saturating_duration_since(prev).as_secs_f64();
+                self.controller.observe(fill, dt_secs)
+            }
+            None => self.controller.ratio(),
+        };
+
+        let mut gap = false;
+        let mut first_frame_after_gap = None;
+        let produced_frames = self.resampler.resample_into(
+            || match capture.samples.pop() {
+                Ok(frame) => {
+                    if frame.gap.swap(false, Ordering::AcqRel) {
+                        gap = true;
+                        first_frame_after_gap = Some(frame.samples);
+                        None
+                    } else {
+                        Some(frame.samples)
+                    }
+                }
+                Err(_) => None,
+            },
+            ratio,
+            out,
+        );
+
+        if gap {
+            self.reset(true);
+            if let Some(first) = first_frame_after_gap {
+                self.resampler.push_input(first);
+            }
+        }
+
+        let publish_ppm = self.take_due_ppm(now);
+        CapturePullOutcome {
+            produced_frames,
+            gap,
+            stalled: false,
+            dropped: 0,
+            first_frame_after_gap,
+            publish_ppm,
+        }
+    }
+
+    fn take_due_ppm(&mut self, now: Instant) -> Option<f64> {
+        let due = self
+            .last_publish_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= SKEW_PUBLISH_INTERVAL);
+        if due {
+            self.last_publish_at = Some(now);
+            Some(self.controller.ppm())
+        } else {
+            None
+        }
+    }
+
+    fn apply_fade_out(&self, frames: &mut [[f32; 2]]) {
+        self.crossfade.fade_out_stereo(frames);
+    }
+
+    fn apply_pending_fade_in(&mut self, frames: &mut [[f32; 2]]) {
+        if self.pending_fade_in {
+            self.crossfade.fade_in_stereo(frames);
+            self.pending_fade_in = false;
+        }
+    }
+}
+
 struct Pump {
     conn: quinn::Connection,
     mic: Option<PcmProducer>,
@@ -251,6 +399,7 @@ struct Pump {
     encoder: Option<Encoder>,
     playback_gen: u64,
     capture: Option<CaptureRoute>,
+    capture_skew: CaptureClockSkew,
     sender: MediaSender,
     packet: [u8; MAX_DATAGRAM],
     mic_block: MicBlock,
@@ -277,6 +426,8 @@ impl Drop for Pump {
             }
         }
         if self.armed {
+            self.ui.set_mic_live(false);
+            self.ui.set_pc_listening(false);
             self.reset.store(true, Ordering::Release);
             retire_worker_blocking(self.voice.take());
             if let Some(rig) = self.take_rig()
@@ -328,6 +479,7 @@ impl Pump {
             encoder: None,
             playback_gen: 0,
             capture,
+            capture_skew: CaptureClockSkew::new(),
             sender: MediaSender::default(),
             packet: [0; MAX_DATAGRAM],
             mic_block: MicBlock::default(),
@@ -369,6 +521,7 @@ impl Pump {
         self.receiver = None;
         self.mic_block.clear();
         self.last_demand_at = None;
+        self.ui.set_mic_live(false);
         self.sync_voice_runtime();
     }
 
@@ -395,6 +548,9 @@ impl Pump {
                             self.encoder = None;
                             self.mic_block.clear();
                             self.captured_frames = 0;
+                            self.capture_skew.reset(false);
+                            self.ui.set_mic_live(false);
+                            self.ui.set_pc_listening(false);
                             retire_worker_blocking(self.voice.take());
                             self.voice_op = None;
                             self.reset.store(true, Ordering::Release);
@@ -508,6 +664,7 @@ impl Pump {
                 }
                 self.mic_block.clear();
                 self.last_demand_at = None;
+                self.ui.set_mic_live(false);
                 self.reset.store(true, Ordering::Release);
                 self.sync_voice_runtime();
             }
@@ -545,6 +702,8 @@ impl Pump {
                         }
                         self.playback_gen = r#gen;
                         self.captured_frames = 0;
+                        self.capture_skew.reset(false);
+                        self.ui.set_pc_listening(self.capture.is_some());
                         if let Some(old) = self.encoder.replace(new_enc) {
                             drop_off_thread(old);
                         }
@@ -571,6 +730,8 @@ impl Pump {
                     drop_off_thread(old);
                 }
                 self.captured_frames = 0;
+                self.capture_skew.reset(false);
+                self.ui.set_pc_listening(false);
             }
             MediaPumpCmd::InstallVoiceWorker { op, worker } => {
                 if let Some(current) = self.voice_op
@@ -621,6 +782,9 @@ impl Pump {
             MediaPumpCmd::SetCaptureRoute(route) => {
                 self.capture = route;
                 self.captured_frames = 0;
+                self.capture_skew.reset(true);
+                self.ui
+                    .set_pc_listening(self.encoder.is_some() && self.capture.is_some());
             }
             MediaPumpCmd::Shutdown { .. } => unreachable!("handled in run"),
         }
@@ -630,7 +794,9 @@ impl Pump {
         warning!("capture route faulted; notifying the coordinator");
         self.capture = None;
         self.captured_frames = 0;
+        self.capture_skew.reset(false);
         self.encoder = None;
+        self.ui.set_pc_listening(false);
         self.fault(PumpFault::CaptureFault);
     }
 
@@ -642,10 +808,12 @@ impl Pump {
             .last_demand_at
             .is_none_or(|at| at.elapsed() > Duration::from_millis(150))
         {
+            self.ui.record_drop(1);
             return;
         }
         let generation = receiver.generation();
         if let Err(error) = receiver.push(packet, self.origin.elapsed().as_secs_f64()) {
+            self.ui.record_drop(1);
             warning!("playback receiver push failed: {error}");
         }
         if receiver.generation() != generation {
@@ -689,6 +857,7 @@ impl Pump {
                 self.sync_voice_runtime();
             }
             if stale {
+                self.ui.record_drop(1);
                 self.reset.store(true, Ordering::Release);
                 continue;
             }
@@ -706,13 +875,17 @@ impl Pump {
         let ui = self.ui.clone();
         match &mut self.receiver {
             Some(receiver) => receiver.set_render_quantum(frames.max(lookahead)),
-            None => return,
+            None => {
+                ui.set_mic_live(false);
+                return;
+            }
         }
         let mut remaining = frames.min(pcm::CAPACITY);
         let mut pushed_any = false;
         while remaining > 0 {
             if self.mic_block.offset == self.mic_block.len {
                 let Some(receiver) = &mut self.receiver else {
+                    ui.set_mic_live(false);
                     return;
                 };
                 let generation = receiver.generation();
@@ -725,6 +898,7 @@ impl Pump {
                     if let Err(error) = receiver.render(now, chunk) {
                         chunk.fill(0.0);
                         receiver.clear();
+                        ui.record_underrun(1);
                         let at = Instant::now();
                         let due = self
                             .last_render_log
@@ -753,6 +927,7 @@ impl Pump {
                 self.sync_voice_runtime();
                 if let Err(error) = processed {
                     warning!("voice processing failed; dropping mic audio ({error})");
+                    ui.record_drop(1);
                     self.mic_block.clear();
                     return;
                 }
@@ -764,14 +939,18 @@ impl Pump {
                 self.reset.store(true, Ordering::Release);
             }
             self.last_muted = muted;
+            let free = self
+                .mic
+                .as_ref()
+                .expect("rig mic present while pump runs")
+                .free_samples();
+            if free == 0 {
+                ui.record_overrun(1);
+                break;
+            }
             let take = remaining
                 .min(self.mic_block.len - self.mic_block.offset)
-                .min(
-                    self.mic
-                        .as_ref()
-                        .expect("rig mic present while pump runs")
-                        .free_samples(),
-                );
+                .min(free);
             if take == 0 {
                 break;
             }
@@ -788,8 +967,11 @@ impl Pump {
             self.mic_block.offset += take;
             remaining -= take;
         }
-        if pushed_any && let Some(wake) = &self.wake {
-            wake.signal();
+        if pushed_any {
+            ui.set_mic_live(!ui.is_muted());
+            if let Some(wake) = &self.wake {
+                wake.signal();
+            }
         }
     }
 
@@ -802,36 +984,78 @@ impl Pump {
             self.capture_faulted();
             return;
         }
-        let mut popped = 0usize;
-        while let Some(frame) = self
-            .capture
-            .as_mut()
-            .and_then(|capture| capture.samples.pop().ok())
-        {
-            if frame.gap.swap(false, Ordering::AcqRel) {
-                self.captured_frames = 0;
-            }
-            if popped == 0 && frame.at.elapsed() > Duration::from_millis(40) {
-                if let Some(capture) = &mut self.capture {
-                    while capture.samples.pop().is_ok() {}
+        if self.encoder.is_none() || self.capture.is_none() {
+            self.ui.set_pc_listening(false);
+            if let Some(capture) = &mut self.capture {
+                let mut saw_gap = false;
+                while let Ok(frame) = capture.samples.pop() {
+                    if frame.gap.swap(false, Ordering::AcqRel) {
+                        saw_gap = true;
+                    }
                 }
-                self.captured_frames = 0;
-                break;
-            }
-            popped += 1;
-            let Some(encoder) = &mut self.encoder else {
-                continue;
-            };
-            let at = self.captured_frames * 2;
-            self.captured[at..at + 2].copy_from_slice(&frame.samples);
-            self.captured_frames += 1;
-            if self.captured_frames < FRAME {
-                continue;
+                if saw_gap {
+                    self.capture_skew.reset(true);
+                }
             }
             self.captured_frames = 0;
+            return;
+        }
+        self.ui.set_pc_listening(true);
+
+        loop {
+            let now = Instant::now();
+            let outcome = {
+                let Some(capture) = &mut self.capture else {
+                    break;
+                };
+                let target = &mut self.captured[self.captured_frames * 2..]
+                    .as_chunks_mut::<2>()
+                    .0;
+                self.capture_skew.observe_and_pull(capture, target, now)
+            };
+            if let Some(ppm) = outcome.publish_ppm {
+                self.ui.set_skew_ppm(ppm);
+            }
+            if outcome.stalled {
+                if self.captured_frames > 0 {
+                    let stereo = &mut self.captured[..self.captured_frames * 2]
+                        .as_chunks_mut::<2>()
+                        .0;
+                    self.capture_skew.apply_fade_out(stereo);
+                }
+                self.captured_frames = 0;
+                self.ui.record_overrun(1);
+                if outcome.dropped > 0 {
+                    self.ui.record_drop(outcome.dropped);
+                }
+                break;
+            }
+            self.captured_frames += outcome.produced_frames;
+            if outcome.gap {
+                self.ui.record_underrun(1);
+                let _ = outcome.first_frame_after_gap;
+                if self.captured_frames > 0 {
+                    let valid = self.captured_frames;
+                    let stereo = &mut self.captured[..valid * 2].as_chunks_mut::<2>().0;
+                    self.capture_skew.apply_fade_out(stereo);
+                    self.captured[valid * 2..].fill(0.0);
+                    self.captured_frames = FRAME;
+                } else {
+                    continue;
+                }
+            } else if self.captured_frames < FRAME {
+                break;
+            }
+            let stereo = self.captured.as_chunks_mut::<2>().0;
+            self.capture_skew.apply_pending_fade_in(stereo);
+            self.captured_frames = 0;
+            let Some(encoder) = &mut self.encoder else {
+                break;
+            };
             let limit = self.conn.max_datagram_size().unwrap_or(0);
             if !encoder.fits(limit) {
                 self.sender.note_oversized();
+                self.ui.record_drop(1);
                 if let Err(error) = encoder.adapt(false, Instant::now()) {
                     warning!("encoder adapt failed: {error}");
                 }
@@ -841,12 +1065,14 @@ impl Pump {
                 Ok(size) => size,
                 Err("codec frame/limit") => {
                     self.sender.note_oversized();
+                    self.ui.record_drop(1);
                     if let Err(error) = encoder.adapt(false, Instant::now()) {
                         warning!("encoder adapt failed: {error}");
                     }
                     continue;
                 }
                 Err(error) => {
+                    self.ui.record_drop(1);
                     warning!("playback encode failed: {error}");
                     continue;
                 }
@@ -857,7 +1083,10 @@ impl Pump {
                         warning!("encoder adapt failed: {error}");
                     }
                 }
-                Err(error) => warning!("playback datagram send failed: {error}"),
+                Err(error) => {
+                    self.ui.record_drop(1);
+                    warning!("playback datagram send failed: {error}");
+                }
             }
         }
     }
@@ -1671,5 +1900,151 @@ mod tests {
             }
             _ => panic!("expected VoiceRuntimeChanged Active op2"),
         }
+    }
+
+    #[test]
+    fn capture_clock_skew_adapts_without_purging_moderate_latency() {
+        let (mut producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (_resolved_tx, resolved) = watch::channel(Some("out".to_string()));
+        let mut capture = CaptureRoute {
+            samples,
+            fault: Arc::new(TestAtomicBool::new(false)),
+            resolved,
+        };
+        let mut skew = CaptureClockSkew::new();
+        let base = Instant::now();
+        let old_but_not_stalled = base - Duration::from_millis(60);
+        let gap = Arc::new(TestAtomicBool::new(false));
+        for i in 0..1_200 {
+            let s = (i as f32 * 0.01).sin();
+            producer
+                .push(crate::audio::Captured::new(
+                    [s, -s],
+                    old_but_not_stalled,
+                    gap.clone(),
+                ))
+                .expect("push frame");
+        }
+
+        let mut out = [[0.0f32; 2]; FRAME];
+        let first = skew.observe_and_pull(&mut capture, &mut out, base);
+        assert!(!first.stalled, "60ms must not purge capture ring");
+        assert!(!first.gap);
+        assert_eq!(first.produced_frames, FRAME);
+        assert!(first.publish_ppm.is_some());
+
+        // Refill above target so the PI controller slews positively (> 0 ppm).
+        while !producer.is_full() {
+            let _ = producer.push(crate::audio::Captured::new(
+                [0.25, -0.25],
+                base,
+                gap.clone(),
+            ));
+        }
+        let mut second_ppm = None;
+        for step in 1..=30 {
+            while producer.slots() < 1_800 && !producer.is_full() {
+                let _ = producer.push(crate::audio::Captured::new(
+                    [0.25, -0.25],
+                    base + Duration::from_millis(step * 10),
+                    gap.clone(),
+                ));
+            }
+            let outcome = skew.observe_and_pull(
+                &mut capture,
+                &mut out,
+                base + Duration::from_millis(step * 10),
+            );
+            assert!(!outcome.stalled);
+            if let Some(ppm) = outcome.publish_ppm {
+                second_ppm = Some(ppm);
+            }
+        }
+        assert!(
+            skew.controller.ppm() > 0.0,
+            "excess fill should drive positive skew ppm, got {}",
+            skew.controller.ppm()
+        );
+        assert!(
+            second_ppm.is_some(),
+            "ppm should republish after 250ms interval"
+        );
+    }
+
+    #[test]
+    fn capture_clock_skew_handles_stall_and_gap_with_soft_crossfade() {
+        let (mut producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (_resolved_tx, resolved) = watch::channel(Some("out".to_string()));
+        let mut capture = CaptureRoute {
+            samples,
+            fault: Arc::new(TestAtomicBool::new(false)),
+            resolved,
+        };
+        let mut skew = CaptureClockSkew::new();
+        let now = Instant::now();
+        let stalled_at = now - Duration::from_millis(150);
+        let gap_flag = Arc::new(TestAtomicBool::new(false));
+        for _ in 0..10 {
+            producer
+                .push(crate::audio::Captured::new(
+                    [0.5, -0.5],
+                    stalled_at,
+                    gap_flag.clone(),
+                ))
+                .expect("push stalled");
+        }
+        let stalled = skew.observe_and_pull(&mut capture, &mut [[0.0f32; 2]; FRAME], now);
+        assert!(stalled.stalled);
+        assert_eq!(stalled.dropped, 10);
+        assert!(skew.pending_fade_in);
+
+        // Fresh frames with a gap marker mid-stream: fade out pre-gap and fade in post-gap.
+        let clean_gap = Arc::new(TestAtomicBool::new(false));
+        let marked_gap = Arc::new(TestAtomicBool::new(true));
+        for _ in 0..250 {
+            producer
+                .push(crate::audio::Captured::new(
+                    [1.0, -1.0],
+                    now,
+                    clean_gap.clone(),
+                ))
+                .expect("push pre-gap");
+        }
+        producer
+            .push(crate::audio::Captured::new([0.8, -0.8], now, marked_gap))
+            .expect("push gap frame");
+        for _ in 0..FRAME {
+            producer
+                .push(crate::audio::Captured::new(
+                    [0.8, -0.8],
+                    now,
+                    clean_gap.clone(),
+                ))
+                .expect("push post-gap");
+        }
+
+        let mut pre_buf = [[0.0f32; 2]; FRAME];
+        let outcome =
+            skew.observe_and_pull(&mut capture, &mut pre_buf, now + Duration::from_millis(10));
+        assert!(outcome.gap);
+        assert!(!outcome.stalled);
+        assert!(outcome.produced_frames > 0);
+        assert!(skew.pending_fade_in);
+
+        skew.apply_fade_out(&mut pre_buf[..outcome.produced_frames]);
+        assert_eq!(pre_buf[outcome.produced_frames - 1], [0.0, 0.0]);
+
+        let mut post_buf = [[0.0f32; 2]; FRAME];
+        let next =
+            skew.observe_and_pull(&mut capture, &mut post_buf, now + Duration::from_millis(20));
+        assert!(!next.gap);
+        assert_eq!(next.produced_frames, FRAME);
+        skew.apply_pending_fade_in(&mut post_buf);
+        assert_eq!(
+            post_buf[0],
+            [0.0, 0.0],
+            "post-gap audio must fade in from 0"
+        );
+        assert!(!skew.pending_fade_in);
     }
 }

@@ -49,6 +49,14 @@ fn log_desktop_event(event: &DesktopEvent) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairSnapshot {
+    pub uri: Option<String>,
+    pub endpoint: Option<String>,
+    pub verification_code: Option<String>,
+    pub connected_phone: Option<String>,
+}
+
 pub enum CoordinatorInput {
     Desktop(DesktopEvent),
     NewConnection {
@@ -62,6 +70,8 @@ pub enum CoordinatorInput {
     ForgetAll {
         reply: oneshot::Sender<Result<Vec<String>, String>>,
     },
+    PairStart(oneshot::Sender<PairSnapshot>),
+    PairStop,
     OutputsChanged {
         endpoints: EndpointList,
         resolved: Option<EndpointText>,
@@ -208,6 +218,19 @@ impl CoordinatorHandle {
             .map_err(|_| "coordinator dropped the reply".to_string())?
     }
 
+    pub async fn pair_start(&self) -> Result<PairSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.input_tx
+            .send(CoordinatorInput::PairStart(reply))
+            .map_err(|_| "coordinator is gone".to_string())?;
+        rx.await
+            .map_err(|_| "coordinator dropped the reply".to_string())
+    }
+
+    pub fn pair_stop(&self) -> bool {
+        self.input_tx.send(CoordinatorInput::PairStop).is_ok()
+    }
+
     pub fn on_outputs_changed(
         &self,
         endpoints: EndpointList,
@@ -286,6 +309,7 @@ pub fn spawn_with_shutdown(
             workers: BTreeSet::new(),
             desktop_fingerprint,
             desktop_name,
+            active_verification_code: None,
             origin: tokio::time::Instant::now(),
             shutting_down,
         },
@@ -331,6 +355,7 @@ struct State {
     synced_names: BTreeMap<ConnId, String>,
     active_session: Option<OpId>,
     workers: BTreeSet<OpId>,
+    active_verification_code: Option<String>,
     origin: tokio::time::Instant,
     shutting_down: Arc<AtomicBool>,
 }
@@ -436,6 +461,7 @@ impl State {
                     name,
                     replaces,
                 } => {
+                    self.active_verification_code = Some(code.clone());
                     let replaces = replaces.and_then(|fingerprint| {
                         self.core
                             .trust()
@@ -464,6 +490,7 @@ impl State {
                     );
                 }
                 DesktopEffect::CancelHumanApproval { op } => {
+                    self.active_verification_code = None;
                     self.runtime.cancel_human_approval(op);
                 }
                 DesktopEffect::PersistTrust { op, trust } => {
@@ -564,48 +591,74 @@ impl State {
         }
     }
 
+    fn activate_qr(&mut self) -> PairSnapshot {
+        self.active_verification_code = None;
+        let mut bytes = [0u8; 16];
+        if let Err(error) = getrandom::fill(&mut bytes) {
+            warning!("QR token generation failed: {error}");
+            return PairSnapshot {
+                uri: self.ui.pairing_uri(),
+                endpoint: self.ui.pairing_endpoint(),
+                verification_code: None,
+                connected_phone: self.ui.connected_phone(),
+            };
+        }
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let Some(pair_token) = PairToken::new(token) else {
+            warning!("generated QR token was rejected");
+            return PairSnapshot {
+                uri: self.ui.pairing_uri(),
+                endpoint: self.ui.pairing_endpoint(),
+                verification_code: None,
+                connected_phone: self.ui.connected_phone(),
+            };
+        };
+        let expires_at = MonoMs(self.now().0.saturating_add(QR_TTL_MS));
+        self.step(DesktopEvent::ActivateQr {
+            token: pair_token,
+            expires_at,
+        });
+        let endpoint = self.ui.pairing_endpoint();
+        let uri = endpoint
+            .as_deref()
+            .and_then(|e| e.parse::<std::net::SocketAddr>().ok())
+            .and_then(|addr| match addr {
+                std::net::SocketAddr::V4(v4) => omamic_state::pairing_uri::PairingUri::new(
+                    *v4.ip(),
+                    v4.port(),
+                    self.desktop_fingerprint,
+                    self.desktop_name.clone(),
+                    Some(omamic_state::pairing_uri::PairingToken::from_bytes(bytes)),
+                ),
+                std::net::SocketAddr::V6(_) => None,
+            })
+            .map(|uri| uri.format());
+        self.ui.set_pairing_info(uri.clone(), endpoint.clone());
+        self.ui.notify_ui();
+        self.runtime.refresh_discovery(self.ui.pairing_uri());
+        PairSnapshot {
+            uri,
+            endpoint,
+            verification_code: self.active_verification_code.clone(),
+            connected_phone: self.ui.connected_phone(),
+        }
+    }
+
+    fn deactivate_qr(&mut self) {
+        self.active_verification_code = None;
+        self.step(DesktopEvent::DeactivateQr);
+        let endpoint = self.ui.pairing_endpoint();
+        self.ui.set_pairing_info(None, endpoint);
+        self.runtime.refresh_discovery(self.ui.pairing_uri());
+    }
+
     fn handle_ui(&mut self, command: UiCommand) {
         match command {
             UiCommand::ActivateQr => {
-                let mut bytes = [0u8; 16];
-                if let Err(error) = getrandom::fill(&mut bytes) {
-                    warning!("QR token generation failed: {error}");
-                    return;
-                }
-                let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                let Some(pair_token) = PairToken::new(token) else {
-                    warning!("generated QR token was rejected");
-                    return;
-                };
-                let expires_at = MonoMs(self.now().0.saturating_add(QR_TTL_MS));
-                self.step(DesktopEvent::ActivateQr {
-                    token: pair_token,
-                    expires_at,
-                });
-                let endpoint = self.ui.pairing_endpoint();
-                let uri = endpoint
-                    .as_deref()
-                    .and_then(|e| e.parse::<std::net::SocketAddr>().ok())
-                    .and_then(|addr| match addr {
-                        std::net::SocketAddr::V4(v4) => omamic_state::pairing_uri::PairingUri::new(
-                            *v4.ip(),
-                            v4.port(),
-                            self.desktop_fingerprint,
-                            self.desktop_name.clone(),
-                            Some(omamic_state::pairing_uri::PairingToken::from_bytes(bytes)),
-                        ),
-                        std::net::SocketAddr::V6(_) => None,
-                    })
-                    .map(|uri| uri.format());
-                self.ui.set_pairing_info(uri, endpoint);
-                self.ui.notify_ui();
-                self.runtime.refresh_discovery(self.ui.pairing_uri());
+                let _ = self.activate_qr();
             }
             UiCommand::DeactivateQr => {
-                self.step(DesktopEvent::DeactivateQr);
-                let endpoint = self.ui.pairing_endpoint();
-                self.ui.set_pairing_info(None, endpoint);
-                self.runtime.refresh_discovery(self.ui.pairing_uri());
+                self.deactivate_qr();
             }
             UiCommand::ToggleMute => {
                 self.step(DesktopEvent::ToggleMute);
@@ -716,6 +769,13 @@ impl State {
                     .collect();
                 self.step(DesktopEvent::ForgetAllPhones);
                 let _ = reply.send(Ok(names));
+            }
+            CoordinatorInput::PairStart(reply) => {
+                let snapshot = self.activate_qr();
+                let _ = reply.send(snapshot);
+            }
+            CoordinatorInput::PairStop => {
+                self.deactivate_qr();
             }
             CoordinatorInput::OutputsChanged {
                 endpoints,
@@ -2142,6 +2202,7 @@ mod tests {
             synced_names: BTreeMap::new(),
             active_session: None,
             workers: BTreeSet::new(),
+            active_verification_code: None,
             origin: tokio::time::Instant::now(),
             shutting_down: Arc::new(AtomicBool::new(false)),
         }

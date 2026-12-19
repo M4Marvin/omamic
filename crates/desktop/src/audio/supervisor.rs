@@ -200,6 +200,256 @@ impl SingleOwnerRouteState {
     }
 }
 
+#[cfg(test)]
+pub const POWER_RESUME_SETTLE: Duration = Duration::from_millis(1_500);
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum SupervisorState {
+    Stopped,
+    Starting,
+    Running {
+        endpoint_id: Option<String>,
+        generation: u64,
+    },
+    Rebinding {
+        reason: String,
+        attempt: u32,
+    },
+    Faulted {
+        code: String,
+        remediation: String,
+    },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorEvent {
+    Start,
+    Running {
+        endpoint_id: Option<String>,
+    },
+    DefaultDeviceChanged {
+        endpoint_id: Option<String>,
+    },
+    AudioServerRestart {
+        reason: String,
+    },
+    PowerSuspend,
+    PowerResume,
+    DeviceUnplugged {
+        endpoint_id: String,
+        fallback_available: bool,
+    },
+    Fault {
+        code: String,
+        remediation: String,
+    },
+    Stop,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorAction {
+    None,
+    StartBackend,
+    RebindAfter { delay: Duration, attempt: u32 },
+    PauseForSuspend,
+    ResumeAfterSettle { settle: Duration },
+    EmitFault { code: String, remediation: String },
+    Shutdown,
+}
+
+#[cfg(test)]
+pub struct AudioSupervisor {
+    state: SupervisorState,
+    generation: u64,
+    attempt: u32,
+    backoff: Backoff,
+    suspended: bool,
+}
+
+#[cfg(test)]
+impl Default for AudioSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+impl AudioSupervisor {
+    pub fn new() -> Self {
+        Self {
+            state: SupervisorState::Stopped,
+            generation: 0,
+            attempt: 0,
+            backoff: Backoff::default(),
+            suspended: false,
+        }
+    }
+
+    pub fn state(&self) -> &SupervisorState {
+        &self.state
+    }
+
+    pub fn state_label(&self) -> &'static str {
+        match &self.state {
+            SupervisorState::Stopped => "stopped",
+            SupervisorState::Starting => "starting",
+            SupervisorState::Running { .. } => "running",
+            SupervisorState::Rebinding { .. } => "rebinding",
+            SupervisorState::Faulted { .. } => "faulted",
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn begin_rebind(&mut self, reason: String) -> SupervisorAction {
+        self.attempt = self.attempt.saturating_add(1);
+        let attempt = self.attempt;
+        let delay = self.backoff.next();
+        self.state = SupervisorState::Rebinding { reason, attempt };
+        SupervisorAction::RebindAfter { delay, attempt }
+    }
+
+    pub fn transition(&mut self, event: SupervisorEvent) -> SupervisorAction {
+        match event {
+            SupervisorEvent::Stop => {
+                if matches!(self.state, SupervisorState::Stopped) {
+                    self.suspended = false;
+                    return SupervisorAction::None;
+                }
+                self.suspended = false;
+                self.attempt = 0;
+                self.backoff.reset();
+                self.state = SupervisorState::Stopped;
+                SupervisorAction::Shutdown
+            }
+            SupervisorEvent::Start => match &self.state {
+                SupervisorState::Stopped | SupervisorState::Faulted { .. } => {
+                    self.suspended = false;
+                    self.attempt = 0;
+                    self.backoff.reset();
+                    self.state = SupervisorState::Starting;
+                    SupervisorAction::StartBackend
+                }
+                SupervisorState::Starting
+                | SupervisorState::Running { .. }
+                | SupervisorState::Rebinding { .. } => SupervisorAction::None,
+            },
+            SupervisorEvent::Running { endpoint_id } => match &self.state {
+                SupervisorState::Stopped | SupervisorState::Faulted { .. } => {
+                    SupervisorAction::None
+                }
+                SupervisorState::Starting
+                | SupervisorState::Running { .. }
+                | SupervisorState::Rebinding { .. } => {
+                    if self.suspended {
+                        return SupervisorAction::None;
+                    }
+                    self.generation = self.generation.saturating_add(1);
+                    self.attempt = 0;
+                    self.backoff.reset();
+                    self.state = SupervisorState::Running {
+                        endpoint_id,
+                        generation: self.generation,
+                    };
+                    SupervisorAction::None
+                }
+            },
+            SupervisorEvent::DefaultDeviceChanged { endpoint_id } => {
+                if self.suspended {
+                    return SupervisorAction::None;
+                }
+                match &self.state {
+                    SupervisorState::Stopped | SupervisorState::Faulted { .. } => {
+                        SupervisorAction::None
+                    }
+                    SupervisorState::Running {
+                        endpoint_id: current,
+                        ..
+                    } if current == &endpoint_id => SupervisorAction::None,
+                    SupervisorState::Starting
+                    | SupervisorState::Running { .. }
+                    | SupervisorState::Rebinding { .. } => {
+                        self.begin_rebind("default_device_changed".to_string())
+                    }
+                }
+            }
+            SupervisorEvent::AudioServerRestart { reason } => {
+                if self.suspended || matches!(self.state, SupervisorState::Stopped) {
+                    return SupervisorAction::None;
+                }
+                self.begin_rebind(reason)
+            }
+            SupervisorEvent::PowerSuspend => {
+                if matches!(self.state, SupervisorState::Stopped) || self.suspended {
+                    return SupervisorAction::None;
+                }
+                self.suspended = true;
+                self.attempt = 0;
+                self.backoff.reset();
+                self.state = SupervisorState::Rebinding {
+                    reason: "power_suspend".to_string(),
+                    attempt: 0,
+                };
+                SupervisorAction::PauseForSuspend
+            }
+            SupervisorEvent::PowerResume => {
+                if !self.suspended {
+                    return SupervisorAction::None;
+                }
+                self.suspended = false;
+                self.attempt = 0;
+                self.backoff.reset();
+                self.state = SupervisorState::Rebinding {
+                    reason: "power_resume".to_string(),
+                    attempt: 0,
+                };
+                SupervisorAction::ResumeAfterSettle {
+                    settle: POWER_RESUME_SETTLE,
+                }
+            }
+            SupervisorEvent::DeviceUnplugged {
+                endpoint_id,
+                fallback_available,
+            } => {
+                if matches!(self.state, SupervisorState::Stopped) {
+                    return SupervisorAction::None;
+                }
+                if fallback_available && !self.suspended {
+                    self.begin_rebind(format!("device_unplugged:{endpoint_id}"))
+                } else {
+                    let code = "device_unplugged".to_string();
+                    let remediation = format!(
+                        "Reconnect audio device {endpoint_id} or select another output device."
+                    );
+                    self.suspended = false;
+                    self.attempt = 0;
+                    self.backoff.reset();
+                    self.state = SupervisorState::Faulted {
+                        code: code.clone(),
+                        remediation: remediation.clone(),
+                    };
+                    SupervisorAction::EmitFault { code, remediation }
+                }
+            }
+            SupervisorEvent::Fault { code, remediation } => {
+                self.suspended = false;
+                self.attempt = 0;
+                self.backoff.reset();
+                self.state = SupervisorState::Faulted {
+                    code: code.clone(),
+                    remediation: remediation.clone(),
+                };
+                SupervisorAction::EmitFault { code, remediation }
+            }
+        }
+    }
+}
+
 pub fn run(backend: &mut impl AudioBackend) -> Result<(), BoxError> {
     run_with_clock(backend, Instant::now)
 }
@@ -519,5 +769,248 @@ mod tests {
                 .on_devices_changed(Some("dev1".into()))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn audio_supervisor_start_running_generation_monotonicity_and_stop() {
+        let mut sup = AudioSupervisor::new();
+        assert_eq!(sup.state(), &SupervisorState::Stopped);
+        assert_eq!(sup.state_label(), "stopped");
+        assert_eq!(sup.generation(), 0);
+        assert_eq!(
+            sup.transition(SupervisorEvent::Stop),
+            SupervisorAction::None
+        );
+
+        assert_eq!(
+            sup.transition(SupervisorEvent::Running {
+                endpoint_id: Some("ignored".into())
+            }),
+            SupervisorAction::None
+        );
+        assert_eq!(sup.generation(), 0);
+
+        assert_eq!(
+            sup.transition(SupervisorEvent::Start),
+            SupervisorAction::StartBackend
+        );
+        assert_eq!(sup.state(), &SupervisorState::Starting);
+        assert_eq!(sup.state_label(), "starting");
+        assert_eq!(
+            sup.transition(SupervisorEvent::Start),
+            SupervisorAction::None
+        );
+
+        assert_eq!(
+            sup.transition(SupervisorEvent::Running {
+                endpoint_id: Some("dev-a".into())
+            }),
+            SupervisorAction::None
+        );
+        assert_eq!(sup.state_label(), "running");
+        assert_eq!(sup.generation(), 1);
+        assert_eq!(
+            sup.state(),
+            &SupervisorState::Running {
+                endpoint_id: Some("dev-a".into()),
+                generation: 1,
+            }
+        );
+
+        // Same default device is a no-op.
+        assert_eq!(
+            sup.transition(SupervisorEvent::DefaultDeviceChanged {
+                endpoint_id: Some("dev-a".into())
+            }),
+            SupervisorAction::None
+        );
+
+        // Changing default device triggers rebind and increments generation on re-running.
+        let action = sup.transition(SupervisorEvent::DefaultDeviceChanged {
+            endpoint_id: Some("dev-b".into()),
+        });
+        assert!(
+            matches!(action, SupervisorAction::RebindAfter { attempt: 1, delay } if delay <= Duration::from_secs(5))
+        );
+        assert_eq!(sup.state_label(), "rebinding");
+
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("dev-b".into()),
+        });
+        assert_eq!(sup.generation(), 2);
+
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("dev-c".into()),
+        });
+        assert_eq!(sup.generation(), 3);
+
+        assert_eq!(
+            sup.transition(SupervisorEvent::Stop),
+            SupervisorAction::Shutdown
+        );
+        assert_eq!(sup.state(), &SupervisorState::Stopped);
+        assert_eq!(sup.generation(), 3);
+    }
+
+    #[test]
+    fn audio_supervisor_rebind_backoff_caps_at_five_seconds() {
+        let mut sup = AudioSupervisor::new();
+        sup.transition(SupervisorEvent::Start);
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("sink".into()),
+        });
+
+        let mut last_delay = Duration::ZERO;
+        for expected_attempt in 1..=10u32 {
+            match sup.transition(SupervisorEvent::AudioServerRestart {
+                reason: "pipewire_restart".into(),
+            }) {
+                SupervisorAction::RebindAfter { delay, attempt } => {
+                    assert_eq!(attempt, expected_attempt);
+                    assert!(
+                        delay <= Duration::from_secs(5),
+                        "attempt {attempt} exceeded 5s cap: {delay:?}"
+                    );
+                    if expected_attempt >= 6 {
+                        assert!(
+                            delay >= Duration::from_millis(3_750),
+                            "attempt {attempt} below capped jitter floor: {delay:?}"
+                        );
+                    }
+                    last_delay = delay;
+                }
+                other => panic!("expected RebindAfter, got {other:?}"),
+            }
+        }
+        assert!(last_delay <= Duration::from_secs(5));
+
+        // Reaching Running resets attempt counter back to 0.
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("sink".into()),
+        });
+        match sup.transition(SupervisorEvent::AudioServerRestart {
+            reason: "pipewire_restart".into(),
+        }) {
+            SupervisorAction::RebindAfter { delay, attempt } => {
+                assert_eq!(attempt, 1);
+                assert!(delay <= Duration::from_millis(250));
+            }
+            other => panic!("expected RebindAfter after reset, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audio_supervisor_power_suspend_and_resume_settle() {
+        let mut sup = AudioSupervisor::new();
+        assert_eq!(
+            sup.transition(SupervisorEvent::PowerSuspend),
+            SupervisorAction::None
+        );
+        assert_eq!(
+            sup.transition(SupervisorEvent::PowerResume),
+            SupervisorAction::None
+        );
+
+        sup.transition(SupervisorEvent::Start);
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("headset".into()),
+        });
+
+        assert_eq!(
+            sup.transition(SupervisorEvent::PowerSuspend),
+            SupervisorAction::PauseForSuspend
+        );
+        assert_eq!(
+            sup.transition(SupervisorEvent::PowerSuspend),
+            SupervisorAction::None
+        );
+        // Running/rebind events while suspended are suppressed.
+        assert_eq!(
+            sup.transition(SupervisorEvent::Running {
+                endpoint_id: Some("headset".into())
+            }),
+            SupervisorAction::None
+        );
+        assert_eq!(sup.generation(), 1);
+        assert_eq!(
+            sup.transition(SupervisorEvent::AudioServerRestart {
+                reason: "restart".into()
+            }),
+            SupervisorAction::None
+        );
+
+        assert_eq!(
+            sup.transition(SupervisorEvent::PowerResume),
+            SupervisorAction::ResumeAfterSettle {
+                settle: Duration::from_millis(1_500)
+            }
+        );
+        assert_eq!(
+            sup.transition(SupervisorEvent::PowerResume),
+            SupervisorAction::None
+        );
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("headset".into()),
+        });
+        assert_eq!(sup.generation(), 2);
+        assert_eq!(sup.state_label(), "running");
+    }
+
+    #[test]
+    fn audio_supervisor_device_unplug_fallback_vs_fault_and_recovery() {
+        let mut sup = AudioSupervisor::new();
+        sup.transition(SupervisorEvent::Start);
+        sup.transition(SupervisorEvent::Running {
+            endpoint_id: Some("usb-dac".into()),
+        });
+
+        // Fallback available -> rebind.
+        let fallback_action = sup.transition(SupervisorEvent::DeviceUnplugged {
+            endpoint_id: "usb-dac".into(),
+            fallback_available: true,
+        });
+        assert!(matches!(
+            fallback_action,
+            SupervisorAction::RebindAfter { attempt: 1, .. }
+        ));
+        assert_eq!(sup.state_label(), "rebinding");
+
+        // No fallback -> Faulted.
+        let fault_action = sup.transition(SupervisorEvent::DeviceUnplugged {
+            endpoint_id: "usb-dac".into(),
+            fallback_available: false,
+        });
+        assert!(matches!(
+            fault_action,
+            SupervisorAction::EmitFault { ref code, ref remediation }
+                if code == "device_unplugged" && remediation.contains("usb-dac")
+        ));
+        assert_eq!(sup.state_label(), "faulted");
+
+        // Explicit fault event overrides state cleanly.
+        assert_eq!(
+            sup.transition(SupervisorEvent::Fault {
+                code: "server_gone".into(),
+                remediation: "Restart PipeWire".into(),
+            }),
+            SupervisorAction::EmitFault {
+                code: "server_gone".into(),
+                remediation: "Restart PipeWire".into(),
+            }
+        );
+        assert_eq!(
+            sup.state(),
+            &SupervisorState::Faulted {
+                code: "server_gone".into(),
+                remediation: "Restart PipeWire".into(),
+            }
+        );
+
+        // Start recovers from Faulted.
+        assert_eq!(
+            sup.transition(SupervisorEvent::Start),
+            SupervisorAction::StartBackend
+        );
+        assert_eq!(sup.state_label(), "starting");
     }
 }

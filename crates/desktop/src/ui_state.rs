@@ -1,8 +1,9 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
@@ -21,6 +22,24 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct StatusTelemetry {
+    pub connected_phone: Option<String>,
+    pub connected_count: usize,
+    pub rtt_ms: Option<u32>,
+    pub muted: bool,
+    pub mic_available: bool,
+    pub mic_live: bool,
+    pub pc_listening: bool,
+    pub active_endpoint: Option<String>,
+    pub audio_state: String,
+    pub overruns: u64,
+    pub underruns: u64,
+    pub drops: u64,
+    pub skew_ppm: f64,
+    pub suspended: bool,
+}
+
 #[derive(Default)]
 struct UiSnapshot {
     connected_phones: BTreeMap<u64, String>,
@@ -28,6 +47,14 @@ struct UiSnapshot {
     muted: bool,
     mic_level: f32,
     mic_available: bool,
+    mic_live: bool,
+    pc_listening: bool,
+    active_endpoint: Option<String>,
+    audio_state: String,
+    overruns: u64,
+    underruns: u64,
+    drops: u64,
+    skew_ppm: f64,
     paired_empty: bool,
     just_paired_phone: Option<String>,
     pairing_uri: Option<String>,
@@ -38,6 +65,9 @@ struct UiSnapshot {
 
 pub struct UiState {
     snapshot: Mutex<UiSnapshot>,
+    changes_tx: watch::Sender<u64>,
+    reload_requested: AtomicBool,
+    stop_requested: AtomicBool,
 
     command_tx: mpsc::UnboundedSender<UiCommand>,
     command_rx: Mutex<Option<mpsc::UnboundedReceiver<UiCommand>>>,
@@ -47,15 +77,72 @@ pub struct UiState {
 impl UiState {
     pub fn new(mic_available: bool) -> Arc<Self> {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (changes_tx, _changes_rx) = watch::channel(0u64);
         Arc::new(Self {
             snapshot: Mutex::new(UiSnapshot {
                 mic_available,
+                audio_state: "stopped".to_string(),
                 ..UiSnapshot::default()
             }),
+            changes_tx,
+            reload_requested: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
             command_tx,
             command_rx: Mutex::new(Some(command_rx)),
             refresh_cb: Mutex::new(None),
         })
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes_tx.subscribe()
+    }
+
+    fn bump_change(&self) {
+        self.changes_tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    pub fn status_telemetry(&self) -> StatusTelemetry {
+        let snapshot = lock_unpoisoned(&self.snapshot);
+        StatusTelemetry {
+            connected_phone: snapshot.connected_phones.values().next_back().cloned(),
+            connected_count: snapshot.connected_phones.len(),
+            rtt_ms: snapshot.rtt_ms,
+            muted: snapshot.muted,
+            mic_available: snapshot.mic_available,
+            mic_live: snapshot.mic_live,
+            pc_listening: snapshot.pc_listening,
+            active_endpoint: snapshot.active_endpoint.clone(),
+            audio_state: snapshot.audio_state.clone(),
+            overruns: snapshot.overruns,
+            underruns: snapshot.underruns,
+            drops: snapshot.drops,
+            skew_ppm: snapshot.skew_ppm,
+            suspended: snapshot.suspended,
+        }
+    }
+
+    /// Requests a soft reload. Deferred from `UiCommand` until `coordinator.rs`
+    /// handles the new variant in Wave 1C.
+    pub fn request_reload(&self) {
+        self.reload_requested.store(true, Ordering::Release);
+        self.bump_change();
+    }
+
+    pub fn take_reload_requested(&self) -> bool {
+        self.reload_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Requests a graceful stop. Deferred from `UiCommand` until `coordinator.rs`
+    /// handles the new variant in Wave 1C.
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        self.bump_change();
+    }
+
+    pub fn take_stop_requested(&self) -> bool {
+        self.stop_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn take_command_rx(&self) -> Option<mpsc::UnboundedReceiver<UiCommand>> {
@@ -78,9 +165,15 @@ impl UiState {
     }
 
     pub fn send_power_event(&self, event: PowerEvent) {
-        {
+        let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
-            snapshot.suspended = matches!(event, PowerEvent::Suspend);
+            let suspended = matches!(event, PowerEvent::Suspend);
+            let changed = snapshot.suspended != suspended;
+            snapshot.suspended = suspended;
+            changed
+        };
+        if changed {
+            self.bump_change();
         }
         self.send_command(UiCommand::Power(event));
     }
@@ -89,6 +182,7 @@ impl UiState {
         lock_unpoisoned(&self.snapshot)
             .connected_phones
             .insert(conn_id, name);
+        self.bump_change();
         self.notify_ui();
     }
 
@@ -103,6 +197,7 @@ impl UiState {
             snapshot.rtt_ms = None;
             snapshot.mic_level = 0.0;
         }
+        self.bump_change();
         self.notify_ui();
     }
 
@@ -124,6 +219,7 @@ impl UiState {
             changed
         };
         if changed {
+            self.bump_change();
             self.notify_ui();
         }
     }
@@ -149,6 +245,7 @@ impl UiState {
             changed
         };
         if changed {
+            self.bump_change();
             self.notify_ui();
         }
     }
@@ -158,12 +255,20 @@ impl UiState {
     }
 
     pub fn set_mic_level(&self, level: f32) {
-        let mut snapshot = lock_unpoisoned(&self.snapshot);
-        snapshot.mic_level = if snapshot.muted {
-            0.0
-        } else {
-            level.clamp(0.0, 1.0)
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let next = if snapshot.muted {
+                0.0
+            } else {
+                level.clamp(0.0, 1.0)
+            };
+            let changed = snapshot.mic_level.to_bits() != next.to_bits();
+            snapshot.mic_level = next;
+            changed
         };
+        if changed {
+            self.bump_change();
+        }
     }
 
     pub fn mic_level(&self) -> f32 {
@@ -171,7 +276,15 @@ impl UiState {
     }
 
     pub fn set_mic_available(&self, available: bool) {
-        lock_unpoisoned(&self.snapshot).mic_available = available;
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.mic_available != available;
+            snapshot.mic_available = available;
+            changed
+        };
+        if changed {
+            self.bump_change();
+        }
         self.notify_ui();
     }
 
@@ -179,8 +292,123 @@ impl UiState {
         lock_unpoisoned(&self.snapshot).mic_available
     }
 
+    pub fn set_mic_live(&self, live: bool) {
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.mic_live != live;
+            snapshot.mic_live = live;
+            changed
+        };
+        if changed {
+            self.bump_change();
+            self.notify_ui();
+        }
+    }
+
+    pub fn mic_live(&self) -> bool {
+        lock_unpoisoned(&self.snapshot).mic_live
+    }
+
+    pub fn set_pc_listening(&self, listening: bool) {
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.pc_listening != listening;
+            snapshot.pc_listening = listening;
+            changed
+        };
+        if changed {
+            self.bump_change();
+            self.notify_ui();
+        }
+    }
+
+    pub fn pc_listening(&self) -> bool {
+        lock_unpoisoned(&self.snapshot).pc_listening
+    }
+
+    pub fn set_active_endpoint(&self, endpoint: Option<String>) {
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.active_endpoint != endpoint;
+            snapshot.active_endpoint = endpoint;
+            changed
+        };
+        if changed {
+            self.bump_change();
+            self.notify_ui();
+        }
+    }
+
+    pub fn set_audio_state(&self, state: impl Into<String>) {
+        let state = state.into();
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.audio_state != state;
+            snapshot.audio_state = state;
+            changed
+        };
+        if changed {
+            self.bump_change();
+            self.notify_ui();
+        }
+    }
+
+    pub fn record_overrun(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            snapshot.overruns = snapshot.overruns.saturating_add(count);
+        }
+        self.bump_change();
+    }
+
+    pub fn record_underrun(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            snapshot.underruns = snapshot.underruns.saturating_add(count);
+        }
+        self.bump_change();
+    }
+
+    pub fn record_drop(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            snapshot.drops = snapshot.drops.saturating_add(count);
+        }
+        self.bump_change();
+    }
+
+    pub fn set_skew_ppm(&self, skew_ppm: f64) {
+        let next = if skew_ppm.is_finite() { skew_ppm } else { 0.0 };
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.skew_ppm.to_bits() != next.to_bits();
+            snapshot.skew_ppm = next;
+            changed
+        };
+        if changed {
+            self.bump_change();
+        }
+    }
+
     pub fn set_paired_empty(&self, empty: bool) {
-        lock_unpoisoned(&self.snapshot).paired_empty = empty;
+        let changed = {
+            let mut snapshot = lock_unpoisoned(&self.snapshot);
+            let changed = snapshot.paired_empty != empty;
+            snapshot.paired_empty = empty;
+            changed
+        };
+        if changed {
+            self.bump_change();
+        }
     }
 
     pub fn paired_empty(&self) -> bool {
@@ -197,6 +425,7 @@ impl UiState {
 
     pub fn set_just_paired_phone(&self, phone: Option<String>) {
         lock_unpoisoned(&self.snapshot).just_paired_phone = phone;
+        self.bump_change();
         self.notify_ui();
     }
 
@@ -210,6 +439,7 @@ impl UiState {
             snapshot.pairing_uri = uri;
             snapshot.pairing_endpoint = endpoint;
         }
+        self.bump_change();
         self.notify_ui();
     }
 
@@ -221,6 +451,7 @@ impl UiState {
             changed
         };
         if changed {
+            self.bump_change();
             self.notify_ui();
         }
     }
@@ -235,6 +466,7 @@ impl UiState {
 
     pub fn set_update_version(&self, version: Option<String>) {
         lock_unpoisoned(&self.snapshot).update_version = version;
+        self.bump_change();
         self.notify_ui();
     }
 
@@ -387,5 +619,62 @@ mod tests {
         );
         ui.set_rtt_ms(Some(15));
         assert_eq!(count.load(Ordering::SeqCst), 2, "changed RTT must notify");
+    }
+
+    #[test]
+    fn status_telemetry_and_change_watch_track_mutations() {
+        let ui = UiState::new(true);
+        let mut rx = ui.subscribe_changes();
+        let initial = *rx.borrow();
+        assert_eq!(ui.status_telemetry().audio_state, "stopped");
+
+        ui.set_connected_conn(1, "Phone A".into());
+        ui.set_connected_conn(2, "Phone B".into());
+        ui.set_rtt_ms(Some(18));
+        ui.set_mic_live(true);
+        ui.set_pc_listening(true);
+        ui.set_active_endpoint(Some("alsa_output.default".into()));
+        ui.set_audio_state("running");
+        ui.record_overrun(2);
+        ui.record_underrun(3);
+        ui.record_drop(4);
+        ui.record_drop(0);
+        ui.set_skew_ppm(42.5);
+        ui.set_skew_ppm(f64::NAN);
+
+        let after = *rx.borrow_and_update();
+        assert!(after > initial, "change watch sequence must advance");
+
+        let telemetry = ui.status_telemetry();
+        assert_eq!(
+            telemetry,
+            StatusTelemetry {
+                connected_phone: Some("Phone B".into()),
+                connected_count: 2,
+                rtt_ms: Some(18),
+                muted: false,
+                mic_available: true,
+                mic_live: true,
+                pc_listening: true,
+                active_endpoint: Some("alsa_output.default".into()),
+                audio_state: "running".into(),
+                overruns: 2,
+                underruns: 3,
+                drops: 4,
+                skew_ppm: 0.0,
+                suspended: false,
+            }
+        );
+
+        let json = serde_json::to_string(&telemetry).expect("serialize telemetry");
+        let decoded: StatusTelemetry = serde_json::from_str(&json).expect("deserialize telemetry");
+        assert_eq!(decoded, telemetry);
+
+        ui.request_reload();
+        assert!(ui.take_reload_requested());
+        assert!(!ui.take_reload_requested());
+        ui.request_stop();
+        assert!(ui.take_stop_requested());
+        assert!(!ui.take_stop_requested());
     }
 }

@@ -9,6 +9,8 @@ pub mod supervisor;
 pub mod voice;
 #[cfg(windows)]
 pub mod wasapi;
+#[path = "wasapi/policy.rs"]
+pub mod wasapi_policy;
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub enum CommandSender {

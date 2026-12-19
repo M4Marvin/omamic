@@ -2,10 +2,11 @@ mod capture;
 
 use crate::audio::active_without_capture_result;
 use crate::audio::supervisor::{
-    AudioBackend, OpenDisposition, ServeOutcome, SingleOwnerRouteState, WorkerThreadGuard,
-    classify_serve_outcome,
+    AudioBackend, AudioSupervisor, OpenDisposition, ServeOutcome, SingleOwnerRouteState,
+    SupervisorAction, SupervisorEvent, SupervisorState, WorkerThreadGuard, classify_serve_outcome,
 };
-use crate::log::{error, warning};
+use crate::audio::wasapi_policy::{self, WasapiErrorKind};
+use crate::log::{debug, error, info, warning};
 use crate::server::{
     ActiveAdmit, ActiveSequencer, AudioHardware, CaptureCommand, CaptureOperation, CaptureRoute,
     CommandTicket, Demand, route_reply_open,
@@ -25,19 +26,101 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wasapi::{
-    AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks, Direction, Handle,
-    Role, SampleType, StreamMode, WaveFormat,
+use wasapi::{DeviceEnumerator, DeviceEventCallbacks, Direction, Role, SampleType, WaveFormat};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_RATEADJUST,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClockAdjustment,
+    IAudioRenderClient,
 };
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
     CR_BUFFER_SMALL, CR_SUCCESS,
 };
 use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_Service, DEVPROPTYPE};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
+
+const EXPLICIT_RECOVER_GEN_BASE: u64 = 1 << 63;
+
+#[derive(Debug)]
+struct ClassifiedWasapiError {
+    kind: WasapiErrorKind,
+    message: String,
+}
+
+impl std::fmt::Display for ClassifiedWasapiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClassifiedWasapiError {}
+
+fn classify_error(error: &(dyn std::error::Error + 'static)) -> WasapiErrorKind {
+    if let Some(classified) = error.downcast_ref::<ClassifiedWasapiError>() {
+        return classified.kind;
+    }
+    if let Some(wasapi_err) = error.downcast_ref::<wasapi::WasapiError>()
+        && let wasapi::WasapiError::Windows(win_err) = wasapi_err
+    {
+        return wasapi_policy::classify_wasapi_hresult(win_err.code().0);
+    }
+    if let Some(win_err) = error.downcast_ref::<windows_core::Error>() {
+        return wasapi_policy::classify_wasapi_hresult(win_err.code().0);
+    }
+    WasapiErrorKind::Other
+}
+
+fn wrap_wasapi_error(context: &str, error: wasapi::WasapiError) -> Box<dyn std::error::Error> {
+    let kind = match &error {
+        wasapi::WasapiError::Windows(win_err) => {
+            wasapi_policy::classify_wasapi_hresult(win_err.code().0)
+        }
+        _ => WasapiErrorKind::Other,
+    };
+    let message = match wasapi_policy::error_remediation(kind) {
+        Some(remediation) => format!("{context}: {error} ({remediation})"),
+        None => format!("{context}: {error}"),
+    };
+    Box::new(ClassifiedWasapiError { kind, message })
+}
+
+fn dispatch_supervisor(
+    supervisor: &mut AudioSupervisor,
+    ui: Option<&crate::ui_state::UiState>,
+    event: SupervisorEvent,
+) {
+    let action = supervisor.transition(event);
+    let label = supervisor.state_label();
+    if let Some(ui) = ui {
+        ui.set_audio_state(label);
+    }
+    match action {
+        SupervisorAction::None => {}
+        SupervisorAction::StartBackend => debug!("audio supervisor: starting WASAPI backend"),
+        SupervisorAction::RebindAfter { delay, attempt } => {
+            info!(
+                "audio supervisor: rebinding WASAPI (attempt {attempt} in {} ms, gen={})",
+                delay.as_millis(),
+                supervisor.generation()
+            );
+        }
+        SupervisorAction::PauseForSuspend => debug!("audio supervisor: paused for suspend"),
+        SupervisorAction::ResumeAfterSettle { settle } => {
+            info!(
+                "audio supervisor: resuming after {} ms settle",
+                settle.as_millis()
+            );
+        }
+        SupervisorAction::EmitFault { code, remediation } => {
+            error!("audio supervisor fault [{code}]: {remediation}");
+        }
+        SupervisorAction::Shutdown => info!("audio supervisor: stopped"),
+    }
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static STOP_SIGNAL: Mutex<isize> = Mutex::new(0);
@@ -120,11 +203,7 @@ impl Drop for Com {
     }
 }
 
-fn is_cable(device: &wasapi::Device) -> bool {
-    device.get_id().is_ok_and(|id| is_cable_id(&id))
-}
-
-pub fn is_cable_id(id: &str) -> bool {
+pub(crate) fn adapter_service_for_id(id: &str) -> Option<String> {
     let mut node_id: Vec<u16> = format!("SWD\\MMDEVAPI\\{id}")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -134,14 +213,28 @@ pub fn is_cable_id(id: &str) -> bool {
     let located =
         unsafe { CM_Locate_DevNodeW(&mut node, node_id.as_mut_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
     if located != CR_SUCCESS {
-        return false;
+        return None;
     }
     let mut parent = 0;
     // SAFETY: parent is written by the call and is plain u32.
     if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_SUCCESS {
-        return false;
+        return None;
     }
-    adapter_service(parent) == Some("VBAudioVACMME".to_string())
+    adapter_service(parent)
+}
+
+fn is_cable(device: &wasapi::Device) -> bool {
+    let friendly = device.get_friendlyname().unwrap_or_default();
+    let description = device.get_description().ok();
+    let service = device
+        .get_id()
+        .ok()
+        .and_then(|id| adapter_service_for_id(&id));
+    wasapi_policy::is_vbcable_render_device(&friendly, service.as_deref(), description.as_deref())
+}
+
+pub fn is_cable_id(id: &str) -> bool {
+    wasapi_policy::is_vbcable_service(adapter_service_for_id(id).as_deref())
 }
 
 fn adapter_service(node: u32) -> Option<String> {
@@ -210,7 +303,7 @@ impl MicSink {
     }
 
     fn event_handle(&self) -> HANDLE {
-        self.0.event.as_handle().0
+        self.0.event.0
     }
 
     fn write_period(
@@ -226,7 +319,7 @@ impl MicSink {
             consumer.clear();
         }
         let render = &self.0;
-        let frames = render.client.get_available_space_in_frames()? as usize;
+        let frames = render.available_frames()? as usize;
 
         let frames = frames.min(pcm::CAPACITY);
         consumer.render(&mut mono[..frames * 4]);
@@ -239,7 +332,7 @@ impl MicSink {
             dest[..4].copy_from_slice(source);
             dest[4..].copy_from_slice(source);
         }
-        render.render.write_to_device(&stereo[..frames * 8], None)?;
+        render.write_bytes(&stereo[..frames * 8])?;
         if frames > 0
             && demand
                 .push(Demand {
@@ -256,11 +349,50 @@ impl MicSink {
 }
 
 struct Render {
-    client: AudioClient,
-    render: AudioRenderClient,
-    event: Handle,
+    // Keep COM interfaces before `event` so they stop and drop before CloseHandle.
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    clock_adjust: Option<IAudioClockAdjustment>,
+    event: Signal,
+    buffer_frames: u32,
+    bytes_per_frame: usize,
 }
 impl Render {
+    fn try_init(
+        device: &wasapi::Device,
+        format: &WaveFormat,
+        with_rate_adjust: bool,
+    ) -> std::result::Result<(IAudioClient, Option<IAudioClockAdjustment>), wasapi::WasapiError>
+    {
+        let wrapper = device.get_iaudioclient()?;
+        let client = wrapper.as_iaudioclient().clone();
+        let mut stream_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        if with_rate_adjust {
+            stream_flags |= AUDCLNT_STREAMFLAGS_RATEADJUST;
+        }
+        // SAFETY: `client` is a fresh uninitialized shared-mode IAudioClient and
+        // `format` stays alive for the duration of the call.
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags,
+                200_000,
+                0,
+                format.as_waveformatex_ref(),
+                None,
+            )?;
+        }
+        let clock_adjust = if with_rate_adjust {
+            // SAFETY: `client` was initialized with AUDCLNT_STREAMFLAGS_RATEADJUST.
+            unsafe { client.GetService::<IAudioClockAdjustment>() }.ok()
+        } else {
+            None
+        };
+        Ok((client, clock_adjust))
+    }
+
     fn open() -> Result<Self> {
         let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
         let device = (0..devices.get_nbr_devices()?)
@@ -269,32 +401,108 @@ impl Render {
             .min_by_key(|device| {
                 !device
                     .get_description()
-                    .is_ok_and(|pin| pin == "CABLE Input")
+                    .is_ok_and(|pin| pin.eq_ignore_ascii_case("CABLE Input"))
             })
             .ok_or("VB-CABLE is not installed; install VB-CABLE and select CABLE Output in calling apps (listen-back remains available)")?;
-        let mut client = device.get_iaudioclient()?;
-        client.initialize_client(
-            &WaveFormat::new(32, 32, SampleType::Float, pcm::RATE as usize, 2, None),
-            Direction::Render,
-            StreamMode::EventsShared {
-                autoconvert: true,
-                buffer_duration_hns: 200000,
-            },
-            None,
-        )?;
-        let event = client.set_get_eventhandle()?;
-        let render = client.get_audiorenderclient()?;
-        client.start_stream()?;
+        let format = WaveFormat::new(32, 32, SampleType::Float, pcm::RATE as usize, 2, None);
+        let bytes_per_frame = format.get_blockalign() as usize;
+        let (client, clock_adjust) = match Self::try_init(&device, &format, true) {
+            Ok((client, clock_adjust)) => {
+                if clock_adjust.is_none() {
+                    warning!(
+                        "VB-CABLE IAudioClockAdjustment unavailable; using software clock skew controller"
+                    );
+                }
+                (client, clock_adjust)
+            }
+            Err(rate_err) => {
+                let kind = match &rate_err {
+                    wasapi::WasapiError::Windows(win_err) => {
+                        wasapi_policy::classify_wasapi_hresult(win_err.code().0)
+                    }
+                    _ => WasapiErrorKind::Other,
+                };
+                if matches!(
+                    kind,
+                    WasapiErrorKind::DeviceInUse
+                        | WasapiErrorKind::DeviceInvalidated
+                        | WasapiErrorKind::ServiceNotRunning
+                ) {
+                    return Err(wrap_wasapi_error(
+                        "VB-CABLE render initialization failed",
+                        rate_err,
+                    ));
+                }
+                warning!(
+                    "VB-CABLE RATEADJUST unavailable ({rate_err}); falling back to shared autoconvert render"
+                );
+                Self::try_init(&device, &format, false).map_err(|err| {
+                    wrap_wasapi_error("VB-CABLE render initialization failed", err)
+                })?
+            }
+        };
+        let event = Signal::new()?;
+        let raw_event = windows::Win32::Foundation::HANDLE(event.0);
+        // SAFETY: `event` is stored after `client` and stays valid until after `client` drops.
+        unsafe { client.SetEventHandle(raw_event)? };
+        // SAFETY: `client` was initialized above.
+        let buffer_frames = unsafe { client.GetBufferSize()? };
+        // SAFETY: `client` was initialized for shared render above.
+        let render = unsafe { client.GetService::<IAudioRenderClient>()? };
+        // SAFETY: `client` is initialized with its event handle set.
+        unsafe { client.Start()? };
         Ok(Self {
             client,
             render,
+            clock_adjust,
             event,
+            buffer_frames,
+            bytes_per_frame,
         })
+    }
+
+    fn available_frames(&self) -> Result<u32> {
+        // SAFETY: `client` is initialized and started on this audio thread.
+        let padding = unsafe { self.client.GetCurrentPadding()? };
+        Ok(self.buffer_frames.saturating_sub(padding))
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let frames = bytes.len() / self.bytes_per_frame;
+        if frames == 0 {
+            return Ok(());
+        }
+        let frames_u32 = u32::try_from(frames)?;
+        // SAFETY: `render` belongs to this initialized stream; `frames_u32`
+        // does not exceed available buffer space.
+        let ptr = unsafe { self.render.GetBuffer(frames_u32)? };
+        // SAFETY: `GetBuffer` returned space for `bytes.len()` writable bytes,
+        // not yet released.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        // SAFETY: releases the exact frame count acquired above.
+        unsafe { self.render.ReleaseBuffer(frames_u32, 0)? };
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_sample_rate(&self, rate: f32) -> Result<bool> {
+        let Some(clock_adjust) = self.clock_adjust.as_ref() else {
+            return Ok(false);
+        };
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err("invalid sample rate for IAudioClockAdjustment".into());
+        }
+        // SAFETY: `clock_adjust` comes from this RATEADJUST stream and `rate` is finite and positive.
+        unsafe { clock_adjust.SetSampleRate(rate)? };
+        Ok(true)
     }
 }
 impl Drop for Render {
     fn drop(&mut self) {
-        let _ = self.client.stop_stream();
+        // SAFETY: stopping our own initialized audio client; ignore errors on drop.
+        let _ = unsafe { self.client.Stop() };
     }
 }
 
@@ -360,10 +568,12 @@ enum Ready {
         generation: u64,
         capture: Option<Opened<Box<Capture>>>,
         capture_id: Option<String>,
+        default_is_vbcable: bool,
     },
     Render(Option<Opened<MicSink>>),
     DevicesChanged {
         default_render_id: Option<String>,
+        available_output_ids: Vec<String>,
     },
 }
 
@@ -386,11 +596,12 @@ fn serve_devices(
         return;
     }
     let _com = Com;
+    let _mmcss = crate::platform::pro_audio_thread();
     let mut last_outputs: Vec<Endpoint> = capture::outputs().unwrap_or_default();
     let mut callbacks = DeviceEventCallbacks::new();
     let default = notify.clone();
     callbacks.set_default_device_callback(move |direction, role, _| {
-        if direction == Direction::Render && role == Role::Console {
+        if direction == Direction::Render && matches!(role, Role::Console | Role::Multimedia) {
             let _ = default.send(DeviceWork::Changed);
         }
     });
@@ -420,20 +631,24 @@ fn serve_devices(
                 let _ = reply.send(capture::outputs().map_err(|error| error.to_string()));
             }
             DeviceWork::OpenCapture { generation, route } => {
-                let (capture, capture_id) = match Capture::open(&route) {
+                let (capture, capture_id, default_is_vbcable) = match Capture::open(&route) {
                     Ok(opened) => {
                         let id = Some(opened.id.clone());
-                        (Some(Opened(Box::new(opened))), id)
+                        (Some(Opened(Box::new(opened))), id, false)
                     }
                     Err(error) => {
+                        let default_is_vbcable = error
+                            .to_string()
+                            .contains(wasapi_policy::DEFAULT_PLAYBACK_IS_VBCABLE_MSG);
                         warning!("capture route unavailable: {error}");
-                        (None, None)
+                        (None, None, default_is_vbcable)
                     }
                 };
                 if !ready.send(Ready::CaptureOpened {
                     generation,
                     capture,
                     capture_id,
+                    default_is_vbcable,
                 }) {
                     break;
                 }
@@ -452,6 +667,10 @@ fn serve_devices(
             }
             DeviceWork::Changed | DeviceWork::PowerResume => {
                 let current = capture::outputs().unwrap_or_default();
+                let available_output_ids: Vec<String> = current
+                    .iter()
+                    .map(|endpoint| endpoint.name.clone())
+                    .collect();
                 if current != last_outputs {
                     outputs.send_replace(());
                     last_outputs = current;
@@ -459,7 +678,10 @@ fn serve_devices(
                 let default_render_id = capture::select(&Route::Mirror { name: None })
                     .ok()
                     .and_then(|device| device.get_id().ok());
-                if !ready.send(Ready::DevicesChanged { default_render_id }) {
+                if !ready.send(Ready::DevicesChanged {
+                    default_render_id,
+                    available_output_ids,
+                }) {
                     break;
                 }
             }
@@ -472,6 +694,7 @@ pub struct WasapiBackend {
     route: Option<Route>,
     trusted: Option<bool>,
     stop_signal: Arc<Signal>,
+    supervisor: AudioSupervisor,
 }
 
 impl WasapiBackend {
@@ -491,6 +714,7 @@ impl WasapiBackend {
             route,
             trusted,
             stop_signal,
+            supervisor: AudioSupervisor::new(),
         })
     }
 }
@@ -511,13 +735,16 @@ impl AudioBackend for WasapiBackend {
 
     fn serve_once(&mut self) -> ServeOutcome {
         if STOP.load(Ordering::Acquire) {
+            dispatch_supervisor(&mut self.supervisor, None, SupervisorEvent::Stop);
             return ServeOutcome::CleanStop;
         }
+        dispatch_supervisor(&mut self.supervisor, None, SupervisorEvent::Start);
         serve(
             &self.claim,
             self.route.clone(),
             self.trusted,
             &self.stop_signal,
+            &mut self.supervisor,
         )
     }
 
@@ -572,6 +799,7 @@ fn serve(
     route: Option<Route>,
     trusted: Option<bool>,
     stop_signal: &Arc<Signal>,
+    supervisor: &mut AudioSupervisor,
 ) -> ServeOutcome {
     if let Err(error) = wasapi::initialize_mta().ok() {
         return classify_serve_outcome(
@@ -582,7 +810,7 @@ fn serve(
         );
     }
     let _com = Com;
-    crate::platform::pro_audio_thread();
+    let _mmcss = crate::platform::pro_audio_thread();
     let saved = crate::server::load_startup_settings(claim);
     let trusted_override = trusted;
     let route = route.unwrap_or_else(|| crate::server::core_route(&saved.settings.route));
@@ -605,9 +833,13 @@ fn serve(
     let mut render = MicSink::open()
         .inspect_err(|error| warning!("virtual microphone unavailable: {error}"))
         .ok();
+    let mut startup_default_is_vbcable = false;
     let mut capture = match Capture::open(&route) {
         Ok(capture) => Some(capture),
         Err(error) => {
+            startup_default_is_vbcable = error
+                .to_string()
+                .contains(wasapi_policy::DEFAULT_PLAYBACK_IS_VBCABLE_MSG);
             warning!(
                 "desktop output capture unavailable at startup ({error}); playback will reject with RouteConflict until a valid route is opened"
             );
@@ -637,6 +869,31 @@ fn serve(
         resolved: output,
     });
     let ui = crate::ui_state::UiState::new(render.is_some());
+    ui.set_audio_state(supervisor.state_label());
+    if startup_default_is_vbcable {
+        dispatch_supervisor(
+            supervisor,
+            Some(&ui),
+            SupervisorEvent::Fault {
+                code: "default_playback_is_vbcable".to_string(),
+                remediation: wasapi_policy::DEFAULT_PLAYBACK_IS_VBCABLE_MSG.to_string(),
+            },
+        );
+    } else if let Some(cap) = capture.as_ref() {
+        dispatch_supervisor(
+            supervisor,
+            Some(&ui),
+            SupervisorEvent::Running {
+                endpoint_id: Some(cap.id.clone()),
+            },
+        );
+    } else if render.is_some() {
+        dispatch_supervisor(
+            supervisor,
+            Some(&ui),
+            SupervisorEvent::Running { endpoint_id: None },
+        );
+    }
     let fatal_error = Arc::new(Mutex::new(None));
     let fatal = fatal_error.clone();
     let fatal_signal = stop_signal.clone();
@@ -702,6 +959,8 @@ fn serve(
     let mut route_state = SingleOwnerRouteState::new(route.output().is_none(), initial_capture_id);
     let mut current_route = route;
     let mut pending_route: Option<PendingRoute> = None;
+    let mut explicit_recover_gen: Option<u64> = None;
+    let mut next_explicit_recover_gen: u64 = EXPLICIT_RECOVER_GEN_BASE;
     let mut mic_open_in_flight = false;
     let mut worker_disconnected = false;
     let mut audio_error: Option<Box<dyn std::error::Error>> = None;
@@ -758,6 +1017,7 @@ fn serve(
                         continue;
                     }
                     let generation = route_state.begin_route();
+                    explicit_recover_gen = None;
                     let previous = pending_route.replace(PendingRoute {
                         generation,
                         route: new_route.clone(),
@@ -790,13 +1050,47 @@ fn serve(
                             }
                         }
                     }
-                    Ready::DevicesChanged { default_render_id } => {
+                    Ready::DevicesChanged {
+                        default_render_id,
+                        available_output_ids,
+                    } => {
                         if render.is_none() && !mic_open_in_flight {
                             let _ = device_notify.send(DeviceWork::OpenMicSink);
                             mic_open_in_flight = true;
                         }
-                        if let Some(generation) = route_state.on_devices_changed(default_render_id)
+                        if let Some(generation) =
+                            route_state.on_devices_changed(default_render_id.clone())
                         {
+                            dispatch_supervisor(
+                                supervisor,
+                                Some(&ui),
+                                SupervisorEvent::DefaultDeviceChanged {
+                                    endpoint_id: default_render_id,
+                                },
+                            );
+                            let _ = device_notify.send(DeviceWork::OpenCapture {
+                                generation,
+                                route: current_route.clone(),
+                            });
+                        } else if capture.is_none()
+                            && capture_producer.is_some()
+                            && pending_route.is_none()
+                            && explicit_recover_gen.is_none()
+                            && let Route::Mirror {
+                                name: Some(target_id),
+                            } = &current_route
+                            && available_output_ids.iter().any(|id| id == target_id)
+                        {
+                            let generation = next_explicit_recover_gen;
+                            next_explicit_recover_gen = next_explicit_recover_gen.wrapping_add(1);
+                            explicit_recover_gen = Some(generation);
+                            dispatch_supervisor(
+                                supervisor,
+                                Some(&ui),
+                                SupervisorEvent::DefaultDeviceChanged {
+                                    endpoint_id: Some(target_id.clone()),
+                                },
+                            );
                             let _ = device_notify.send(DeviceWork::OpenCapture {
                                 generation,
                                 route: current_route.clone(),
@@ -807,6 +1101,59 @@ fn serve(
                         generation,
                         capture: opened,
                         capture_id,
+                        default_is_vbcable,
+                    } if explicit_recover_gen == Some(generation) => {
+                        explicit_recover_gen = None;
+                        if capture_producer.is_none() || pending_route.is_some() {
+                            drop(opened);
+                            continue;
+                        }
+                        if let Some(Opened(new_capture)) = opened {
+                            let mut new_capture = *new_capture;
+                            let mut active_ok = true;
+                            if listening && let Err(error) = new_capture.set_active(true) {
+                                warning!("could not reactivate recovered WASAPI capture: {error}");
+                                active_ok = false;
+                            }
+                            if active_ok {
+                                let endpoint_id = new_capture.id.clone();
+                                fault.store(false, Ordering::Release);
+                                resolved.send_replace(Some(endpoint_id.clone()));
+                                capture = Some(new_capture);
+                                route_state.commit_route(false, capture_id);
+                                if matches!(supervisor.state(), SupervisorState::Faulted { .. }) {
+                                    dispatch_supervisor(
+                                        supervisor,
+                                        Some(&ui),
+                                        SupervisorEvent::Start,
+                                    );
+                                }
+                                dispatch_supervisor(
+                                    supervisor,
+                                    Some(&ui),
+                                    SupervisorEvent::Running {
+                                        endpoint_id: Some(endpoint_id),
+                                    },
+                                );
+                                wake.signal();
+                            }
+                        } else if default_is_vbcable {
+                            dispatch_supervisor(
+                                supervisor,
+                                Some(&ui),
+                                SupervisorEvent::Fault {
+                                    code: "default_playback_is_vbcable".to_string(),
+                                    remediation: wasapi_policy::DEFAULT_PLAYBACK_IS_VBCABLE_MSG
+                                        .to_string(),
+                                },
+                            );
+                        }
+                    }
+                    Ready::CaptureOpened {
+                        generation,
+                        capture: opened,
+                        capture_id,
+                        default_is_vbcable,
                     } => match route_state.classify_opened(generation) {
                         OpenDisposition::Stale => drop(opened),
                         OpenDisposition::RouteCommand => {
@@ -845,6 +1192,18 @@ fn serve(
                                 continue;
                             }
                             let Some(Opened(new_capture)) = opened else {
+                                if default_is_vbcable {
+                                    dispatch_supervisor(
+                                        supervisor,
+                                        Some(&ui),
+                                        SupervisorEvent::Fault {
+                                            code: "default_playback_is_vbcable".to_string(),
+                                            remediation:
+                                                wasapi_policy::DEFAULT_PLAYBACK_IS_VBCABLE_MSG
+                                                    .to_string(),
+                                        },
+                                    );
+                                }
                                 let _ = reply.send(None);
                                 route_state.abort_route();
                                 if let Some(follow_generation) =
@@ -873,10 +1232,11 @@ fn serve(
                                 }
                                 continue;
                             }
+                            let endpoint_id = new_capture.id.clone();
                             let (producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
                             let new_fault = Arc::new(AtomicBool::new(false));
                             let (resolved_tx, output) =
-                                tokio::sync::watch::channel(Some(new_capture.id.clone()));
+                                tokio::sync::watch::channel(Some(endpoint_id.clone()));
                             let capture_route = CaptureRoute {
                                 samples,
                                 fault: new_fault.clone(),
@@ -901,6 +1261,16 @@ fn serve(
                             capture = Some(new_capture);
                             current_route = new_route;
                             route_state.commit_route(current_route.output().is_none(), capture_id);
+                            if matches!(supervisor.state(), SupervisorState::Faulted { .. }) {
+                                dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::Start);
+                            }
+                            dispatch_supervisor(
+                                supervisor,
+                                Some(&ui),
+                                SupervisorEvent::Running {
+                                    endpoint_id: Some(endpoint_id),
+                                },
+                            );
                             if let Some(follow_generation) = route_state.maybe_begin_follow(false) {
                                 let _ = device_notify.send(DeviceWork::OpenCapture {
                                     generation: follow_generation,
@@ -925,9 +1295,27 @@ fn serve(
                                         active_ok = false;
                                     }
                                     if active_ok {
-                                        resolved.send_replace(Some(new_capture.id.clone()));
+                                        let endpoint_id = new_capture.id.clone();
+                                        resolved.send_replace(Some(endpoint_id.clone()));
                                         capture = Some(new_capture);
                                         route_state.finish_follow(capture_id);
+                                        if matches!(
+                                            supervisor.state(),
+                                            SupervisorState::Faulted { .. }
+                                        ) {
+                                            dispatch_supervisor(
+                                                supervisor,
+                                                Some(&ui),
+                                                SupervisorEvent::Start,
+                                            );
+                                        }
+                                        dispatch_supervisor(
+                                            supervisor,
+                                            Some(&ui),
+                                            SupervisorEvent::Running {
+                                                endpoint_id: Some(endpoint_id),
+                                            },
+                                        );
                                     } else {
                                         capture = None;
                                         resolved.send_replace(None);
@@ -935,6 +1323,18 @@ fn serve(
                                     }
                                 }
                                 None => {
+                                    if default_is_vbcable {
+                                        dispatch_supervisor(
+                                            supervisor,
+                                            Some(&ui),
+                                            SupervisorEvent::Fault {
+                                                code: "default_playback_is_vbcable".to_string(),
+                                                remediation:
+                                                    wasapi_policy::DEFAULT_PLAYBACK_IS_VBCABLE_MSG
+                                                        .to_string(),
+                                            },
+                                        );
+                                    }
                                     capture = None;
                                     resolved.send_replace(None);
                                     route_state.finish_follow(None);
@@ -958,8 +1358,57 @@ fn serve(
             .zip(capture_producer.as_mut())
             .and_then(|(capture, producer)| capture.drain(producer).err());
         if let Some(error) = drain_error {
-            warning!("{error}");
-            if current_route.output().is_none() {
+            let kind = classify_error(error.as_ref());
+            match wasapi_policy::error_remediation(kind) {
+                Some(remediation) => {
+                    warning!("WASAPI capture error ({kind:?}): {error} ({remediation})")
+                }
+                None => warning!("{error}"),
+            }
+            let lost_id = capture
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "default".to_string());
+            let is_follow = current_route.output().is_none();
+            match kind {
+                WasapiErrorKind::ServiceNotRunning => dispatch_supervisor(
+                    supervisor,
+                    Some(&ui),
+                    SupervisorEvent::AudioServerRestart {
+                        reason: format!("service_not_running: {error}"),
+                    },
+                ),
+                WasapiErrorKind::DeviceInvalidated => dispatch_supervisor(
+                    supervisor,
+                    Some(&ui),
+                    SupervisorEvent::DeviceUnplugged {
+                        endpoint_id: lost_id,
+                        fallback_available: is_follow,
+                    },
+                ),
+                WasapiErrorKind::DeviceInUse => dispatch_supervisor(
+                    supervisor,
+                    Some(&ui),
+                    SupervisorEvent::Fault {
+                        code: "device_in_use".to_string(),
+                        remediation: wasapi_policy::error_remediation(kind)
+                            .unwrap_or("Audio device is in use")
+                            .to_string(),
+                    },
+                ),
+                WasapiErrorKind::Other => {
+                    if is_follow {
+                        dispatch_supervisor(
+                            supervisor,
+                            Some(&ui),
+                            SupervisorEvent::AudioServerRestart {
+                                reason: error.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            if is_follow {
                 capture = None;
                 resolved.send_replace(None);
                 route_state.clear_active_capture();
@@ -970,9 +1419,10 @@ fn serve(
                     });
                 }
             } else {
-                if let Some(capture) = capture.as_mut() {
-                    let _ = capture.set_active(false);
-                }
+                capture = None;
+                resolved.send_replace(None);
+                route_state.clear_active_capture();
+                explicit_recover_gen = None;
                 fault.store(true, Ordering::Release);
                 wake.signal();
             }
@@ -980,11 +1430,49 @@ fn serve(
         if let Some(r) = &render {
             let result = r.write_period(&mut consumer, &mut demand, &reset, &mut mono, &mut stereo);
             if let Err(error) = result {
-                warning!("{error}");
+                let kind = classify_error(error.as_ref());
+                match wasapi_policy::error_remediation(kind) {
+                    Some(remediation) => warning!(
+                        "virtual microphone write failed ({kind:?}): {error} ({remediation})"
+                    ),
+                    None => warning!("virtual microphone write failed: {error}"),
+                }
+                match kind {
+                    WasapiErrorKind::DeviceInUse => dispatch_supervisor(
+                        supervisor,
+                        Some(&ui),
+                        SupervisorEvent::Fault {
+                            code: "device_in_use".to_string(),
+                            remediation: wasapi_policy::error_remediation(kind)
+                                .unwrap_or("VB-CABLE is in use")
+                                .to_string(),
+                        },
+                    ),
+                    WasapiErrorKind::ServiceNotRunning => dispatch_supervisor(
+                        supervisor,
+                        Some(&ui),
+                        SupervisorEvent::AudioServerRestart {
+                            reason: format!("service_not_running: {error}"),
+                        },
+                    ),
+                    WasapiErrorKind::DeviceInvalidated => dispatch_supervisor(
+                        supervisor,
+                        Some(&ui),
+                        SupervisorEvent::DeviceUnplugged {
+                            endpoint_id: "vb-cable".to_string(),
+                            fallback_available: true,
+                        },
+                    ),
+                    WasapiErrorKind::Other => {}
+                }
                 render = None;
                 mic_available.store(false, Ordering::Release);
                 ui.set_mic_available(false);
                 consumer.clear();
+                if !mic_open_in_flight {
+                    let _ = device_notify.send(DeviceWork::OpenMicSink);
+                    mic_open_in_flight = true;
+                }
             }
         }
         wake.signal();
@@ -1000,7 +1488,14 @@ fn serve(
         }
         // SAFETY: each handle stays open across the wait: the signal for the
         // whole loop, the device events while `render` and `capture` own them.
-        let waited = unsafe { WaitForMultipleObjects(count as u32, events.as_ptr(), 0, INFINITE) };
+        let waited = unsafe {
+            WaitForMultipleObjects(
+                count as u32,
+                events.as_ptr(),
+                0,
+                wasapi_policy::LOOPBACK_WAIT_TIMEOUT_MS,
+            )
+        };
         if waited == WAIT_FAILED {
             audio_error = Some(
                 format!(
@@ -1011,10 +1506,24 @@ fn serve(
             );
             break;
         }
+        if waited == WAIT_TIMEOUT {
+            continue;
+        }
     }
     let mut backend_err = audio_error;
     if backend_err.is_none() && worker_disconnected {
         backend_err = Some("the device thread stopped".into());
+    }
+    if STOP.load(Ordering::Acquire) {
+        dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::Stop);
+    } else if let Some(err) = backend_err.as_ref() {
+        dispatch_supervisor(
+            supervisor,
+            Some(&ui),
+            SupervisorEvent::AudioServerRestart {
+                reason: err.to_string(),
+            },
+        );
     }
     backend_closed.store(true, Ordering::Release);
     let engine_finish = network.finish();
@@ -1084,6 +1593,7 @@ mod tests {
                     generation: 7,
                     capture: None,
                     capture_id: None,
+                    ..
                 } => break,
                 Ready::CaptureOpened { .. } => panic!("unexpected capture open"),
                 _ => {}

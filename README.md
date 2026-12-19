@@ -27,8 +27,9 @@ The desktop service is written in Rust and runs on Linux (PipeWire or PulseAudio
 
 ### Launch Film (30s, 1080p60)
 
-<!-- Drag and drop media/fframes/deliverables/omamic-v0.1-launch-1080p60.mp4 into GitHub's README or release editor to embed the native player -->
-![omamic Launch Film Poster — Mic LIVE + PC Audio LISTENING](docs/media/launch-video-poster.png)
+[![omamic Launch Film Poster — Mic LIVE + PC Audio LISTENING](docs/media/launch-video-poster.png)](https://files.m4marvin.com/omamic/omamic-v0.1-launch-1080p60.mp4)
+
+[Watch the 1080p60 launch film](https://files.m4marvin.com/omamic/omamic-v0.1-launch-1080p60.mp4) · [Try the live interactive site](https://omamic.m4marvin.com/)
 
 ---
 

@@ -4,7 +4,7 @@
 set -eu
 out=$1
 version=${2:-$(gh release view --json tagName --jq .tagName)}
-version=${version
+version=${version#v}
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
 cp -R "$root/site/." "$out"

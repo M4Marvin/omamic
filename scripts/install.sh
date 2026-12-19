@@ -1,107 +1,42 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
-# omamic Linux installer
-# Animated osaka-jade dual-channel hardware bridge UI with single-sudo architecture.
+# omamic Linux installer (strict POSIX sh)
+# Animated osaka-jade dual-channel hardware bridge UI, strict SHA-256 verification
+# before extraction or sudo, single-sudo system installs, and self-contained --uninstall.
 
-readonly REPO="M4Marvin/omamic"
-readonly DEFAULT_VERSION="0.7.0"
-readonly SERVICE_NAME="omamic.service"
-readonly FIREWALL_QUIC_PORT="47165"
-readonly FIREWALL_MDNS_PORT="5353"
-readonly BOX_HEIGHT=9
-readonly BOX_WIDTH=58
+REPO="M4Marvin/omamic"
+DEFAULT_VERSION="0.7.0"
+SERVICE_NAME="omamic.service"
+FIREWALL_QUIC_PORT="47165"
+FIREWALL_MDNS_PORT="5353"
+BOX_HEIGHT=9
+BOX_WIDTH=58
 
-# Options
-MODE="system"
-REQUESTED_VERSION=""
-LOCAL_BIN=""
-LOCAL_TARBALL=""
-LOCAL_SHA256SUMS=""
-DO_FIREWALL=1
-NO_ANIM=0
-QUIET=0
-YES=0
-DRY_RUN=0
-DO_UNINSTALL=0
-PURGE=0
-
-# Runtime state
-WORK_DIR=""
-CURSOR_HIDDEN=0
-ANIM_ENABLED=0
-COLOR_ENABLED=0
-COLOR_DEPTH=0
-UI_DRAWN=0
-BG_PID=""
-USED_SUDO=0
-TOTAL_STEPS=5
-LOG_PREFIX="[omamic]"
-
-# Detected platform / state metadata
-ARCH=""
-DISTRO="Linux"
-IS_NIXOS=0
-PIPEWIRE_STATUS="unknown"
-RESOLVED_VERSION="${DEFAULT_VERSION}"
-TAG=""
-SRC_BIN=""
-SRC_UNIT=""
-RENDERED_UNIT=""
-BIN_DIR=""
-BIN_PATH=""
-UNIT_DIR=""
-UNIT_PATH=""
-FW_KIND="none"
-FW_STATUS="not checked"
-SVC_STATUS="pending"
-DOCTOR_STATUS="skipped"
-STEP_DETAIL=""
-ACTIVE_FRAME=0
-LAST_PROGRESS_LABEL=""
-COMPLETED_STEPS=0
-CURRENT_STEP_START_MS=0
-
-# Palette escape codes (populated by init_theme)
-C_RESET=""
-C_BOLD=""
-C_BG_CANVAS=""
-C_EMERALD=""
-C_EMERALD_BRIGHT=""
-C_BONE=""
-C_STEEL=""
-C_RED=""
-HLINE=""
+# Options & runtime state
+MODE="system"; MODE_EXPLICIT=0; REQUESTED_VERSION=""; LOCAL_BIN=""
+LOCAL_TARBALL=""; LOCAL_SHA256SUMS=""; DO_FIREWALL=1; NO_ANIM=0
+QUIET=0; YES=0; DRY_RUN=0; DO_UNINSTALL=0; PURGE=0
+WORK_DIR=""; CURSOR_HIDDEN=0; ANIM_ENABLED=0; COLOR_ENABLED=0; COLOR_DEPTH=0
+UI_DRAWN=0; BG_PID=""; USED_SUDO=0; TOTAL_STEPS=5; ACTIVE_FRAME=0
+COMPLETED_STEPS=0; CURRENT_STEP_START_MS=0; LAST_PROGRESS_LABEL=""
+ARCH=""; DISTRO="Linux"; IS_NIXOS=0; PIPEWIRE_STATUS="unknown"
+RESOLVED_VERSION="$DEFAULT_VERSION"; TAG=""; SRC_BIN=""; SRC_UNIT=""
+RENDERED_UNIT=""; BIN_DIR=""; BIN_PATH=""; UNIT_DIR=""; UNIT_PATH=""
+FW_KIND="none"; FW_STATUS="not checked"; SVC_STATUS="pending"
+DOCTOR_STATUS="skipped"; STEP_DETAIL=""
+C_RESET=""; C_BOLD=""; C_BG_CANVAS=""; C_EMERALD=""
+C_EMERALD_BRIGHT=""; C_BONE=""; C_STEEL=""; C_RED=""; HLINE=""
 
 cleanup() {
-  if [[ -n "${BG_PID}" ]]; then
-    kill "${BG_PID}" 2>/dev/null || true
-    wait "${BG_PID}" 2>/dev/null || true
-    BG_PID=""
+  if [ -n "$BG_PID" ]; then kill "$BG_PID" 2>/dev/null || true; wait "$BG_PID" 2>/dev/null || true; BG_PID=""; fi
+  if [ "$CURSOR_HIDDEN" -eq 1 ] || [ "$ANIM_ENABLED" -eq 1 ] || [ "$COLOR_ENABLED" -eq 1 ]; then
+    printf '\033[?25h\033[0m'; CURSOR_HIDDEN=0; ANIM_ENABLED=0; COLOR_ENABLED=0
   fi
-  if (( CURSOR_HIDDEN )) || (( ANIM_ENABLED )); then
-    printf '\033[?25h\033[0m'
-    CURSOR_HIDDEN=0
-    ANIM_ENABLED=0
-  fi
-  if [[ -n "${WORK_DIR}" && -d "${WORK_DIR}" ]]; then
-    rm -rf "${WORK_DIR}"
-    WORK_DIR=""
-  fi
+  if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then rm -rf "$WORK_DIR"; WORK_DIR=""; fi
 }
-
-on_int() {
-  cleanup
-  printf '\n%s Interrupted.\n' "${LOG_PREFIX}" >&2
-  exit 130
-}
-
-on_term() {
-  cleanup
-  printf '\n%s Terminated.\n' "${LOG_PREFIX}" >&2
-  exit 143
-}
-
+on_int() { cleanup; printf '\n[omamic] Interrupted.\n' >&2; exit 130; }
+on_term() { cleanup; printf '\n[omamic] Terminated.\n' >&2; exit 143; }
 trap cleanup EXIT
 trap on_int INT
 trap on_term TERM
@@ -109,16 +44,13 @@ trap on_term TERM
 usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
-
 Install the omamic local-only wireless microphone & PC audio bridge on Linux.
 
 Options:
   --user                   Install for current user only (zero sudo):
-                             ~/.local/bin/omamic
-                             ~/.config/systemd/user/omamic.service
+                             ~/.local/bin/omamic, ~/.config/systemd/user/omamic.service
   --system                 Install system-wide (default, single sudo):
-                             /usr/local/bin/omamic
-                             /usr/local/lib/systemd/user/omamic.service
+                             /usr/local/bin/omamic, /usr/local/lib/systemd/user/omamic.service
   --version <tag>          Install a specific release tag (default: latest / 0.7.0)
   --local-bin <path>       Install a local omamic binary directly (offline/CI)
   --local-tarball <path>   Install from a local release tarball (requires --sha256sums)
@@ -126,630 +58,343 @@ Options:
   --no-firewall            Skip firewall inspection and rule changes
   --no-anim                Disable terminal animation and ANSI colors
   --quiet                  Minimal plain-text output (implies --no-anim)
-  --yes                    Non-interactive mode (implies --no-anim)
+  --yes, -y                Non-interactive mode (implies --no-anim)
   --dry-run                Preview actions without downloading or modifying the system
-  --uninstall              Delegate to uninstall.sh to remove omamic
+  --uninstall              Remove omamic (self-contained; works when piped)
   --purge                  With --uninstall, also remove config and paired keys
   -h, --help               Show this help message and exit
 EOF
 }
 
 die() {
-  if (( ANIM_ENABLED )) && (( UI_DRAWN )); then
-    UI_DRAWN=0
-    printf '\n'
-  fi
-  if (( COLOR_ENABLED )); then
-    printf '%sError:%s %s\n' "${C_RED}${C_BOLD}" "${C_RESET}" "$*" >&2
+  if [ "$ANIM_ENABLED" -eq 1 ] && [ "$UI_DRAWN" -eq 1 ]; then UI_DRAWN=0; printf '\n'; fi
+  if [ "$COLOR_ENABLED" -eq 1 ]; then
+    printf '%sError:%s %s\n' "${C_RED}${C_BOLD}" "$C_RESET" "$*" >&2
   else
     printf 'omamic: error: %s\n' "$*" >&2
   fi
   exit 1
 }
 
-warn_msg() {
-  if (( QUIET )); then
-    return 0
-  fi
-  if (( COLOR_ENABLED )); then
-    printf '  %s!%s %s\n' "${C_RED}" "${C_RESET}" "$*" >&2
-  else
-    printf '  ! %s\n' "$*" >&2
-  fi
-}
-
 info_msg() {
-  if (( QUIET )); then
-    return 0
-  fi
-  if (( COLOR_ENABLED )); then
-    printf '  %s·%s %s\n' "${C_STEEL}" "${C_RESET}" "$*"
+  [ "$QUIET" -eq 1 ] && return 0
+  if [ "$COLOR_ENABLED" -eq 1 ]; then
+    printf '  %s·%s %s\n' "$C_STEEL" "$C_RESET" "$*"
   else
     printf '  - %s\n' "$*"
   fi
 }
 
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+shell_quote() { printf "'"; printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
+meta_set() { printf '%s=%s\n' "$2" "$(shell_quote "$3")" >> "$1"; }
+
 init_theme() {
-  ANIM_ENABLED=1
-  COLOR_ENABLED=1
-
-  if [[ -n "${NO_COLOR:-}" ]] ||
-     [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]] ||
-     [[ "${TERM:-}" == "dumb" || -z "${TERM:-}" ]] ||
-     (( NO_ANIM )) || (( QUIET )) || (( YES )) ||
-     [[ ! -t 1 ]]; then
-    ANIM_ENABLED=0
-    COLOR_ENABLED=0
-    return 0
+  if [ -n "${NO_COLOR:-}" ] || [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ] ||
+     [ "${TERM:-}" = "dumb" ] || [ -z "${TERM:-}" ] ||
+     [ "$NO_ANIM" -eq 1 ] || [ "$QUIET" -eq 1 ] || [ "$YES" -eq 1 ] || [ ! -t 1 ]; then
+    ANIM_ENABLED=0; COLOR_ENABLED=0; return 0
   fi
-
-  local ct
-  ct="${COLORTERM:-}"
-  if [[ "${ct}" == "truecolor" || "${ct}" == "24bit" ]]; then
-    COLOR_DEPTH=24
-  elif command -v tput >/dev/null 2>&1; then
-    local cols
-    cols=$(tput colors 2>/dev/null || echo 0)
-    if [[ "${cols}" =~ ^[0-9]+$ ]] && (( cols >= 256 )); then
-      COLOR_DEPTH=256
-    elif [[ "${cols}" =~ ^[0-9]+$ ]] && (( cols >= 8 )); then
-      COLOR_DEPTH=16
-    else
-      COLOR_DEPTH=0
-    fi
-  else
-    COLOR_DEPTH=16
-  fi
-
-  if (( COLOR_DEPTH == 24 )); then
-    C_RESET=$'\033[0m'
-    C_BOLD=$'\033[1m'
-    C_BG_CANVAS=$'\033[48;2;17;28;24m'      # #111c18
-    C_EMERALD=$'\033[38;2;84;158;106m'     # #549e6a
-    C_EMERALD_BRIGHT=$'\033[38;2;114;196;140m' # #72c48c
-    C_BONE=$'\033[38;2;216;226;220m'       # #d8e2dc
-    C_STEEL=$'\033[38;2;92;111;101m'       # #5c6f65
-    C_RED=$'\033[38;2;224;108;117m'        # #e06c75
-  elif (( COLOR_DEPTH == 256 )); then
-    C_RESET=$'\033[0m'
-    C_BOLD=$'\033[1m'
-    C_BG_CANVAS=$'\033[48;5;234m'
-    C_EMERALD=$'\033[38;5;71m'
-    C_EMERALD_BRIGHT=$'\033[38;5;114m'
-    C_BONE=$'\033[38;5;253m'
-    C_STEEL=$'\033[38;5;242m'
-    C_RED=$'\033[38;5;168m'
-  elif (( COLOR_DEPTH == 16 )); then
-    C_RESET=$'\033[0m'
-    C_BOLD=$'\033[1m'
-    C_BG_CANVAS=""
-    C_EMERALD=$'\033[32m'
-    C_EMERALD_BRIGHT=$'\033[92m'
-    C_BONE=$'\033[37m'
-    C_STEEL=$'\033[90m'
-    C_RED=$'\033[31m'
-  else
-    ANIM_ENABLED=0
-    COLOR_ENABLED=0
-  fi
-
-  local _i
-  HLINE=""
-  for (( _i = 0; _i < BOX_WIDTH; _i++ )); do
-    HLINE="${HLINE}─"
-  done
+  case "${COLORTERM:-}" in
+    truecolor|24bit) COLOR_DEPTH=24 ;;
+    *)
+      if command -v tput >/dev/null 2>&1; then
+        _cols=$(tput colors 2>/dev/null || printf '0')
+        if is_uint "$_cols" && [ "$_cols" -ge 256 ]; then COLOR_DEPTH=256
+        elif is_uint "$_cols" && [ "$_cols" -ge 8 ]; then COLOR_DEPTH=16
+        else COLOR_DEPTH=0; fi
+      else COLOR_DEPTH=16; fi ;;
+  esac
+  _esc=$(printf '\033'); C_RESET="${_esc}[0m"; C_BOLD="${_esc}[1m"
+  case "$COLOR_DEPTH" in
+    24)
+      C_BG_CANVAS="${_esc}[48;2;17;28;24m"; C_EMERALD="${_esc}[38;2;84;158;106m"
+      C_EMERALD_BRIGHT="${_esc}[38;2;114;196;140m"; C_BONE="${_esc}[38;2;216;226;220m"
+      C_STEEL="${_esc}[38;2;92;111;101m"; C_RED="${_esc}[38;2;224;108;117m" ;;
+    256)
+      C_BG_CANVAS="${_esc}[48;5;234m"; C_EMERALD="${_esc}[38;5;71m"
+      C_EMERALD_BRIGHT="${_esc}[38;5;114m"; C_BONE="${_esc}[38;5;253m"
+      C_STEEL="${_esc}[38;5;242m"; C_RED="${_esc}[38;5;168m" ;;
+    16)
+      C_BG_CANVAS=""; C_EMERALD="${_esc}[32m"; C_EMERALD_BRIGHT="${_esc}[92m"
+      C_BONE="${_esc}[37m"; C_STEEL="${_esc}[90m"; C_RED="${_esc}[31m" ;;
+    *) ANIM_ENABLED=0; COLOR_ENABLED=0; return 0 ;;
+  esac
+  ANIM_ENABLED=1; COLOR_ENABLED=1; HLINE=""; _i=0
+  while [ "$_i" -lt "$BOX_WIDTH" ]; do HLINE="${HLINE}─"; _i=$(( _i + 1 )); done
 }
 
 now_ms() {
-  local ts
-  ts=$(date +%s%3N 2>/dev/null || true)
-  if [[ "${ts}" =~ ^[0-9]+$ ]]; then
-    printf '%s' "${ts}"
-  else
-    printf '%s000' "$(date +%s)"
-  fi
-}
-
-term_cols() {
-  local cols="${COLUMNS:-}"
-  if [[ -z "${cols}" ]] && command -v tput >/dev/null 2>&1; then
-    cols=$(tput cols 2>/dev/null || true)
-  fi
-  if [[ ! "${cols}" =~ ^[0-9]+$ ]] || (( cols < 64 )); then
-    cols=80
-  fi
-  printf '%s' "${cols}"
+  _ts=$(date +%s%3N 2>/dev/null || true)
+  if is_uint "$_ts"; then printf '%s' "$_ts"; else printf '%s000' "$(date +%s)"; fi
 }
 
 pad_left() {
-  local total_width cols pad
-  total_width=$((BOX_WIDTH + 2))
-  cols=$(term_cols)
-  if (( cols > total_width )); then
-    pad=$(( (cols - total_width) / 2 ))
-  else
-    pad=0
-  fi
-  printf '%*s' "${pad}" ''
+  _tc="${COLUMNS:-}"
+  if [ -z "$_tc" ] && command -v tput >/dev/null 2>&1; then _tc=$(tput cols 2>/dev/null || true); fi
+  if ! is_uint "$_tc" || [ "$_tc" -lt 64 ]; then _tc=80; fi
+  _pad=0; _tw=$(( BOX_WIDTH + 2 ))
+  if [ "$_tc" -gt "$_tw" ]; then _pad=$(( (_tc - _tw) / 2 )); fi
+  printf '%*s' "$_pad" ''
 }
 
 box_row() {
-  local content="$1"
-  local visible_len="$2"
-  local pad_right
-  pad_right=$((BOX_WIDTH - visible_len))
-  if (( pad_right < 0 )); then
-    pad_right=0
+  _pr=$(( BOX_WIDTH - $2 )); if [ "$_pr" -lt 0 ]; then _pr=0; fi
+  printf '%s%s%s│%s%s%*s%s%s│%s\033[K\n' "$(pad_left)" "$C_BG_CANVAS" "$C_STEEL" \
+    "${C_RESET}${C_BG_CANVAS}" "$1" "$_pr" '' "${C_BG_CANVAS}${C_STEEL}" "" "$C_RESET"
+}
+
+truncate_str() {
+  if [ "${#1}" -gt "$2" ] && [ "$2" -gt 3 ]; then
+    printf '%s…' "$(printf '%s' "$1" | cut -c1-"$(( $2 - 1 ))")"
+  else
+    printf '%s' "$1"
   fi
-  local margin
-  margin=$(pad_left)
-  printf '%s%s%s│%s%s%*s%s%s│%s\033[K\n' \
-    "${margin}" "${C_BG_CANVAS}" "${C_STEEL}" "${C_RESET}${C_BG_CANVAS}" \
-    "${content}" "${pad_right}" '' "${C_BG_CANVAS}${C_STEEL}" "" "${C_RESET}"
 }
 
 draw_bridge_frame() {
-  local frame="$1"
-  local step_num="$2"
-  local step_label="$3"
-  local elapsed_ms="$4"
-
-  local margin
-  margin=$(pad_left)
-
-  # Spinner
-  local spinners=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-  local sp_idx=$(( frame % 10 ))
-  local sp="${spinners[${sp_idx}]}"
-
-  # Animated dual-channel meters (8 slots)
-  local pos=$(( frame % 8 ))
-  local phone_bar=""
-  local pc_bar=""
-  local i
-  for (( i = 0; i < 8; i++ )); do
-    local d=$(( (i - pos + 8) % 8 ))
-    if (( d < 5 )); then
-      phone_bar="${phone_bar}█"
-    else
-      phone_bar="${phone_bar}░"
-    fi
-    local rp=$(( (7 - pos) ))
-    local rd=$(( (i - rp + 8) % 8 ))
-    if (( rd < 5 )); then
-      pc_bar="${pc_bar}█"
-    else
-      pc_bar="${pc_bar}░"
-    fi
-  done
-
-  # Progress bar (16 slots)
-  local prog_slots=16
-  local filled=$(( (COMPLETED_STEPS * prog_slots) / TOTAL_STEPS ))
-  local prog_bar=""
-  for (( i = 0; i < prog_slots; i++ )); do
-    if (( i < filled )); then
-      prog_bar="${prog_bar}▓"
-    else
-      prog_bar="${prog_bar}░"
-    fi
-  done
-  local pct=$(( (COMPLETED_STEPS * 100) / TOTAL_STEPS ))
-
-  # Pulse marker on channel arrows
-  local pulse_a="───"
-  local pulse_b="───"
-  case $(( frame % 6 )) in
-    0) pulse_a="━──"; pulse_b="───" ;;
-    1) pulse_a="─━─"; pulse_b="───" ;;
-    2) pulse_a="──━"; pulse_b="───" ;;
-    3) pulse_a="───"; pulse_b="━──" ;;
-    4) pulse_a="───"; pulse_b="─━─" ;;
-    5) pulse_a="───"; pulse_b="──━" ;;
+  _fr="$1"; _snum="$2"; _slabel="$3"; _ems="$4"; _m=$(pad_left)
+  case $(( _fr % 10 )) in
+    0) _sp='⠋';; 1) _sp='⠙';; 2) _sp='⠹';; 3) _sp='⠸';; 4) _sp='⠼';;
+    5) _sp='⠴';; 6) _sp='⠦';; 7) _sp='⠧';; 8) _sp='⠇';; *) _sp='⠏';;
   esac
-
-  if (( UI_DRAWN )); then
-    printf '\033[%dA' "${BOX_HEIGHT}"
-  fi
-
-  # Line 1: top border
-  printf '%s%s%s╭%s╮%s\033[K\n' "${margin}" "${C_BG_CANVAS}" "${C_EMERALD}" "${HLINE}" "${C_RESET}"
-
-  # Line 2: header
-  local title_plain="  omamic v${RESOLVED_VERSION}  "
-  local badge_plain="LOCAL-ONLY AUDIO BRIDGE  "
-  local hdr_gap=$(( BOX_WIDTH - ${#title_plain} - ${#badge_plain} ))
-  if (( hdr_gap < 1 )); then hdr_gap=1; fi
-  local hdr_vis=$(( ${#title_plain} + hdr_gap + ${#badge_plain} ))
-  local hdr_content
-  hdr_content=$(printf '%s%s  omamic v%s  %s%*s%sLOCAL-ONLY AUDIO BRIDGE  %s' \
-    "${C_BOLD}" "${C_EMERALD_BRIGHT}" "${RESOLVED_VERSION}" "${C_RESET}${C_BG_CANVAS}" \
-    "${hdr_gap}" '' "${C_STEEL}" "${C_RESET}${C_BG_CANVAS}")
-  box_row "${hdr_content}" "${hdr_vis}"
-
-  # Line 3: divider
-  printf '%s%s%s├%s┤%s\033[K\n' "${margin}" "${C_BG_CANVAS}" "${C_STEEL}" "${HLINE}" "${C_RESET}"
-
-  # Line 4: phone -> PC channel
-  # "  PHONE [████████] ─── QUIC 48kHz ───▶ [████████] PC      "
-  local ch1_plain="  PHONE [12345678] --- QUIC 48kHz ---> [12345678] PC"
-  local ch1_content
-  ch1_content=$(printf '  %sPHONE%s %s[%s%s%s%s]%s %s%s%s %sQUIC 48kHz%s %s%s▶%s %s[%s%s%s%s]%s %sPC%s' \
-    "${C_BONE}${C_BOLD}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_STEEL}" "${C_EMERALD_BRIGHT}" "${phone_bar}" "${C_RESET}${C_BG_CANVAS}" "${C_STEEL}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_EMERALD}" "${pulse_a}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_BONE}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_EMERALD}" "${pulse_b}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_STEEL}" "${C_EMERALD}" "${pc_bar}" "${C_RESET}${C_BG_CANVAS}" "${C_STEEL}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_BONE}${C_BOLD}" "${C_RESET}${C_BG_CANVAS}")
-  box_row "${ch1_content}" "${#ch1_plain}"
-
-  # Line 5: mic TX / PC audio RX / loopback labels
-  local ch2_plain="         MIC TX ↑ ◀── PC AUDIO RX ── LOOPBACK ↓"
-  local ch2_arrow_l="◀──"
-  local ch2_arrow_r="──"
-  if (( (frame / 3) % 2 == 0 )); then
-    ch2_arrow_l="◀─━"
-    ch2_arrow_r="━─"
-  else
-    ch2_arrow_l="◀━─"
-    ch2_arrow_r="─━"
-  fi
-  local ch2_content
-  ch2_content=$(printf '         %sMIC TX ↑%s %s%s%s %sPC AUDIO RX%s %s%s%s %sLOOPBACK ↓%s' \
-    "${C_EMERALD_BRIGHT}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_EMERALD}" "${ch2_arrow_l}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_STEEL}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_EMERALD}" "${ch2_arrow_r}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_EMERALD_BRIGHT}" "${C_RESET}${C_BG_CANVAS}")
-  box_row "${ch2_content}" "${#ch2_plain}"
-
-  # Line 6: divider
-  printf '%s%s%s├%s┤%s\033[K\n' "${margin}" "${C_BG_CANVAS}" "${C_STEEL}" "${HLINE}" "${C_RESET}"
-
-  # Line 7: progress summary
-  local prog_suffix
-  prog_suffix=$(printf ' %d/%d  %3d%%' "${COMPLETED_STEPS}" "${TOTAL_STEPS}" "${pct}")
-  local prog_note="${LAST_PROGRESS_LABEL}"
-  local max_note=$(( BOX_WIDTH - 4 - prog_slots - ${#prog_suffix} - 3 ))
-  if (( ${#prog_note} > max_note )) && (( max_note > 3 )); then
-    prog_note="${prog_note:0:$((max_note - 1))}…"
-  fi
-  local prog_plain="  [${prog_bar}]${prog_suffix}"
-  local prog_extra=""
-  if [[ -n "${prog_note}" ]]; then
-    prog_plain="${prog_plain} · ${prog_note}"
-    prog_extra=$(printf ' %s· %s%s' "${C_STEEL}" "${prog_note}" "${C_RESET}${C_BG_CANVAS}")
-  fi
-  local prog_content
-  prog_content=$(printf '  %s[%s%s%s%s]%s%s%s%s' \
-    "${C_STEEL}" "${C_EMERALD_BRIGHT}" "${prog_bar}" "${C_RESET}${C_BG_CANVAS}" "${C_STEEL}" \
-    "${C_RESET}${C_BG_CANVAS}" "${C_BONE}" "${prog_suffix}" "${prog_extra}")
-  box_row "${prog_content}" "${#prog_plain}"
-
-  # Line 8: active step + elapsed ms
-  local ms_txt="${elapsed_ms}ms"
-  local prefix_plain="  ${sp} [${step_num}/${TOTAL_STEPS}] "
-  local avail=$(( BOX_WIDTH - ${#prefix_plain} - ${#ms_txt} - 3 ))
-  local lbl="${step_label}"
-  if (( ${#lbl} > avail )) && (( avail > 3 )); then
-    lbl="${lbl:0:$((avail - 1))}…"
-  fi
-  local gap=$(( avail - ${#lbl} + 1 ))
-  if (( gap < 1 )); then gap=1; fi
-  local step_vis=$(( ${#prefix_plain} + ${#lbl} + gap + ${#ms_txt} + 2 ))
-  local step_content
-  step_content=$(printf '  %s%s%s %s[%d/%d]%s %s%s%s%*s%s%s%s  ' \
-    "${C_EMERALD_BRIGHT}" "${sp}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_STEEL}" "${step_num}" "${TOTAL_STEPS}" "${C_RESET}${C_BG_CANVAS}" \
-    "${C_BONE}" "${lbl}" "${C_RESET}${C_BG_CANVAS}" \
-    "${gap}" '' "${C_STEEL}" "${ms_txt}" "${C_RESET}${C_BG_CANVAS}")
-  box_row "${step_content}" "${step_vis}"
-
-  # Line 9: bottom border
-  printf '%s%s%s╰%s╯%s\033[K\n' "${margin}" "${C_BG_CANVAS}" "${C_EMERALD}" "${HLINE}" "${C_RESET}"
-
+  _pos=$(( _fr % 8 )); _rp=$(( 7 - _pos )); _phb=""; _pcb=""; _i=0
+  while [ "$_i" -lt 8 ]; do
+    if [ $(( (_i - _pos + 8) % 8 )) -lt 5 ]; then _phb="${_phb}█"; else _phb="${_phb}░"; fi
+    if [ $(( (_i - _rp + 8) % 8 )) -lt 5 ]; then _pcb="${_pcb}█"; else _pcb="${_pcb}░"; fi
+    _i=$(( _i + 1 ))
+  done
+  _ps=16; _fl=$(( (COMPLETED_STEPS * _ps) / TOTAL_STEPS )); _pb=""; _i=0
+  while [ "$_i" -lt "$_ps" ]; do
+    if [ "$_i" -lt "$_fl" ]; then _pb="${_pb}▓"; else _pb="${_pb}░"; fi
+    _i=$(( _i + 1 ))
+  done
+  _pct=$(( (COMPLETED_STEPS * 100) / TOTAL_STEPS ))
+  _pa="───"; _pba="───"
+  case $(( _fr % 6 )) in
+    0) _pa="━──";; 1) _pa="─━─";; 2) _pa="──━";;
+    3) _pba="━──";; 4) _pba="─━─";; 5) _pba="──━";;
+  esac
+  if [ $(( (_fr / 3) % 2 )) -eq 0 ]; then _al="◀─━"; _ar="━─"; else _al="◀━─"; _ar="─━"; fi
+  _R="${C_RESET}${C_BG_CANVAS}"
+  if [ "$UI_DRAWN" -eq 1 ]; then printf '\033[%dA' "$BOX_HEIGHT"; fi
+  printf '%s%s%s╭%s╮%s\033[K\n' "$_m" "$C_BG_CANVAS" "$C_EMERALD" "$HLINE" "$C_RESET"
+  _tp="  omamic v${RESOLVED_VERSION}  "; _bp="LOCAL-ONLY AUDIO BRIDGE  "
+  _hg=$(( BOX_WIDTH - ${#_tp} - ${#_bp} )); if [ "$_hg" -lt 1 ]; then _hg=1; fi
+  box_row "$(printf '%s%s%s%s%*s%s%s%s' "$C_BOLD" "$C_EMERALD_BRIGHT" "$_tp" "$_R" "$_hg" '' "$C_STEEL" "$_bp" "$_R")" "$(( ${#_tp} + _hg + ${#_bp} ))"
+  printf '%s%s%s├%s┤%s\033[K\n' "$_m" "$C_BG_CANVAS" "$C_STEEL" "$HLINE" "$C_RESET"
+  _c1p="  PHONE [12345678] --- QUIC 48kHz ---> [12345678] PC"
+  box_row "$(printf '  %sPHONE%s %s[%s%s%s%s]%s %s%s%s %sQUIC 48kHz%s %s%s▶%s %s[%s%s%s%s]%s %sPC%s' \
+    "${C_BONE}${C_BOLD}" "$_R" "$C_STEEL" "$C_EMERALD_BRIGHT" "$_phb" "$_R" "$C_STEEL" "$_R" \
+    "$C_EMERALD" "$_pa" "$_R" "$C_BONE" "$_R" "$C_EMERALD" "$_pba" "$_R" \
+    "$C_STEEL" "$C_EMERALD" "$_pcb" "$_R" "$C_STEEL" "$_R" "${C_BONE}${C_BOLD}" "$_R")" "${#_c1p}"
+  _c2p="         MIC TX ↑ ◀── PC AUDIO RX ── LOOPBACK ↓"
+  box_row "$(printf '         %sMIC TX ↑%s %s%s%s %sPC AUDIO RX%s %s%s%s %sLOOPBACK ↓%s' \
+    "$C_EMERALD_BRIGHT" "$_R" "$C_EMERALD" "$_al" "$_R" "$C_STEEL" "$_R" "$C_EMERALD" "$_ar" "$_R" "$C_EMERALD_BRIGHT" "$_R")" "${#_c2p}"
+  printf '%s%s%s├%s┤%s\033[K\n' "$_m" "$C_BG_CANVAS" "$C_STEEL" "$HLINE" "$C_RESET"
+  _psuf=$(printf ' %d/%d  %3d%%' "$COMPLETED_STEPS" "$TOTAL_STEPS" "$_pct")
+  _pnote=$(truncate_str "$LAST_PROGRESS_LABEL" "$(( BOX_WIDTH - 4 - _ps - ${#_psuf} - 3 ))")
+  _pp="  [${_pb}]${_psuf}"; _pe=""
+  if [ -n "$_pnote" ]; then _pp="${_pp} · ${_pnote}"; _pe=$(printf ' %s· %s%s' "$C_STEEL" "$_pnote" "$_R"); fi
+  box_row "$(printf '  %s[%s%s%s%s]%s%s%s%s' "$C_STEEL" "$C_EMERALD_BRIGHT" "$_pb" "$_R" "$C_STEEL" "$_R" "$C_BONE" "$_psuf" "$_pe")" "${#_pp}"
+  _mt="${_ems}ms"; _pre="  ${_sp} [${_snum}/${TOTAL_STEPS}] "; _av=$(( BOX_WIDTH - ${#_pre} - ${#_mt} - 3 ))
+  _lb=$(truncate_str "$_slabel" "$_av"); _sg=$(( _av - ${#_lb} + 1 )); if [ "$_sg" -lt 1 ]; then _sg=1; fi
+  box_row "$(printf '  %s%s%s %s[%d/%d]%s %s%s%s%*s%s%s%s  ' \
+    "$C_EMERALD_BRIGHT" "$_sp" "$_R" "$C_STEEL" "$_snum" "$TOTAL_STEPS" "$_R" "$C_BONE" "$_lb" "$_R" "$_sg" '' "$C_STEEL" "$_mt" "$_R")" \
+    "$(( ${#_pre} + ${#_lb} + _sg + ${#_mt} + 2 ))"
+  printf '%s%s%s╰%s╯%s\033[K\n' "$_m" "$C_BG_CANVAS" "$C_EMERALD" "$HLINE" "$C_RESET"
   UI_DRAWN=1
 }
 
 lock_step_line() {
-  local ok="$1"
-  local step_num="$2"
-  local label="$3"
-  local elapsed_ms="$4"
-  local detail="${5:-}"
-
-  if (( QUIET )) && (( ok )); then
-    return 0
-  fi
-
-  local margin=""
-  if (( ANIM_ENABLED )); then
-    margin=$(pad_left)
-    if (( UI_DRAWN )); then
-      printf '\033[%dA' "${BOX_HEIGHT}"
-      UI_DRAWN=0
-    fi
-    if (( ok )); then
-      printf '%s%s✓%s %s[%d/%d]%s %s%s%s' \
-        "${margin}" "${C_EMERALD_BRIGHT}" "${C_RESET}" \
-        "${C_STEEL}" "${step_num}" "${TOTAL_STEPS}" "${C_RESET}" \
-        "${C_BONE}" "${label}" "${C_RESET}"
-    else
-      printf '%s%s✗%s %s[%d/%d]%s %s%s%s' \
-        "${margin}" "${C_RED}" "${C_RESET}" \
-        "${C_STEEL}" "${step_num}" "${TOTAL_STEPS}" "${C_RESET}" \
-        "${C_RED}" "${label}" "${C_RESET}"
-    fi
-    if [[ -n "${detail}" ]]; then
-      printf ' %s(%s)%s' "${C_STEEL}" "${detail}" "${C_RESET}"
-    fi
-    printf ' %s%sms%s\033[K\n' "${C_STEEL}" "${elapsed_ms}" "${C_RESET}"
+  _ok="$1"; _snum="$2"; _label="$3"; _ems="$4"; _detail="${5:-}"
+  if [ "$QUIET" -eq 1 ] && [ "$_ok" -eq 1 ]; then return 0; fi
+  if [ "$ANIM_ENABLED" -eq 1 ]; then
+    if [ "$UI_DRAWN" -eq 1 ]; then printf '\033[%dA' "$BOX_HEIGHT"; UI_DRAWN=0; fi
+    _sym="✓"; _sc="$C_EMERALD_BRIGHT"; _tc="$C_BONE"
+    if [ "$_ok" -ne 1 ]; then _sym="✗"; _sc="$C_RED"; _tc="$C_RED"; fi
+    printf '%s%s%s%s %s[%d/%d]%s %s%s%s' "$(pad_left)" "$_sc" "$_sym" "$C_RESET" "$C_STEEL" "$_snum" "$TOTAL_STEPS" "$C_RESET" "$_tc" "$_label" "$C_RESET"
+    if [ -n "$_detail" ]; then printf ' %s(%s)%s' "$C_STEEL" "$_detail" "$C_RESET"; fi
+    printf ' %s%sms%s\033[K\n' "$C_STEEL" "$_ems" "$C_RESET"
   else
-    local status="OK"
-    if (( ! ok )); then
-      status="FAIL"
-    fi
-    if [[ -n "${detail}" ]]; then
-      printf '[%d/%d] %s... %s (%s)\n' "${step_num}" "${TOTAL_STEPS}" "${label}" "${status}" "${detail}"
-    else
-      printf '[%d/%d] %s... %s\n' "${step_num}" "${TOTAL_STEPS}" "${label}" "${status}"
-    fi
+    _st="OK"; if [ "$_ok" -ne 1 ]; then _st="FAIL"; fi
+    if [ -n "$_detail" ]; then printf '[%d/%d] %s... %s (%s)\n' "$_snum" "$TOTAL_STEPS" "$_label" "$_st" "$_detail"
+    else printf '[%d/%d] %s... %s\n' "$_snum" "$TOTAL_STEPS" "$_label" "$_st"; fi
   fi
-}
-
-run_step_bg() {
-  local step_num="$1"
-  local label="$2"
-  local fn_name="$3"
-  local log_file="${WORK_DIR}/step-${step_num}.log"
-  local meta_file="${WORK_DIR}/step-${step_num}.env"
-  : > "${log_file}"
-  : > "${meta_file}"
-
-  STEP_DETAIL=""
-  CURRENT_STEP_START_MS=$(now_ms)
-
-  if (( ANIM_ENABLED )); then
-    if (( ! CURSOR_HIDDEN )); then
-      printf '\033[?25l'
-      CURSOR_HIDDEN=1
-    fi
-
-    (
-      set -euo pipefail
-      "${fn_name}" "${meta_file}" >"${log_file}" 2>&1
-    ) &
-    BG_PID=$!
-
-    local rc=0
-    while kill -0 "${BG_PID}" 2>/dev/null; do
-      local cur_ms elapsed
-      cur_ms=$(now_ms)
-      elapsed=$(( cur_ms - CURRENT_STEP_START_MS ))
-      draw_bridge_frame "${ACTIVE_FRAME}" "${step_num}" "${label}" "${elapsed}"
-      ACTIVE_FRAME=$(( ACTIVE_FRAME + 1 ))
-      sleep 0.06
-    done
-
-    wait "${BG_PID}" || rc=$?
-    BG_PID=""
-
-    local end_ms elapsed
-    end_ms=$(now_ms)
-    elapsed=$(( end_ms - CURRENT_STEP_START_MS ))
-
-    if (( rc == 0 )); then
-      # shellcheck source=/dev/null
-      [[ -s "${meta_file}" ]] && source "${meta_file}"
-      COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 ))
-      lock_step_line 1 "${step_num}" "${label}" "${elapsed}" "${STEP_DETAIL}"
-    else
-      lock_step_line 0 "${step_num}" "${label}" "${elapsed}" "exit ${rc}"
-      printf '\033[?25h\033[0m'
-      CURSOR_HIDDEN=0
-      if [[ -s "${log_file}" ]]; then
-        cat "${log_file}" >&2
-      fi
-      exit "${rc}"
-    fi
-  else
-    local rc=0
-    set +e
-    (
-      set -euo pipefail
-      "${fn_name}" "${meta_file}" >"${log_file}" 2>&1
-    )
-    rc=$?
-    set -e
-    local end_ms elapsed
-    end_ms=$(now_ms)
-    elapsed=$(( end_ms - CURRENT_STEP_START_MS ))
-    if (( rc == 0 )); then
-      # shellcheck source=/dev/null
-      [[ -s "${meta_file}" ]] && source "${meta_file}"
-      COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 ))
-      lock_step_line 1 "${step_num}" "${label}" "${elapsed}" "${STEP_DETAIL}"
-    else
-      lock_step_line 0 "${step_num}" "${label}" "${elapsed}" "exit ${rc}"
-      if [[ -s "${log_file}" ]]; then
-        cat "${log_file}" >&2
-      fi
-      exit "${rc}"
-    fi
-  fi
-}
-
-meta_set() {
-  local meta_file="$1"
-  local key="$2"
-  local val="$3"
-  printf '%s=%q\n' "${key}" "${val}" >> "${meta_file}"
 }
 
 pause_anim() {
-  if (( ANIM_ENABLED )); then
-    if (( UI_DRAWN )); then
-      printf '\033[%dA\033[J' "${BOX_HEIGHT}"
-      UI_DRAWN=0
-    fi
-    if (( CURSOR_HIDDEN )); then
-      printf '\033[?25h\033[0m'
-      CURSOR_HIDDEN=0
-    fi
+  [ "$ANIM_ENABLED" -eq 1 ] || return 0
+  if [ "$UI_DRAWN" -eq 1 ]; then printf '\033[%dA\033[J' "$BOX_HEIGHT"; UI_DRAWN=0; fi
+  if [ "$CURSOR_HIDDEN" -eq 1 ]; then printf '\033[?25h\033[0m'; CURSOR_HIDDEN=0; fi
+}
+
+run_step_bg() {
+  _snum="$1"; _label="$2"; _fn="$3"
+  _log="${WORK_DIR}/step-${_snum}.log"; _meta="${WORK_DIR}/step-${_snum}.env"
+  : > "$_log"; : > "$_meta"
+  STEP_DETAIL=""; CURRENT_STEP_START_MS=$(now_ms); _rc=0
+  if [ "$ANIM_ENABLED" -eq 1 ]; then
+    if [ "$CURSOR_HIDDEN" -eq 0 ]; then printf '\033[?25l'; CURSOR_HIDDEN=1; fi
+    ( set -eu; "$_fn" "$_meta" >"$_log" 2>&1 ) &
+    BG_PID=$!
+    while kill -0 "$BG_PID" 2>/dev/null; do
+      draw_bridge_frame "$ACTIVE_FRAME" "$_snum" "$_label" "$(( $(now_ms) - CURRENT_STEP_START_MS ))"
+      ACTIVE_FRAME=$(( ACTIVE_FRAME + 1 ))
+      sleep 0.06
+    done
+    wait "$BG_PID" || _rc=$?; BG_PID=""
+  else
+    set +e; ( set -eu; "$_fn" "$_meta" >"$_log" 2>&1 ); _rc=$?; set -e
+  fi
+  _elapsed=$(( $(now_ms) - CURRENT_STEP_START_MS ))
+  if [ "$_rc" -eq 0 ]; then
+    # shellcheck disable=SC1090
+    if [ -s "$_meta" ]; then . "$_meta"; fi
+    COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 ))
+    lock_step_line 1 "$_snum" "$_label" "$_elapsed" "$STEP_DETAIL"
+  else
+    lock_step_line 0 "$_snum" "$_label" "$_elapsed" "exit ${_rc}"
+    if [ "$ANIM_ENABLED" -eq 1 ]; then printf '\033[?25h\033[0m'; CURSOR_HIDDEN=0; fi
+    if [ -s "$_log" ]; then cat "$_log" >&2; fi
+    exit "$_rc"
   fi
 }
 
-# --- Platform & Preflight helpers ---
+# --- Platform, verification & firewall helpers ---
+
+has_user_bus() {
+  command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -ne 0 ] || return 1
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+    systemctl --user show-environment >/dev/null 2>&1 && return 0
+  fi
+  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && systemctl --user show-environment >/dev/null 2>&1
+}
+
+ufw_is_active() {
+  command -v ufw >/dev/null 2>&1 || return 1
+  if [ -r /etc/ufw/ufw.conf ] && grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null; then return 0; fi
+  command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ufw 2>/dev/null
+}
+
+firewalld_is_active() {
+  command -v firewall-cmd >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 &&
+    systemctl is-active --quiet firewalld 2>/dev/null
+}
 
 detect_platform_step() {
-  local meta="$1"
-
-  local os_name
-  os_name=$(uname -s)
-  [[ "${os_name}" == "Linux" ]] || {
-    printf 'omamic installer supports Linux only (detected: %s)\n' "${os_name}" >&2
-    return 1
-  }
-
-  local raw_arch
-  raw_arch=$(uname -m)
-  case "${raw_arch}" in
-    x86_64|amd64) arch_val="x86_64" ;;
-    aarch64|arm64) arch_val="aarch64" ;;
-    *)
-      printf 'Unsupported CPU architecture: %s (supported: x86_64, aarch64)\n' "${raw_arch}" >&2
-      return 1
-      ;;
+  _meta="$1"; _os=$(uname -s)
+  if [ "$_os" != "Linux" ]; then printf 'omamic installer supports Linux only (detected: %s)\n' "$_os" >&2; return 1; fi
+  _raw=$(uname -m)
+  case "$_raw" in
+    x86_64|amd64) _arch="x86_64" ;;
+    aarch64|arm64) _arch="aarch64" ;;
+    *) printf 'Unsupported CPU architecture: %s (supported: x86_64, aarch64)\n' "$_raw" >&2; return 1 ;;
   esac
-
-  local distro_val="Linux"
-  local nixos_val=0
-  if [[ -e /etc/NIXOS ]]; then
-    distro_val="NixOS"
-    nixos_val=1
-  elif [[ -r /etc/os-release ]]; then
-    local os_id="" os_id_like="" os_pretty=""
-    # Parse safely without executing arbitrary lines
-    while IFS='=' read -r k v; do
-      v="${v#\"}"
-      v="${v%\"}"
-      case "${k}" in
-        ID) os_id="${v}" ;;
-        ID_LIKE) os_id_like="${v}" ;;
-        PRETTY_NAME) os_pretty="${v}" ;;
-      esac
+  _distro="Linux"; _nixos=0
+  if [ -e /etc/NIXOS ]; then
+    _distro="NixOS"; _nixos=1
+  elif [ -r /etc/os-release ]; then
+    _id=""; _like=""; _pretty=""
+    while IFS='=' read -r _k _v; do
+      _v=${_v#\"}; _v=${_v%\"}
+      case "$_k" in ID) _id="$_v" ;; ID_LIKE) _like="$_v" ;; PRETTY_NAME) _pretty="$_v" ;; esac
     done < /etc/os-release
-
-    if [[ -d /etc/omarchy || "${os_id}" == "omarchy" ]]; then
-      distro_val="Arch/Omarchy"
-    elif [[ "${os_id}" == "arch" || "${os_id_like}" == *"arch"* ]]; then
-      if [[ -d "${HOME}/.config/omarchy" || -d /usr/share/omarchy ]]; then
-        distro_val="Arch/Omarchy"
-      else
-        distro_val="Arch Linux"
-      fi
-    elif [[ "${os_id}" == "fedora" || "${os_id_like}" == *"fedora"* ]]; then
-      distro_val="Fedora"
-    elif [[ "${os_id}" == "ubuntu" || "${os_id}" == "debian" || "${os_id_like}" == *"debian"* || "${os_id_like}" == *"ubuntu"* ]]; then
-      distro_val="Debian/Ubuntu"
-    elif [[ -n "${os_pretty}" ]]; then
-      distro_val="${os_pretty}"
-    fi
+    if [ -d /etc/omarchy ] || [ "$_id" = "omarchy" ]; then _distro="Arch/Omarchy"
+    elif [ "$_id" = "arch" ] || case "$_like" in *arch*) true ;; *) false ;; esac; then
+      if [ -d "${HOME}/.config/omarchy" ] || [ -d /usr/share/omarchy ]; then _distro="Arch/Omarchy"; else _distro="Arch Linux"; fi
+    elif [ "$_id" = "fedora" ] || case "$_like" in *fedora*) true ;; *) false ;; esac; then _distro="Fedora"
+    elif [ "$_id" = "ubuntu" ] || [ "$_id" = "debian" ] || case "$_like" in *debian*|*ubuntu*) true ;; *) false ;; esac; then _distro="Debian/Ubuntu"
+    elif [ -n "$_pretty" ]; then _distro="$_pretty"; fi
   fi
-
-  local pw_val="missing"
-  if command -v pipewire >/dev/null 2>&1 && command -v wireplumber >/dev/null 2>&1; then
-    pw_val="PipeWire + WirePlumber"
-  elif command -v pipewire >/dev/null 2>&1; then
-    pw_val="PipeWire (WirePlumber missing)"
-  elif command -v pw-cli >/dev/null 2>&1; then
-    pw_val="PipeWire CLI"
-  fi
-
-  # Required tools check
-  local tool
-  if [[ -z "${LOCAL_BIN}" ]]; then
-    for tool in tar sha256sum; do
-      command -v "${tool}" >/dev/null 2>&1 || {
-        printf 'Required tool missing: %s\n' "${tool}" >&2
-        return 1
-      }
+  _pw="missing"
+  if command -v pipewire >/dev/null 2>&1 && command -v wireplumber >/dev/null 2>&1; then _pw="PipeWire + WirePlumber"
+  elif command -v pipewire >/dev/null 2>&1; then _pw="PipeWire (WirePlumber missing)"
+  elif command -v pw-cli >/dev/null 2>&1; then _pw="PipeWire CLI"; fi
+  if [ -z "$LOCAL_BIN" ]; then
+    for _t in tar sha256sum; do
+      if ! command -v "$_t" >/dev/null 2>&1; then printf 'Required tool missing: %s\n' "$_t" >&2; return 1; fi
     done
-    if [[ -z "${LOCAL_TARBALL}" ]] && (( ! DRY_RUN )); then
-      command -v curl >/dev/null 2>&1 || {
-        printf 'Required tool missing: curl\n' >&2
-        return 1
-      }
+    if [ -z "$LOCAL_TARBALL" ] && [ "$DRY_RUN" -eq 0 ] && ! command -v curl >/dev/null 2>&1; then
+      printf 'Required tool missing: curl\n' >&2; return 1
     fi
   fi
-
-  meta_set "${meta}" "ARCH" "${arch_val}"
-  meta_set "${meta}" "DISTRO" "${distro_val}"
-  meta_set "${meta}" "IS_NIXOS" "${nixos_val}"
-  meta_set "${meta}" "PIPEWIRE_STATUS" "${pw_val}"
-  meta_set "${meta}" "LAST_PROGRESS_LABEL" "${distro_val} ${arch_val}"
-  meta_set "${meta}" "STEP_DETAIL" "${distro_val} ${arch_val}, ${pw_val}"
+  meta_set "$_meta" ARCH "$_arch"; meta_set "$_meta" DISTRO "$_distro"
+  meta_set "$_meta" IS_NIXOS "$_nixos"; meta_set "$_meta" PIPEWIRE_STATUS "$_pw"
+  meta_set "$_meta" LAST_PROGRESS_LABEL "${_distro} ${_arch}"
+  meta_set "$_meta" STEP_DETAIL "${_distro} ${_arch}, ${_pw}"
 }
 
 verify_sha256_strict() {
-  local archive_path="$1"
-  local sums_path="$2"
-  local archive_name
-  archive_name=$(basename "${archive_path}")
-
-  if [[ ! -f "${archive_path}" ]]; then
-    printf 'Artifact not found: %s\n' "${archive_path}" >&2
-    return 1
-  fi
-  if [[ ! -f "${sums_path}" ]]; then
-    printf 'SHA256SUMS file not found: %s\n' "${sums_path}" >&2
-    return 1
-  fi
-
-  # Extract the exact checksum entry matching archive_name (supports text "  " and binary " *")
-  local expected_hash
-  expected_hash=$(awk -v target="${archive_name}" '
-    NF >= 2 {
-      name = $2
-      sub(/^\*/, "", name)
-      sub(/^\.\//, "", name)
-      if (name == target) {
-        print tolower($1)
-        exit
-      }
-    }
-  ' "${sums_path}")
-
-  if [[ -z "${expected_hash}" ]]; then
-    printf 'No checksum entry found for %s in %s\n' "${archive_name}" "${sums_path}" >&2
-    return 1
-  fi
-  if [[ ! "${expected_hash}" =~ ^[0-9a-f]{64}$ ]]; then
-    printf 'Invalid SHA-256 hash format for %s in %s\n' "${archive_name}" "${sums_path}" >&2
-    return 1
-  fi
-
-  local actual_hash
-  actual_hash=$(sha256sum "${archive_path}" | awk '{print tolower($1)}')
-  if [[ "${actual_hash}" != "${expected_hash}" ]]; then
-    printf 'SHA-256 checksum mismatch for %s!\n' "${archive_name}" >&2
-    printf '  expected: %s\n' "${expected_hash}" >&2
-    printf '  actual:   %s\n' "${actual_hash}" >&2
-    printf 'Aborting before extraction or installation.\n' >&2
+  _arc="$1"; _sums="$2"; _name=$(basename "$_arc")
+  [ -f "$_arc" ] || { printf 'Artifact not found: %s\n' "$_arc" >&2; return 1; }
+  [ -f "$_sums" ] || { printf 'SHA256SUMS file not found: %s\n' "$_sums" >&2; return 1; }
+  _exp=$(awk -v t="$_name" 'NF>=2 { n=$2; sub(/^\*/,"",n); sub(/^\.\//,"",n); if (n==t) { print tolower($1); exit } }' "$_sums")
+  [ -n "$_exp" ] || { printf 'No checksum entry found for %s in %s\n' "$_name" "$_sums" >&2; return 1; }
+  awk -v h="$_exp" 'BEGIN { exit !(length(h)==64 && h~/^[0-9a-f]+$/) }' || {
+    printf 'Invalid SHA-256 hash format for %s in %s\n' "$_name" "$_sums" >&2; return 1
+  }
+  _act=$(sha256sum "$_arc" | awk '{print tolower($1)}')
+  if [ "$_act" != "$_exp" ]; then
+    printf 'SHA-256 checksum mismatch for %s!\n  expected: %s\n  actual:   %s\nAborting before extraction or installation.\n' \
+      "$_name" "$_exp" "$_act" >&2
     return 1
   fi
 }
 
-render_systemd_unit() {
-  local target_bin="$1"
-  local src_unit="$2"
-  local out_unit="$3"
+extract_and_locate() {
+  _edir="${WORK_DIR}/extract"; mkdir -p "$_edir"; tar -C "$_edir" -xzf "$1"
+  SRC_BIN=$(find "$_edir" -maxdepth 4 -type f -path '*/bin/omamic' | head -n 1 || true)
+  if [ -z "$SRC_BIN" ]; then SRC_BIN=$(find "$_edir" -maxdepth 3 -type f -name 'omamic' | head -n 1 || true); fi
+  [ -n "$SRC_BIN" ] || { printf 'Could not locate omamic binary inside %s\n' "$1" >&2; return 1; }
+  SRC_UNIT=$(find "$_edir" -maxdepth 5 -type f -path '*/systemd/user/omamic.service' | head -n 1 || true)
+}
 
-  if [[ -n "${src_unit}" && -f "${src_unit}" ]]; then
-    sed "s|^ExecStart=.*|ExecStart=${target_bin} daemon|" "${src_unit}" > "${out_unit}"
+resolve_release_tag() {
+  if [ -n "$REQUESTED_VERSION" ]; then printf 'v%s' "${REQUESTED_VERSION#v}"; return 0; fi
+  if [ "$DRY_RUN" -eq 1 ]; then printf 'v%s' "$DEFAULT_VERSION"; return 0; fi
+  _eff=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)
+  case "${_eff##*/}" in v[0-9]*) printf '%s' "${_eff##*/}" ;; *) printf 'v%s' "$DEFAULT_VERSION" ;; esac
+}
+
+fetch_and_verify_step() {
+  _meta="$1"; _lver="$DEFAULT_VERSION"; _lbin=""; _lunit=""
+  if [ -n "$LOCAL_BIN" ]; then
+    [ -f "$LOCAL_BIN" ] && [ -r "$LOCAL_BIN" ] || { printf 'Local binary not found or unreadable: %s\n' "$LOCAL_BIN" >&2; return 1; }
+    if [ -n "$REQUESTED_VERSION" ]; then _lver="${REQUESTED_VERSION#v}"; fi
+    _ltag="v${_lver}"; _lbin="$LOCAL_BIN"
+    _detail="local binary sha256:$(sha256sum "$LOCAL_BIN" | awk '{print substr($1,1,12)}')…"
+  elif [ -n "$LOCAL_TARBALL" ]; then
+    [ -n "$LOCAL_SHA256SUMS" ] || { printf '%s\n' '--local-tarball requires --sha256sums for strict verification' >&2; return 1; }
+    verify_sha256_strict "$LOCAL_TARBALL" "$LOCAL_SHA256SUMS" || return 1
+    if [ -n "$REQUESTED_VERSION" ]; then _lver="${REQUESTED_VERSION#v}"
+    else
+      _p=$(basename "$LOCAL_TARBALL" | sed -n 's/.*omamic-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*[^/]*\)-linux-.*/\1/p')
+      if [ -n "$_p" ]; then _lver="$_p"; fi
+    fi
+    _ltag="v${_lver}"; extract_and_locate "$LOCAL_TARBALL" || return 1
+    _lbin="$SRC_BIN"; _lunit="$SRC_UNIT"; _detail="local tarball SHA-256 verified"
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    _ltag=$(resolve_release_tag); _lver="${_ltag#v}"
+    _detail="dry-run: would fetch ${_ltag} (linux-${ARCH})"
   else
-    cat > "${out_unit}" <<EOF
+    _ltag=$(resolve_release_tag); _lver="${_ltag#v}"
+    _name="omamic-${_lver}-linux-${ARCH}"; _url="https://github.com/${REPO}/releases/download/${_ltag}"
+    _arc="${WORK_DIR}/${_name}.tar.gz"; _sums="${WORK_DIR}/SHA256SUMS"
+    curl -fsSL --retry 3 -o "$_arc" "${_url}/${_name}.tar.gz" || return 1
+    curl -fsSL --retry 3 -o "$_sums" "${_url}/SHA256SUMS" || return 1
+    verify_sha256_strict "$_arc" "$_sums" || return 1
+    extract_and_locate "$_arc" || return 1
+    _lbin="$SRC_BIN"; _lunit="$SRC_UNIT"; _detail="${_ltag} SHA-256 verified"
+  fi
+  meta_set "$_meta" TAG "$_ltag"; meta_set "$_meta" RESOLVED_VERSION "$_lver"
+  meta_set "$_meta" SRC_BIN "$_lbin"; meta_set "$_meta" SRC_UNIT "$_lunit"
+  meta_set "$_meta" LAST_PROGRESS_LABEL "v${_lver} ready"; meta_set "$_meta" STEP_DETAIL "$_detail"
+}
+
+render_systemd_unit() {
+  if [ -n "$2" ] && [ -f "$2" ]; then sed "s|^ExecStart=.*|ExecStart=$1 daemon|" "$2" > "$3"; return 0; fi
+  cat > "$3" <<EOF
 [Unit]
 Description=omamic local-only wireless microphone & PC audio daemon
 Documentation=https://github.com/${REPO}
@@ -762,7 +407,7 @@ StartLimitBurst=5
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=${target_bin} daemon
+ExecStart=$1 daemon
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5
@@ -773,402 +418,206 @@ PrivateTmp=yes
 [Install]
 WantedBy=graphical-session.target default.target
 EOF
-  fi
-}
-
-extract_and_locate() {
-  local tarball="$1"
-  local extract_dir="${WORK_DIR}/extract"
-  mkdir -p "${extract_dir}"
-  tar -C "${extract_dir}" -xzf "${tarball}"
-
-  local found_bin=""
-  local found_unit=""
-  found_bin=$(find "${extract_dir}" -maxdepth 4 -type f -path '*/bin/omamic' | head -n 1 || true)
-  if [[ -z "${found_bin}" ]]; then
-    found_bin=$(find "${extract_dir}" -maxdepth 3 -type f -name 'omamic' | head -n 1 || true)
-  fi
-  if [[ -z "${found_bin}" ]]; then
-    printf 'Could not locate omamic binary inside %s\n' "${tarball}" >&2
-    return 1
-  fi
-
-  found_unit=$(find "${extract_dir}" -maxdepth 5 -type f -path '*/systemd/user/omamic.service' | head -n 1 || true)
-  SRC_BIN="${found_bin}"
-  SRC_UNIT="${found_unit}"
-}
-
-resolve_release_tag() {
-  if [[ -n "${REQUESTED_VERSION}" ]]; then
-    local clean="${REQUESTED_VERSION#v}"
-    printf 'v%s' "${clean}"
-    return 0
-  fi
-
-  if (( DRY_RUN )); then
-    printf 'v%s' "${DEFAULT_VERSION}"
-    return 0
-  fi
-
-  local eff=""
-  eff=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)
-  local candidate="${eff##*/}"
-  if [[ "${candidate}" =~ ^v[0-9] ]]; then
-    printf '%s' "${candidate}"
-  else
-    printf 'v%s' "${DEFAULT_VERSION}"
-  fi
-}
-
-fetch_and_verify_step() {
-  local meta="$1"
-  local local_tag=""
-  local local_ver="${DEFAULT_VERSION}"
-  local local_src_bin=""
-  local local_src_unit=""
-  local detail=""
-
-  if [[ -n "${LOCAL_BIN}" ]]; then
-    [[ -f "${LOCAL_BIN}" && -r "${LOCAL_BIN}" ]] || {
-      printf 'Local binary not found or unreadable: %s\n' "${LOCAL_BIN}" >&2
-      return 1
-    }
-    if [[ -n "${REQUESTED_VERSION}" ]]; then
-      local_ver="${REQUESTED_VERSION#v}"
-    fi
-    local_tag="v${local_ver}"
-    local_src_bin="${LOCAL_BIN}"
-    local_src_unit=""
-    local sum_short
-    sum_short=$(sha256sum "${LOCAL_BIN}" | awk '{print substr($1,1,12)}')
-    detail="local binary sha256:${sum_short}…"
-  elif [[ -n "${LOCAL_TARBALL}" ]]; then
-    [[ -n "${LOCAL_SHA256SUMS}" ]] || {
-      printf '--local-tarball requires --sha256sums for strict verification\n' >&2
-      return 1
-    }
-    verify_sha256_strict "${LOCAL_TARBALL}" "${LOCAL_SHA256SUMS}" || return 1
-    if [[ -n "${REQUESTED_VERSION}" ]]; then
-      local_ver="${REQUESTED_VERSION#v}"
-    else
-      local tb_base
-      tb_base=$(basename "${LOCAL_TARBALL}")
-      if [[ "${tb_base}" =~ omamic-([0-9]+\.[0-9]+\.[0-9][^/]*)-linux- ]]; then
-        local_ver="${BASH_REMATCH[1]}"
-      fi
-    fi
-    local_tag="v${local_ver}"
-    extract_and_locate "${LOCAL_TARBALL}" || return 1
-    local_src_bin="${SRC_BIN}"
-    local_src_unit="${SRC_UNIT}"
-    detail="local tarball SHA-256 verified"
-  elif (( DRY_RUN )); then
-    local_tag=$(resolve_release_tag)
-    local_ver="${local_tag#v}"
-    detail="dry-run: would fetch ${local_tag} (linux-${ARCH})"
-  else
-    local_tag=$(resolve_release_tag)
-    local_ver="${local_tag#v}"
-    local name="omamic-${local_ver}-linux-${ARCH}"
-    local url="https://github.com/${REPO}/releases/download/${local_tag}"
-    local archive="${WORK_DIR}/${name}.tar.gz"
-    local sums="${WORK_DIR}/SHA256SUMS"
-
-    curl -fsSL --retry 3 -o "${archive}" "${url}/${name}.tar.gz" || return 1
-    curl -fsSL --retry 3 -o "${sums}" "${url}/SHA256SUMS" || return 1
-    verify_sha256_strict "${archive}" "${sums}" || return 1
-    extract_and_locate "${archive}" || return 1
-    local_src_bin="${SRC_BIN}"
-    local_src_unit="${SRC_UNIT}"
-    detail="${local_tag} SHA-256 verified"
-  fi
-
-  meta_set "${meta}" "TAG" "${local_tag}"
-  meta_set "${meta}" "RESOLVED_VERSION" "${local_ver}"
-  meta_set "${meta}" "SRC_BIN" "${local_src_bin}"
-  meta_set "${meta}" "SRC_UNIT" "${local_src_unit}"
-  meta_set "${meta}" "LAST_PROGRESS_LABEL" "v${local_ver} ready"
-  meta_set "${meta}" "STEP_DETAIL" "${detail}"
 }
 
 inspect_firewall_step() {
-  local meta="$1"
-  local fw_kind="none"
-  local fw_status="none active"
-
-  if (( ! DO_FIREWALL )); then
-    fw_kind="none"
-    fw_status="skipped (--no-firewall)"
-  elif command -v ufw >/dev/null 2>&1 && {
-       [[ -r /etc/ufw/ufw.conf ]] && grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null;
-     }; then
-    fw_kind="ufw"
-    if [[ "${MODE}" == "user" ]]; then
-      fw_status="ufw active (manual rule needed)"
-    else
-      fw_status="ufw active (UDP ${FIREWALL_QUIC_PORT}, ${FIREWALL_MDNS_PORT})"
-    fi
-  elif command -v firewall-cmd >/dev/null 2>&1 &&
-       command -v systemctl >/dev/null 2>&1 &&
-       systemctl is-active --quiet firewalld 2>/dev/null; then
-    fw_kind="firewalld"
-    if [[ "${MODE}" == "user" ]]; then
-      fw_status="firewalld active (manual rule needed)"
-    else
-      fw_status="firewalld active (UDP ${FIREWALL_QUIC_PORT}, ${FIREWALL_MDNS_PORT})"
-    fi
-  elif command -v ufw >/dev/null 2>&1 &&
-       command -v systemctl >/dev/null 2>&1 &&
-       systemctl is-active --quiet ufw 2>/dev/null; then
-    fw_kind="ufw"
-    if [[ "${MODE}" == "user" ]]; then
-      fw_status="ufw active (manual rule needed)"
-    else
-      fw_status="ufw active (UDP ${FIREWALL_QUIC_PORT}, ${FIREWALL_MDNS_PORT})"
-    fi
+  _meta="$1"; _fw="none"; _fs="none active"
+  if [ "$DO_FIREWALL" -eq 0 ]; then _fs="skipped (--no-firewall)"
+  elif ufw_is_active; then _fw="ufw"
+  elif firewalld_is_active; then _fw="firewalld"; fi
+  if [ "$_fw" != "none" ]; then
+    if [ "$MODE" = "user" ]; then _fs="${_fw} active (manual rule needed)"
+    else _fs="${_fw} active (UDP ${FIREWALL_QUIC_PORT}, ${FIREWALL_MDNS_PORT})"; fi
   fi
-
-  meta_set "${meta}" "FW_KIND" "${fw_kind}"
-  meta_set "${meta}" "FW_STATUS" "${fw_status}"
-  meta_set "${meta}" "LAST_PROGRESS_LABEL" "${fw_status}"
-  meta_set "${meta}" "STEP_DETAIL" "${fw_status}"
-}
-
-has_user_bus() {
-  command -v systemctl >/dev/null 2>&1 || return 1
-  [[ "$(id -u)" -ne 0 ]] || return 1
-  if [[ -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
-    systemctl --user show-environment >/dev/null 2>&1 && return 0
-  fi
-  if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-    systemctl --user show-environment >/dev/null 2>&1 && return 0
-  fi
-  return 1
+  meta_set "$_meta" FW_KIND "$_fw"; meta_set "$_meta" FW_STATUS "$_fs"
+  meta_set "$_meta" LAST_PROGRESS_LABEL "$_fs"; meta_set "$_meta" STEP_DETAIL "$_fs"
 }
 
 install_user_step() {
-  local meta="$1"
-  if has_user_bus; then
-    systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
-  fi
-  mkdir -p "${BIN_DIR}" "${UNIT_DIR}"
-  install -m 0755 "${SRC_BIN}" "${BIN_PATH}"
-  install -m 0644 "${RENDERED_UNIT}" "${UNIT_PATH}"
-  meta_set "${meta}" "LAST_PROGRESS_LABEL" "installed (user)"
-  meta_set "${meta}" "STEP_DETAIL" "${BIN_PATH}"
+  if has_user_bus; then systemctl --user stop "$SERVICE_NAME" 2>/dev/null || true; fi
+  mkdir -p "$BIN_DIR" "$UNIT_DIR"
+  install -m 0755 "$SRC_BIN" "$BIN_PATH"
+  install -m 0644 "$RENDERED_UNIT" "$UNIT_PATH"
+  meta_set "$1" LAST_PROGRESS_LABEL "installed (user)"; meta_set "$1" STEP_DETAIL "$BIN_PATH"
 }
 
-install_system_privileged() {
-  local priv_script
-  priv_script='
+run_priv_system() {
+  _act="$1"; _fw="$2"; _sb="${3:-}"; _su="${4:-}"
+  _priv='
 set -eu
-src_bin="$1"
-bin_path="$2"
-src_unit="$3"
-unit_path="$4"
-fw_kind="$5"
-quic_port="$6"
-mdns_port="$7"
-
-install -d -m 0755 "$(dirname "$bin_path")" "$(dirname "$unit_path")"
-install -m 0755 "$src_bin" "$bin_path"
-install -m 0644 "$src_unit" "$unit_path"
-
-case "$fw_kind" in
-  ufw)
-    if command -v ufw >/dev/null 2>&1; then
-      ufw_out=$(ufw status 2>/dev/null || true)
-      if printf "%s\n" "$ufw_out" | grep -qi "^Status: active"; then
-        if ! printf "%s\n" "$ufw_out" | grep -qE "(^|[[:space:]])${quic_port}/udp([[:space:]]|$)"; then
-          ufw allow "${quic_port}/udp" comment "omamic QUIC" >/dev/null
+act="$1"; bp="$2"; up="$3"; fw="$4"; qp="$5"; mp="$6"; sb="$7"; su="$8"
+if [ "$act" = "install" ]; then
+  install -d -m 0755 "$(dirname "$bp")" "$(dirname "$up")"
+  install -m 0755 "$sb" "$bp"; install -m 0644 "$su" "$up"
+  case "$fw" in
+    ufw)
+      if command -v ufw >/dev/null 2>&1; then
+        uo=$(ufw status 2>/dev/null || true)
+        if printf "%s\n" "$uo" | grep -qi "^Status: active"; then
+          for p in "$qp" "$mp"; do
+            if ! printf "%s\n" "$uo" | grep -qE "(^|[[:space:]])${p}/udp([[:space:]]|$)"; then
+              lbl="omamic QUIC"; if [ "$p" = "$mp" ]; then lbl="omamic mDNS"; fi
+              ufw allow "${p}/udp" comment "$lbl" >/dev/null
+            fi
+          done
         fi
-        if ! printf "%s\n" "$ufw_out" | grep -qE "(^|[[:space:]])${mdns_port}/udp([[:space:]]|$)"; then
-          ufw allow "${mdns_port}/udp" comment "omamic mDNS" >/dev/null
+      fi ;;
+    firewalld)
+      if command -v firewall-cmd >/dev/null 2>&1; then
+        ch=0
+        for p in "$qp" "$mp"; do
+          if ! firewall-cmd --query-port="${p}/udp" >/dev/null 2>&1; then
+            firewall-cmd --permanent --add-port="${p}/udp" >/dev/null; ch=1
+          fi
+        done
+        if [ "$ch" -eq 1 ]; then firewall-cmd --reload >/dev/null; fi
+      fi ;;
+  esac
+else
+  rm -f "$bp" "$up"
+  [ "$fw" = "1" ] || exit 0
+  if command -v ufw >/dev/null 2>&1; then
+    uo=$(ufw status 2>/dev/null || true)
+    if printf "%s\n" "$uo" | grep -qi "^Status: active"; then
+      for p in "$qp" "$mp"; do
+        if printf "%s\n" "$uo" | grep -qE "(^|[[:space:]])${p}/udp([[:space:]]|$)"; then
+          ufw delete allow "${p}/udp" >/dev/null 2>&1 || true
         fi
-      fi
+      done
     fi
-    ;;
-  firewalld)
-    if command -v firewall-cmd >/dev/null 2>&1; then
-      changed=0
-      if ! firewall-cmd --query-port="${quic_port}/udp" >/dev/null 2>&1; then
-        firewall-cmd --permanent --add-port="${quic_port}/udp" >/dev/null
-        changed=1
-      fi
-      if ! firewall-cmd --query-port="${mdns_port}/udp" >/dev/null 2>&1; then
-        firewall-cmd --permanent --add-port="${mdns_port}/udp" >/dev/null
-        changed=1
-      fi
-      if [ "$changed" -eq 1 ]; then
-        firewall-cmd --reload >/dev/null
-      fi
-    fi
-    ;;
-esac
-'
-
-  if has_user_bus; then
-    systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
   fi
-
-  local t0 t1 elapsed
-  t0=$(now_ms)
-  if [[ "$(id -u)" -eq 0 ]]; then
-    sh -eu -c "${priv_script}" _ \
-      "${SRC_BIN}" "${BIN_PATH}" "${RENDERED_UNIT}" "${UNIT_PATH}" \
-      "${FW_KIND}" "${FIREWALL_QUIC_PORT}" "${FIREWALL_MDNS_PORT}"
+  if command -v firewall-cmd >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 &&
+     systemctl is-active --quiet firewalld 2>/dev/null; then
+    ch=0
+    for p in "$qp" "$mp"; do
+      if firewall-cmd --query-port="${p}/udp" >/dev/null 2>&1; then
+        firewall-cmd --permanent --remove-port="${p}/udp" >/dev/null 2>&1 || true; ch=1
+      fi
+    done
+    if [ "$ch" -eq 1 ]; then firewall-cmd --reload >/dev/null 2>&1 || true; fi
+  fi
+fi
+'
+  if [ "$(id -u)" -eq 0 ]; then
+    sh -eu -c "$_priv" _ "$_act" "$BIN_PATH" "$UNIT_PATH" "$_fw" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT" "$_sb" "$_su"
   else
     pause_anim
-    info_msg "Privileged commands (single sudo session):"
-    info_msg "  1. install ${BIN_PATH} (0755) and ${UNIT_PATH} (0644)"
-    if [[ "${FW_KIND}" == "ufw" || "${FW_KIND}" == "firewalld" ]]; then
-      info_msg "  2. allow UDP ${FIREWALL_QUIC_PORT} & ${FIREWALL_MDNS_PORT} via ${FW_KIND}"
+    info_msg "Privileged ${_act} (single sudo session):"
+    info_msg "  ${BIN_PATH} and ${UNIT_PATH}"
+    if [ "$_act" = "install" ] && { [ "$_fw" = "ufw" ] || [ "$_fw" = "firewalld" ]; }; then
+      info_msg "  allow UDP ${FIREWALL_QUIC_PORT} & ${FIREWALL_MDNS_PORT} via ${_fw}"
     fi
-    sudo -v
-    USED_SUDO=1
-    sudo sh -eu -c "${priv_script}" _ \
-      "${SRC_BIN}" "${BIN_PATH}" "${RENDERED_UNIT}" "${UNIT_PATH}" \
-      "${FW_KIND}" "${FIREWALL_QUIC_PORT}" "${FIREWALL_MDNS_PORT}"
+    sudo -v; USED_SUDO=1
+    sudo sh -eu -c "$_priv" _ "$_act" "$BIN_PATH" "$UNIT_PATH" "$_fw" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT" "$_sb" "$_su"
     sudo -k 2>/dev/null || true
   fi
-  t1=$(now_ms)
-  elapsed=$(( t1 - t0 ))
-  COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 ))
-  LAST_PROGRESS_LABEL="installed (system)"
-  lock_step_line 1 4 "Install binary, unit & firewall" "${elapsed}" "${BIN_PATH}"
 }
 
 enable_and_verify_step() {
-  local meta="$1"
-  local svc_val="skipped (no user D-Bus session)"
-  local doc_val="skipped"
-
-  if (( DRY_RUN )); then
-    svc_val="dry-run (would run systemctl --user enable --now ${SERVICE_NAME})"
-    doc_val="dry-run"
+  _meta="$1"; _svc="skipped (no user D-Bus session)"; _doc="skipped"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    _svc="dry-run (would run systemctl --user enable --now ${SERVICE_NAME})"; _doc="dry-run"
   else
-    if [[ "$(id -u)" -eq 0 ]]; then
-      svc_val="skipped (run systemctl --user enable --now ${SERVICE_NAME} as desktop user)"
+    if [ "$(id -u)" -eq 0 ]; then _svc="skipped (run systemctl --user enable --now ${SERVICE_NAME} as desktop user)"
     elif has_user_bus; then
-      if systemctl --user daemon-reload && systemctl --user enable --now "${SERVICE_NAME}"; then
-        svc_val="enabled & active"
-      else
-        svc_val="enable/start failed (check systemctl --user status ${SERVICE_NAME})"
-      fi
+      if systemctl --user daemon-reload && systemctl --user enable --now "$SERVICE_NAME"; then _svc="enabled & active"
+      else _svc="enable/start failed (check systemctl --user status ${SERVICE_NAME})"; fi
     fi
-
-    if [[ -x "${BIN_PATH}" ]]; then
-      if "${BIN_PATH}" doctor >/dev/null 2>&1; then
-        doc_val="OK"
-      else
-        doc_val="warnings (run 'omamic doctor')"
-      fi
+    if [ -x "$BIN_PATH" ]; then
+      if "$BIN_PATH" doctor >/dev/null 2>&1; then _doc="OK"; else _doc="warnings (run 'omamic doctor')"; fi
     fi
   fi
-
-  meta_set "${meta}" "SVC_STATUS" "${svc_val}"
-  meta_set "${meta}" "DOCTOR_STATUS" "${doc_val}"
-  meta_set "${meta}" "LAST_PROGRESS_LABEL" "${svc_val}"
-  meta_set "${meta}" "STEP_DETAIL" "service: ${svc_val}; doctor: ${doc_val}"
+  meta_set "$_meta" SVC_STATUS "$_svc"; meta_set "$_meta" DOCTOR_STATUS "$_doc"
+  meta_set "$_meta" LAST_PROGRESS_LABEL "$_svc"; meta_set "$_meta" STEP_DETAIL "service: ${_svc}; doctor: ${_doc}"
 }
 
 print_summary() {
-  if (( QUIET )); then
-    return 0
-  fi
-
-  local ver_display="${TAG:-v${RESOLVED_VERSION}}"
-  printf '\n'
-  if (( COLOR_ENABLED )); then
-    printf '%s%s  omamic %s installed%s\n' "${C_BOLD}" "${C_EMERALD_BRIGHT}" "${ver_display}" "${C_RESET}"
-    printf '  %sPlatform:%s %s (%s)\n' "${C_STEEL}" "${C_RESET}" "${DISTRO}" "${ARCH}"
-    printf '  %sBinary:%s   %s\n' "${C_STEEL}" "${C_RESET}" "${BIN_PATH}"
-    printf '  %sUnit:%s     %s\n' "${C_STEEL}" "${C_RESET}" "${UNIT_PATH}"
-    printf '  %sService:%s  %s\n' "${C_STEEL}" "${C_RESET}" "${SVC_STATUS}"
-    printf '  %sFirewall:%s %s\n' "${C_STEEL}" "${C_RESET}" "${FW_STATUS}"
-    printf '  %sAudio:%s    %s\n' "${C_STEEL}" "${C_RESET}" "${PIPEWIRE_STATUS}"
-    printf '  %sDoctor:%s   %s\n' "${C_STEEL}" "${C_RESET}" "${DOCTOR_STATUS}"
-    printf '\n  %sNext step:%s run '\''%somamic pair%s'\'' and scan with the omamic Android app\n' \
-      "${C_EMERALD_BRIGHT}${C_BOLD}" "${C_RESET}" "${C_BONE}${C_BOLD}" "${C_RESET}"
-  else
-    printf 'omamic %s summary (%s mode%s):\n' \
-      "${ver_display}" "${MODE}" "$( (( DRY_RUN )) && printf ', dry-run' || true )"
-    printf '  Platform: %s (%s)\n' "${DISTRO}" "${ARCH}"
-    printf '  Binary:   %s\n' "${BIN_PATH}"
-    printf '  Unit:     %s\n' "${UNIT_PATH}"
-    printf '  Service:  %s\n' "${SVC_STATUS}"
-    printf '  Firewall: %s\n' "${FW_STATUS}"
-    printf '  Audio:    %s\n' "${PIPEWIRE_STATUS}"
-    printf '  Doctor:   %s\n' "${DOCTOR_STATUS}"
-    printf "Next step: run 'omamic pair' and scan with the omamic Android app\n"
-  fi
-
-  if [[ "${MODE}" == "user" && ( "${FW_KIND}" == "ufw" || "${FW_KIND}" == "firewalld" ) ]]; then
-    if [[ "${FW_KIND}" == "ufw" ]]; then
+  [ "$QUIET" -eq 1 ] && return 0
+  _ver="${TAG:-v${RESOLVED_VERSION}}"; _ds=""
+  if [ "$DRY_RUN" -eq 1 ]; then _ds=", dry-run"; fi
+  printf '\n%s%somamic %s summary (%s mode%s):%s\n' "$C_BOLD" "$C_EMERALD_BRIGHT" "$_ver" "$MODE" "$_ds" "$C_RESET"
+  printf '  %sPlatform:%s %s (%s)\n' "$C_STEEL" "$C_RESET" "$DISTRO" "$ARCH"
+  printf '  %sBinary:%s   %s\n' "$C_STEEL" "$C_RESET" "$BIN_PATH"
+  printf '  %sUnit:%s     %s\n' "$C_STEEL" "$C_RESET" "$UNIT_PATH"
+  printf '  %sService:%s  %s\n' "$C_STEEL" "$C_RESET" "$SVC_STATUS"
+  printf '  %sFirewall:%s %s\n' "$C_STEEL" "$C_RESET" "$FW_STATUS"
+  printf '  %sAudio:%s    %s\n' "$C_STEEL" "$C_RESET" "$PIPEWIRE_STATUS"
+  printf '  %sDoctor:%s   %s\n' "$C_STEEL" "$C_RESET" "$DOCTOR_STATUS"
+  printf "%sNext step:%s run '%somamic pair%s' and scan with the omamic Android app\n" \
+    "${C_EMERALD_BRIGHT}${C_BOLD}" "$C_RESET" "${C_BONE}${C_BOLD}" "$C_RESET"
+  if [ "$MODE" = "user" ]; then
+    if [ "$FW_KIND" = "ufw" ]; then
       info_msg "To open firewall manually: sudo ufw allow ${FIREWALL_QUIC_PORT}/udp && sudo ufw allow ${FIREWALL_MDNS_PORT}/udp"
-    else
+    elif [ "$FW_KIND" = "firewalld" ]; then
       info_msg "To open firewall manually: sudo firewall-cmd --permanent --add-port=${FIREWALL_QUIC_PORT}/udp --add-port=${FIREWALL_MDNS_PORT}/udp && sudo firewall-cmd --reload"
     fi
   fi
-
-  case ":${PATH:-}:" in
-    *":${BIN_DIR}:"*) ;;
-    *)
-      info_msg "Add ${BIN_DIR} to PATH: export PATH=\"${BIN_DIR}:\$PATH\""
-      ;;
-  esac
-
-  if (( USED_SUDO )); then
-    info_msg "Single sudo session completed and dropped."
-  fi
+  case ":${PATH:-}:" in *":${BIN_DIR}:"*) ;; *) info_msg "Add ${BIN_DIR} to PATH: export PATH=\"${BIN_DIR}:\$PATH\"" ;; esac
+  if [ "$USED_SUDO" -eq 1 ]; then info_msg "Single sudo session completed and dropped."; fi
 }
 
-inline_uninstall() {
-  local script_dir sibling
-  script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-  sibling="${script_dir}/uninstall.sh"
-  local args=("--${MODE}")
-  (( PURGE )) && args+=("--purge")
-  (( YES )) && args+=("--yes")
-  (( DRY_RUN )) && args+=("--dry-run")
-  (( NO_ANIM )) && args+=("--no-anim")
-  (( QUIET )) && args+=("--quiet")
-  (( ! DO_FIREWALL )) && args+=("--no-firewall")
-
-  if [[ -x "${sibling}" ]]; then
-    exec "${sibling}" "${args[@]}"
+# Self-contained POSIX uninstall so `curl ... | sh -s -- --uninstall` needs no sibling file.
+run_uninstall() {
+  _umode="auto"; if [ "$MODE_EXPLICIT" -eq 1 ]; then _umode="$MODE"; fi
+  _ubin="${HOME}/.local/bin/omamic"; _uunit="${HOME}/.config/systemd/user/${SERVICE_NAME}"
+  BIN_PATH="/usr/local/bin/omamic"; UNIT_PATH="/usr/local/lib/systemd/user/${SERVICE_NAME}"
+  _cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/omamic"; _state="${XDG_STATE_HOME:-${HOME}/.local/state}/omamic"
+  _rm_u=0; _rm_s=0
+  case "$_umode" in
+    user) _rm_u=1 ;;
+    system) _rm_s=1 ;;
+    auto)
+      if [ -e "$_ubin" ] || [ -L "$_ubin" ] || [ -e "$_uunit" ] || [ -L "$_uunit" ]; then _rm_u=1; fi
+      if [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ] || [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ]; then _rm_s=1; fi ;;
+  esac
+  if [ "$QUIET" -eq 0 ]; then
+    _ds=""; if [ "$DRY_RUN" -eq 1 ]; then _ds=", dry-run"; fi
+    printf 'omamic uninstall (%s mode%s)\n' "$_umode" "$_ds"
   fi
-  die "uninstall.sh not found alongside install.sh; run uninstall.sh directly."
+  if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would run: systemctl --user disable --now ${SERVICE_NAME} || true"
+  elif [ "$(id -u)" -eq 0 ]; then info_msg "Running as root; skipping systemctl --user"
+  elif has_user_bus; then systemctl --user disable --now "$SERVICE_NAME" 2>/dev/null || true; info_msg "Stopped and disabled ${SERVICE_NAME}"; fi
+  if [ "$_rm_u" -eq 1 ]; then
+    for _p in "$_ubin" "$_uunit"; do
+      if [ -e "$_p" ] || [ -L "$_p" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would remove ${_p}"; else rm -f "$_p"; info_msg "Removed ${_p}"; fi
+      fi
+    done
+  fi
+  if [ "$_rm_s" -eq 1 ] && { [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ] || [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ]; }; then
+    if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would remove ${BIN_PATH} and ${UNIT_PATH} (single sudo)"
+    else run_priv_system uninstall "$DO_FIREWALL"; info_msg "Removed ${BIN_PATH} and ${UNIT_PATH}"; fi
+  fi
+  if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ] && has_user_bus; then systemctl --user daemon-reload 2>/dev/null || true; fi
+  if [ "$PURGE" -eq 1 ]; then
+    _ok=1
+    if [ -t 0 ] && [ "$YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+      printf 'Delete %s and %s (including paired keys)? [y/N] ' "$_cfg" "$_state"
+      _reply=""; read -r _reply || true
+      case "$_reply" in y|Y|yes|YES) _ok=1 ;; *) _ok=0 ;; esac
+    fi
+    if [ "$_ok" -eq 1 ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would purge ${_cfg} and ${_state}"
+      else rm -rf "$_cfg" "$_state"; info_msg "Purged ${_cfg} and ${_state}"; fi
+    fi
+  else
+    info_msg "Preserved config and paired keys: ${_cfg} and ${_state} (use --purge to delete)"
+  fi
+  if [ "$QUIET" -eq 0 ]; then printf 'omamic uninstall complete.\n'; fi
 }
 
 parse_args() {
-  while (( $# > 0 )); do
+  while [ $# -gt 0 ]; do
     case "$1" in
-      --user) MODE="user" ;;
-      --system) MODE="system" ;;
-      --version)
-        (( $# >= 2 )) || die "--version requires a value"
-        REQUESTED_VERSION="$2"
-        shift
-        ;;
+      --user) MODE="user"; MODE_EXPLICIT=1 ;;
+      --system) MODE="system"; MODE_EXPLICIT=1 ;;
+      --version) [ $# -ge 2 ] || die "--version requires a value"; REQUESTED_VERSION="$2"; shift ;;
       --version=*) REQUESTED_VERSION="${1#*=}" ;;
-      --local-bin)
-        (( $# >= 2 )) || die "--local-bin requires a path"
-        LOCAL_BIN="$2"
-        shift
-        ;;
+      --local-bin) [ $# -ge 2 ] || die "--local-bin requires a path"; LOCAL_BIN="$2"; shift ;;
       --local-bin=*) LOCAL_BIN="${1#*=}" ;;
-      --local-tarball)
-        (( $# >= 2 )) || die "--local-tarball requires a path"
-        LOCAL_TARBALL="$2"
-        shift
-        ;;
+      --local-tarball) [ $# -ge 2 ] || die "--local-tarball requires a path"; LOCAL_TARBALL="$2"; shift ;;
       --local-tarball=*) LOCAL_TARBALL="${1#*=}" ;;
-      --sha256sums)
-        (( $# >= 2 )) || die "--sha256sums requires a path"
-        LOCAL_SHA256SUMS="$2"
-        shift
-        ;;
+      --sha256sums) [ $# -ge 2 ] || die "--sha256sums requires a path"; LOCAL_SHA256SUMS="$2"; shift ;;
       --sha256sums=*) LOCAL_SHA256SUMS="${1#*=}" ;;
       --no-firewall) DO_FIREWALL=0 ;;
       --no-anim) NO_ANIM=1 ;;
@@ -1177,96 +626,56 @@ parse_args() {
       --dry-run) DRY_RUN=1 ;;
       --uninstall) DO_UNINSTALL=1 ;;
       --purge) PURGE=1 ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        die "Unknown option: $1 (try --help)"
-        ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $1 (try --help)" ;;
     esac
     shift
   done
-
-  if (( DO_UNINSTALL )); then
-    inline_uninstall
-  fi
-
-  if [[ -n "${LOCAL_BIN}" && -n "${LOCAL_TARBALL}" ]]; then
-    die "Cannot combine --local-bin and --local-tarball"
-  fi
-  if [[ -n "${LOCAL_TARBALL}" && -z "${LOCAL_SHA256SUMS}" ]]; then
-    die "--local-tarball requires --sha256sums <path> for strict SHA-256 verification"
-  fi
-  if [[ -n "${REQUESTED_VERSION}" ]]; then
-    RESOLVED_VERSION="${REQUESTED_VERSION#v}"
-  fi
 }
 
 main() {
-  parse_args "$@"
-  init_theme
+  parse_args "$@"; init_theme
+  if [ "$DO_UNINSTALL" -eq 1 ]; then run_uninstall; exit 0; fi
+  if [ -n "$LOCAL_BIN" ] && [ -n "$LOCAL_TARBALL" ]; then die "Cannot combine --local-bin and --local-tarball"; fi
+  if [ -n "$LOCAL_TARBALL" ] && [ -z "$LOCAL_SHA256SUMS" ]; then die "--local-tarball requires --sha256sums <path> for strict SHA-256 verification"; fi
+  if [ -n "$REQUESTED_VERSION" ]; then RESOLVED_VERSION="${REQUESTED_VERSION#v}"; fi
 
   WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/omamic-install.XXXXXX")
-
-  if [[ "${MODE}" == "user" ]]; then
-    BIN_DIR="${HOME}/.local/bin"
-    BIN_PATH="${BIN_DIR}/omamic"
-    UNIT_DIR="${HOME}/.config/systemd/user"
-    UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}"
-  else
-    BIN_DIR="/usr/local/bin"
-    BIN_PATH="/usr/local/bin/omamic"
-    UNIT_DIR="/usr/local/lib/systemd/user"
-    UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}"
+  if [ "$MODE" = "user" ]; then BIN_DIR="${HOME}/.local/bin"; UNIT_DIR="${HOME}/.config/systemd/user"
+  else BIN_DIR="/usr/local/bin"; UNIT_DIR="/usr/local/lib/systemd/user"; fi
+  BIN_PATH="${BIN_DIR}/omamic"; UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}"
+  if [ "$ANIM_ENABLED" -eq 0 ] && [ "$QUIET" -eq 0 ]; then
+    _ds=""; if [ "$DRY_RUN" -eq 1 ]; then _ds=", dry-run"; fi
+    printf 'omamic installer (%s mode%s)\n' "$MODE" "$_ds"
   fi
 
-  if (( ! ANIM_ENABLED )) && (( ! QUIET )); then
-    printf 'omamic installer (%s mode%s)\n' \
-      "${MODE}" "$( (( DRY_RUN )) && printf ', dry-run' || true )"
-  fi
-
-  # Step 1: Unprivileged platform & audio detection
   run_step_bg 1 "Detect platform & audio stack" detect_platform_step
-
-  # Non-destructive NixOS guard when not --user
-  if (( IS_NIXOS )) && [[ "${MODE}" != "user" ]]; then
+  if [ "$IS_NIXOS" -eq 1 ] && [ "$MODE" != "user" ]; then
     pause_anim
-    printf '\n'
-    printf 'NixOS detected (/etc/NIXOS). System-wide /usr/local/bin installs are not recommended on NixOS.\n'
+    printf '\nNixOS detected (/etc/NIXOS). System-wide /usr/local/bin installs are not recommended on NixOS.\n'
     printf 'To install declaratively, add the omamic flake to your NixOS/Home Manager configuration.\n'
-    printf 'Or re-run in unprivileged user mode:\n'
-    printf '  ./scripts/install.sh --user\n'
+    printf 'Or re-run in unprivileged user mode:\n  ./scripts/install.sh --user\n'
     exit 0
   fi
 
-  # Step 2: Unprivileged fetch & strict SHA-256 verification
   run_step_bg 2 "Fetch & verify release artifact" fetch_and_verify_step
-
-  # Step 3: Unprivileged read-only firewall inspection
   run_step_bg 3 "Inspect firewall configuration" inspect_firewall_step
-
-  # Prepare systemd unit file inside unprivileged temp dir
   RENDERED_UNIT="${WORK_DIR}/${SERVICE_NAME}"
-  render_systemd_unit "${BIN_PATH}" "${SRC_UNIT}" "${RENDERED_UNIT}"
+  render_systemd_unit "$BIN_PATH" "$SRC_UNIT" "$RENDERED_UNIT"
 
-  # Step 4: Install binary, systemd unit & optional firewall rule
-  if (( DRY_RUN )); then
-    local t0 t1
-    t0=$(now_ms)
-    COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 ))
-    LAST_PROGRESS_LABEL="dry-run complete"
-    t1=$(now_ms)
-    lock_step_line 1 4 "Install binary, unit & firewall" "$(( t1 - t0 ))" "dry-run: no changes made"
-  elif [[ "${MODE}" == "user" ]]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    _t0=$(now_ms); COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 )); LAST_PROGRESS_LABEL="dry-run complete"
+    lock_step_line 1 4 "Install binary, unit & firewall" "$(( $(now_ms) - _t0 ))" "dry-run: no changes made"
+  elif [ "$MODE" = "user" ]; then
     run_step_bg 4 "Install binary & user unit" install_user_step
   else
-    install_system_privileged
+    if has_user_bus; then systemctl --user stop "$SERVICE_NAME" 2>/dev/null || true; fi
+    _t0=$(now_ms); run_priv_system install "$FW_KIND" "$SRC_BIN" "$RENDERED_UNIT"
+    COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 )); LAST_PROGRESS_LABEL="installed (system)"
+    lock_step_line 1 4 "Install binary, unit & firewall" "$(( $(now_ms) - _t0 ))" "$BIN_PATH"
   fi
 
-  # Step 5: Non-root systemd enable/start + omamic doctor verification
   run_step_bg 5 "Enable service & run doctor" enable_and_verify_step
-
   pause_anim
   print_summary
 }

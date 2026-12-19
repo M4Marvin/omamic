@@ -55,7 +55,6 @@ $script:Esc = [char]27
 
 $script:ColorMode = 'plain'
 $script:UseUnicode = $false
-$script:CursorHidden = $false
 $script:TempDir = ''
 $script:ElevationScriptDir = ''
 $script:RebootRequired = $false
@@ -382,6 +381,7 @@ function Invoke-SelfElevation {
         if ($null -eq $child) {
             return 1
         }
+        try { $null = $child.Handle } catch { $null = $_ }
         return $child.ExitCode
     } catch [System.ComponentModel.Win32Exception] {
         if ($_.Exception.NativeErrorCode -eq 1223) {
@@ -660,10 +660,7 @@ try {
     $script:ExitCode = 1
     Write-StatusLine -Kind 'error' -Message $_.Exception.Message
 } finally {
-    if ($script:CursorHidden) {
-        [Console]::Write("$($script:Esc)[?25h$($script:Esc)[0m")
-        $script:CursorHidden = $false
-    } elseif ($script:ColorMode -ne 'plain') {
+    if ($script:ColorMode -ne 'plain') {
         [Console]::Write("$($script:Esc)[?25h$($script:Esc)[0m")
     }
     Remove-TempDirectorySafe -Path $script:TempDir

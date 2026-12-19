@@ -81,8 +81,8 @@ $script:ExitCode = 0
 
 function Initialize-TlsProtocol {
     try {
-        $protocols = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
+        $protocols = [Net.SecurityProtocolType]::Tls12
+        if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
             $protocols = $protocols -bor [Net.SecurityProtocolType]::Tls13
         }
         [Net.ServicePointManager]::SecurityProtocol = $protocols
@@ -565,6 +565,7 @@ function Invoke-SelfElevation {
         if ($null -eq $child) {
             return 1
         }
+        try { $null = $child.Handle } catch { $null = $_ }
         return $child.ExitCode
     } catch [System.ComponentModel.Win32Exception] {
         if ($_.Exception.NativeErrorCode -eq 1223) {
@@ -939,7 +940,6 @@ function Install-VbCableSmart {
 
 function Invoke-EmbeddedUninstall {
     # Fallback when install.ps1 -Uninstall is invoked standalone (e.g. via irm ... | iex)
-    $siblings = @()
     if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
         $sibling = Join-Path (Split-Path -Parent $PSCommandPath) 'uninstall.ps1'
         if (Test-Path -LiteralPath $sibling) {
@@ -999,6 +999,7 @@ function Invoke-EmbeddedUninstall {
     }
     if ($productCode) {
         $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/x $productCode /qn /norestart" -PassThru -Wait
+        try { $null = $proc.Handle } catch { $null = $_ }
         if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010 -and $proc.ExitCode -ne 1605) {
             throw "msiexec uninstall failed with exit code $($proc.ExitCode)."
         }

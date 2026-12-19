@@ -19,13 +19,16 @@ The desktop service is written in Rust and runs on Linux (PipeWire or PulseAudio
 
 ---
 
-## Screenshots
+## Screenshots & Media
 
-<!-- Drop Phase 5B Baku studio renders or A059P captures into docs/media/ -->
+| Hero POV Desk (`osaka-jade`, Mic LIVE + PC Audio LISTENING) | Landscape Desk-Stand (50/50) | Dark & Light Polarity (`osaka-jade` & `flexoki-light`, 25 Omarchy Themes) |
+| :---: | :---: | :---: |
+| ![Hero POV Desk — osaka-jade Mic LIVE + PC Audio LISTENING](docs/media/hero-desk-portrait.png) | ![Landscape 50/50 Desk-Stand](docs/media/hero-desk-landscape.png) | ![Dark & Light Polarity — osaka-jade & flexoki-light, 25 Omarchy themes](docs/media/showcase-dual-mode.png) |
 
-| Dark Console (`osaka-jade`) | Light Console (`flexoki-light`) | Landscape Desk-Stand (50/50) | Control Center (25 Themes) |
-| :---: | :---: | :---: | :---: |
-| ![osaka-jade LIVE](docs/media/console-live-osaka.png) | ![flexoki-light LIVE](docs/media/console-flexoki-light.png) | ![Landscape 50/50](docs/media/console-landscape.png) | ![Control Center](docs/media/control-center.png) |
+### Launch Film (30s, 1080p60)
+
+<!-- Drag and drop media/fframes/deliverables/omamic-v0.1-launch-1080p60.mp4 into GitHub's README or release editor to embed the native player -->
+![omamic Launch Film Poster — Mic LIVE + PC Audio LISTENING](docs/media/launch-video-poster.png)
 
 ---
 

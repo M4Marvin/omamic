@@ -58,9 +58,10 @@ impl DaemonStatus {
 
     pub fn from_ui(ui: &UiState) -> Self {
         let t = ui.status_telemetry();
+        let mic_active = ui.mic_active();
         let state = if t.mic_live && t.pc_listening {
             "duplex"
-        } else if t.mic_live && t.muted {
+        } else if mic_active && t.muted {
             "mic_muted"
         } else if t.mic_live {
             "mic_live"
@@ -269,15 +270,18 @@ fn print_status_human(status: &DaemonStatus) {
     );
 }
 
+fn emit_watch_status(status: &DaemonStatus, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "{}", serde_json::to_string(status)?)?;
+    out.flush()?;
+    Ok(())
+}
+
 pub fn status(json: bool, watch: bool) -> Result<()> {
     if watch {
+        let mut stdout = io::stdout();
         let Some(stream) = connect_with_timeout(None)? else {
             let offline = DaemonStatus::offline();
-            if json {
-                println!("{}", serde_json::to_string(&offline)?);
-            } else {
-                print_status_human(&offline);
-            }
+            emit_watch_status(&offline, &mut stdout)?;
             return Ok(());
         };
         let mut writer = &stream;
@@ -294,14 +298,8 @@ pub fn status(json: bool, watch: bool) -> Result<()> {
             if line.trim().is_empty() {
                 continue;
             }
-            if json {
-                let parsed: DaemonStatus = serde_json::from_str(&line)?;
-                println!("{}", serde_json::to_string(&parsed)?);
-            } else {
-                let parsed: DaemonStatus = serde_json::from_str(&line)?;
-                print_status_human(&parsed);
-            }
-            let _ = io::stdout().flush();
+            let parsed: DaemonStatus = serde_json::from_str(&line)?;
+            emit_watch_status(&parsed, &mut stdout)?;
         }
         return Ok(());
     }
@@ -1465,5 +1463,60 @@ mod tests {
         assert_eq!(offline.state, "offline");
         assert_eq!(offline.audio_state, "offline");
         assert_eq!(offline.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn from_ui_derives_mic_muted_when_active_mic_is_muted() {
+        let ui = UiState::new(true);
+        ui.set_mic_live(true);
+        let live = DaemonStatus::from_ui(&ui);
+        assert_eq!(live.state, "mic_live");
+        assert!(live.mic_live);
+        assert!(!live.mic_muted);
+
+        ui.set_muted(true);
+        let muted = DaemonStatus::from_ui(&ui);
+        assert_eq!(muted.state, "mic_muted");
+        assert!(!muted.mic_live);
+        assert!(muted.mic_muted);
+
+        ui.set_muted(false);
+        let unmuted = DaemonStatus::from_ui(&ui);
+        assert_eq!(unmuted.state, "mic_live");
+        assert!(unmuted.mic_live);
+        assert!(!unmuted.mic_muted);
+
+        ui.set_mic_live(false);
+        ui.set_muted(true);
+        let idle_muted = DaemonStatus::from_ui(&ui);
+        assert_eq!(idle_muted.state, "idle");
+        assert!(!idle_muted.mic_live);
+        assert!(idle_muted.mic_muted);
+    }
+
+    #[test]
+    fn watch_output_emits_valid_ndjson_matching_daemon_status() {
+        let ui = UiState::new(true);
+        ui.set_mic_live(true);
+        ui.set_pc_listening(true);
+        ui.set_active_endpoint(Some("alsa_output.test".into()));
+        let expected = DaemonStatus::from_ui(&ui);
+
+        let mut buf = Vec::new();
+        emit_watch_status(&expected, &mut buf).expect("emit watch status");
+        let text = String::from_utf8(buf).expect("utf8 ndjson");
+        assert!(text.ends_with('\n'), "NDJSON line must end with newline");
+        assert_eq!(text.lines().count(), 1, "must emit exactly one JSON line");
+        let decoded: DaemonStatus = serde_json::from_str(text.trim()).expect("valid status JSON");
+        assert_eq!(decoded, expected);
+
+        let offline = DaemonStatus::offline();
+        let mut offline_buf = Vec::new();
+        emit_watch_status(&offline, &mut offline_buf).expect("emit offline watch status");
+        let offline_text = String::from_utf8(offline_buf).expect("utf8 offline ndjson");
+        assert!(offline_text.ends_with('\n'));
+        let decoded_offline: DaemonStatus =
+            serde_json::from_str(offline_text.trim()).expect("valid offline JSON");
+        assert_eq!(decoded_offline, offline);
     }
 }

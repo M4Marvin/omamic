@@ -47,6 +47,7 @@ struct UiSnapshot {
     muted: bool,
     mic_level: f32,
     mic_available: bool,
+    mic_active: bool,
     mic_live: bool,
     pc_listening: bool,
     active_endpoint: Option<String>,
@@ -237,9 +238,11 @@ impl UiState {
     pub fn set_muted(&self, muted: bool) {
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
-            let changed = snapshot.muted != muted;
+            let next_live = snapshot.mic_active && !muted;
+            let changed = snapshot.muted != muted || snapshot.mic_live != next_live;
             if changed {
                 snapshot.muted = muted;
+                snapshot.mic_live = next_live;
                 if muted {
                     snapshot.mic_level = 0.0;
                 }
@@ -297,14 +300,20 @@ impl UiState {
     pub fn set_mic_live(&self, live: bool) {
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
-            let changed = snapshot.mic_live != live;
-            snapshot.mic_live = live;
+            let next_live = live && !snapshot.muted;
+            let changed = snapshot.mic_active != live || snapshot.mic_live != next_live;
+            snapshot.mic_active = live;
+            snapshot.mic_live = next_live;
             changed
         };
         if changed {
             self.bump_change();
             self.notify_ui();
         }
+    }
+
+    pub fn mic_active(&self) -> bool {
+        lock_unpoisoned(&self.snapshot).mic_active
     }
 
     pub fn mic_live(&self) -> bool {
@@ -328,7 +337,6 @@ impl UiState {
         lock_unpoisoned(&self.snapshot).pc_listening
     }
 
-    #[cfg(test)]
     pub fn set_active_endpoint(&self, endpoint: Option<String>) {
         let changed = {
             let mut snapshot = lock_unpoisoned(&self.snapshot);
@@ -680,5 +688,68 @@ mod tests {
         ui.request_stop();
         assert!(ui.take_stop_requested());
         assert!(!ui.take_stop_requested());
+    }
+
+    #[test]
+    fn set_active_endpoint_updates_snapshot_and_notifies_changes() {
+        let ui = UiState::new(true);
+        let mut rx = ui.subscribe_changes();
+        let initial = *rx.borrow();
+        assert_eq!(ui.status_telemetry().active_endpoint, None);
+
+        ui.set_active_endpoint(Some("System default".into()));
+        let after_set = *rx.borrow_and_update();
+        assert!(after_set > initial);
+        assert_eq!(
+            ui.status_telemetry().active_endpoint.as_deref(),
+            Some("System default")
+        );
+
+        ui.set_active_endpoint(Some("System default".into()));
+        assert_eq!(
+            *rx.borrow(),
+            after_set,
+            "unchanged endpoint must not bump change sequence"
+        );
+
+        ui.set_active_endpoint(None);
+        let after_clear = *rx.borrow_and_update();
+        assert!(after_clear > after_set);
+        assert_eq!(ui.status_telemetry().active_endpoint, None);
+    }
+
+    #[test]
+    fn set_muted_gates_mic_live_while_preserving_mic_active() {
+        let ui = UiState::new(true);
+        let mut rx = ui.subscribe_changes();
+        let initial = *rx.borrow();
+
+        ui.set_muted(true);
+        assert!(!ui.mic_active());
+        assert!(!ui.mic_live());
+        let after_idle_mute = *rx.borrow_and_update();
+        assert!(after_idle_mute > initial);
+
+        ui.set_muted(false);
+        assert!(!ui.mic_active());
+        assert!(!ui.mic_live());
+
+        ui.set_mic_live(true);
+        assert!(ui.mic_active());
+        assert!(ui.mic_live());
+
+        let before_mute = *rx.borrow_and_update();
+        ui.set_muted(true);
+        assert!(ui.mic_active());
+        assert!(!ui.mic_live());
+        assert!(*rx.borrow_and_update() > before_mute);
+
+        ui.set_muted(false);
+        assert!(ui.mic_active());
+        assert!(ui.mic_live());
+
+        ui.set_mic_live(false);
+        assert!(!ui.mic_active());
+        assert!(!ui.mic_live());
     }
 }

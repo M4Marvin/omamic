@@ -428,6 +428,7 @@ impl Drop for Pump {
         if self.armed {
             self.ui.set_mic_live(false);
             self.ui.set_pc_listening(false);
+            self.ui.set_active_endpoint(None);
             self.reset.store(true, Ordering::Release);
             retire_worker_blocking(self.voice.take());
             if let Some(rig) = self.take_rig()
@@ -517,6 +518,23 @@ impl Pump {
         }
     }
 
+    fn active_endpoint_label(&self) -> Option<String> {
+        let capture = self.capture.as_ref()?;
+        capture
+            .resolved
+            .borrow()
+            .clone()
+            .filter(|name| !name.is_empty())
+            .or_else(|| Some("System default".to_owned()))
+    }
+
+    fn sync_playback_telemetry(&self) {
+        let active = self.encoder.is_some() && self.capture.is_some();
+        self.ui.set_pc_listening(active);
+        let endpoint = active.then(|| self.active_endpoint_label()).flatten();
+        self.ui.set_active_endpoint(endpoint);
+    }
+
     fn receiver_lost(&mut self) {
         self.receiver = None;
         self.mic_block.clear();
@@ -551,6 +569,7 @@ impl Pump {
                             self.capture_skew.reset(false);
                             self.ui.set_mic_live(false);
                             self.ui.set_pc_listening(false);
+                            self.ui.set_active_endpoint(None);
                             retire_worker_blocking(self.voice.take());
                             self.voice_op = None;
                             self.reset.store(true, Ordering::Release);
@@ -591,6 +610,8 @@ impl Pump {
                 ), if self.encoder.is_some() => {
                     if changed.is_err() {
                         self.capture_faulted();
+                    } else {
+                        self.sync_playback_telemetry();
                     }
                 }
             }
@@ -640,6 +661,7 @@ impl Pump {
                             drop_off_thread(old_rx);
                         }
                         self.reset.store(true, Ordering::Release);
+                        self.ui.set_mic_live(true);
                         self.sync_voice_runtime();
                     }
                     Ok(Err(error)) => {
@@ -703,10 +725,10 @@ impl Pump {
                         self.playback_gen = r#gen;
                         self.captured_frames = 0;
                         self.capture_skew.reset(false);
-                        self.ui.set_pc_listening(self.capture.is_some());
                         if let Some(old) = self.encoder.replace(new_enc) {
                             drop_off_thread(old);
                         }
+                        self.sync_playback_telemetry();
                         if let Some(wake) = &self.wake {
                             wake.signal();
                         }
@@ -731,7 +753,7 @@ impl Pump {
                 }
                 self.captured_frames = 0;
                 self.capture_skew.reset(false);
-                self.ui.set_pc_listening(false);
+                self.sync_playback_telemetry();
             }
             MediaPumpCmd::InstallVoiceWorker { op, worker } => {
                 if let Some(current) = self.voice_op
@@ -783,8 +805,7 @@ impl Pump {
                 self.capture = route;
                 self.captured_frames = 0;
                 self.capture_skew.reset(true);
-                self.ui
-                    .set_pc_listening(self.encoder.is_some() && self.capture.is_some());
+                self.sync_playback_telemetry();
             }
             MediaPumpCmd::Shutdown { .. } => unreachable!("handled in run"),
         }
@@ -796,7 +817,7 @@ impl Pump {
         self.captured_frames = 0;
         self.capture_skew.reset(false);
         self.encoder = None;
-        self.ui.set_pc_listening(false);
+        self.sync_playback_telemetry();
         self.fault(PumpFault::CaptureFault);
     }
 
@@ -808,7 +829,6 @@ impl Pump {
             .last_demand_at
             .is_none_or(|at| at.elapsed() > Duration::from_millis(150))
         {
-            self.ui.record_drop(1);
             return;
         }
         let generation = receiver.generation();
@@ -968,7 +988,7 @@ impl Pump {
             remaining -= take;
         }
         if pushed_any {
-            ui.set_mic_live(!ui.is_muted());
+            ui.set_mic_live(true);
             if let Some(wake) = &self.wake {
                 wake.signal();
             }
@@ -986,6 +1006,7 @@ impl Pump {
         }
         if self.encoder.is_none() || self.capture.is_none() {
             self.ui.set_pc_listening(false);
+            self.ui.set_active_endpoint(None);
             if let Some(capture) = &mut self.capture {
                 let mut saw_gap = false;
                 while let Ok(frame) = capture.samples.pop() {
@@ -2046,5 +2067,141 @@ mod tests {
             "post-gap audio must fade in from 0"
         );
         assert!(!skew.pending_fade_in);
+    }
+
+    #[tokio::test]
+    async fn idle_mic_datagrams_do_not_record_drops_and_mic_live_tracks_stream() {
+        let conn = loopback_conn().await;
+        let (capture, resolved_tx) = test_capture();
+        let mut pump = test_pump(conn, capture);
+        assert!(!pump.ui.mic_active());
+        assert!(!pump.ui.mic_live());
+
+        start_mic(
+            &mut pump,
+            1,
+            OpId(1),
+            Worker::try_new(VoiceSettings::default()).expect("mic worker"),
+        )
+        .await;
+        assert!(pump.ui.mic_active());
+        assert!(pump.ui.mic_live());
+
+        // No desktop consumer yet (last_demand_at is None): discard cleanly without drops.
+        pump.last_demand_at = None;
+        pump.datagram(&[0u8; 64]);
+        assert_eq!(pump.ui.status_telemetry().drops, 0);
+
+        // Consumer paused (> 150ms since last pull): discard cleanly without drops.
+        pump.last_demand_at = Some(Instant::now() - Duration::from_millis(250));
+        pump.datagram(&[0u8; 64]);
+        assert_eq!(pump.ui.status_telemetry().drops, 0);
+
+        // Muting while stream is active gates mic_live while keeping mic_active set.
+        pump.ui.set_muted(true);
+        assert!(pump.ui.mic_active());
+        assert!(!pump.ui.mic_live());
+        pump.ui.set_muted(false);
+        assert!(pump.ui.mic_active());
+        assert!(pump.ui.mic_live());
+
+        // StopMic clears both mic_active and mic_live.
+        pump.command(MediaPumpCmd::StopMic { r#gen: 2 }).await;
+        assert!(!pump.ui.mic_active());
+        assert!(!pump.ui.mic_live());
+
+        // Restarting while muted sets mic_active without marking mic_live.
+        pump.ui.set_muted(true);
+        start_mic(
+            &mut pump,
+            3,
+            OpId(2),
+            Worker::try_new(VoiceSettings::default()).expect("mic worker"),
+        )
+        .await;
+        assert!(pump.ui.mic_active());
+        assert!(!pump.ui.mic_live());
+
+        // receiver_lost clears both mic_active and mic_live.
+        pump.receiver_lost();
+        assert!(!pump.ui.mic_active());
+        assert!(!pump.ui.mic_live());
+        drop(resolved_tx);
+    }
+
+    #[tokio::test]
+    async fn playback_lifecycle_updates_active_endpoint_and_clears_on_stop_or_fault() {
+        let conn = loopback_conn().await;
+        let (_producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (resolved_tx, resolved) = watch::channel(Some("alsa_output.test".to_owned()));
+        let capture = CaptureRoute {
+            samples,
+            fault: Arc::new(TestAtomicBool::new(false)),
+            resolved,
+        };
+        let mut pump = test_pump(conn, capture);
+        assert_eq!(pump.ui.status_telemetry().active_endpoint, None);
+
+        let epoch = Epoch::new(1).expect("epoch");
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartPlayback {
+            r#gen: 1,
+            epoch,
+            reply,
+        })
+        .await;
+        assert_eq!(reply_rx.await.expect("start reply"), Ok(()));
+        assert!(pump.ui.pc_listening());
+        assert_eq!(
+            pump.ui.status_telemetry().active_endpoint.as_deref(),
+            Some("alsa_output.test")
+        );
+
+        // Switching to a route without a resolved name falls back to "System default".
+        let (_producer2, samples2) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (default_tx, default_resolved) = watch::channel(None);
+        pump.command(MediaPumpCmd::SetCaptureRoute(Some(CaptureRoute {
+            samples: samples2,
+            fault: Arc::new(TestAtomicBool::new(false)),
+            resolved: default_resolved,
+        })))
+        .await;
+        assert_eq!(
+            pump.ui.status_telemetry().active_endpoint.as_deref(),
+            Some("System default")
+        );
+
+        // Resolving the default sink updates active_endpoint when sync_playback_telemetry runs.
+        default_tx.send_replace(Some("alsa_output.next".to_owned()));
+        pump.sync_playback_telemetry();
+        assert_eq!(
+            pump.ui.status_telemetry().active_endpoint.as_deref(),
+            Some("alsa_output.next")
+        );
+
+        // StopPlayback clears pc_listening and active_endpoint.
+        pump.command(MediaPumpCmd::StopPlayback { r#gen: 2 }).await;
+        assert!(!pump.ui.pc_listening());
+        assert_eq!(pump.ui.status_telemetry().active_endpoint, None);
+
+        // Capture fault clears pc_listening and active_endpoint.
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartPlayback {
+            r#gen: 3,
+            epoch,
+            reply,
+        })
+        .await;
+        assert_eq!(reply_rx.await.expect("restart reply"), Ok(()));
+        assert_eq!(
+            pump.ui.status_telemetry().active_endpoint.as_deref(),
+            Some("alsa_output.next")
+        );
+        pump.capture_faulted();
+        assert!(!pump.ui.pc_listening());
+        assert_eq!(pump.ui.status_telemetry().active_endpoint, None);
+
+        drop(resolved_tx);
+        drop(default_tx);
     }
 }

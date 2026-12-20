@@ -19,6 +19,11 @@
 .EXAMPLE
     .\scripts\uninstall.ps1 -Purge -RemoveVBCable
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSAvoidUsingWriteHost',
+    '',
+    Justification = 'Interactive CLI uninstaller renders ANSI console UI directly to the host terminal.'
+)]
 [CmdletBinding()]
 param(
     [switch]$RemoveVBCable,
@@ -36,6 +41,20 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$script:Cfg = @{
+    RemoveVBCable        = $RemoveVBCable.IsPresent
+    Purge                = $Purge.IsPresent
+    NoReboot             = $NoReboot.IsPresent
+    RebootNow            = $RebootNow.IsPresent
+    NoAnim               = $NoAnim.IsPresent
+    Quiet                = $Quiet.IsPresent
+    Yes                  = $Yes.IsPresent
+    DryRun               = $DryRun.IsPresent
+    ElevatedChild        = $ElevatedChild.IsPresent
+    OriginalUserProfile  = $OriginalUserProfile
+    OriginalLocalAppData = $OriginalLocalAppData
+}
 
 # Capture script text at top-level so self-elevation works even when invoked via irm ... | iex.
 $script:SelfScriptText = $null
@@ -62,7 +81,7 @@ $script:ExitCode = 0
 
 function Initialize-UiMode {
     $forcePlain = $false
-    if ($NoAnim -or $Quiet -or $Yes) {
+    if ($script:Cfg.NoAnim -or $script:Cfg.Quiet -or $script:Cfg.Yes) {
         $forcePlain = $true
     }
     if (-not [string]::IsNullOrEmpty($env:NO_COLOR)) {
@@ -156,7 +175,7 @@ function Format-Colored {
     return "$(Get-ColorCode -Role $Role)$Text$(Get-ColorCode -Role 'reset')"
 }
 
-function Get-Glyphs {
+function Get-GlyphSet {
     if ($script:UseUnicode) {
         return @{
             H   = [string][char]0x2500
@@ -182,14 +201,19 @@ function Get-Glyphs {
 }
 
 function Write-StatusLine {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI uninstaller renders ANSI console UI directly to the host terminal.'
+    )]
     param(
         [string]$Kind,
         [string]$Message
     )
-    if ($Quiet -and $Kind -ne 'error' -and $Kind -ne 'warn') {
+    if ($script:Cfg.Quiet -and $Kind -ne 'error' -and $Kind -ne 'warn') {
         return
     }
-    $g = Get-Glyphs
+    $g = Get-GlyphSet
     switch ($Kind) {
         'ok'    { $badge = Format-Colored -Text "[$($g.Ok)]" -Role 'bright' }
         'skip'  { $badge = Format-Colored -Text '[--]' -Role 'muted' }
@@ -201,10 +225,16 @@ function Write-StatusLine {
 }
 
 function Show-Header {
-    if ($Quiet) {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI uninstaller renders ANSI console UI directly to the host terminal.'
+    )]
+    param()
+    if ($script:Cfg.Quiet) {
         return
     }
-    $g = Get-Glyphs
+    $g = Get-GlyphSet
     $width = 62
     $rule = $g.H * $width
     $title = '  omamic Windows Uninstaller'
@@ -261,10 +291,14 @@ function Format-WindowsArgument {
 }
 
 function New-SecureTempDirectory {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([string]$Prefix = 'omamic-uninstall')
     $root = [IO.Path]::GetTempPath()
     $name = "$Prefix-$([Guid]::NewGuid().ToString('N'))"
     $dir = Join-Path $root $name
+    if (-not $PSCmdlet.ShouldProcess($dir, 'Create secure temporary directory')) {
+        return $dir
+    }
     $null = New-Item -ItemType Directory -Path $dir -Force
     try {
         $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -290,8 +324,12 @@ function New-SecureTempDirectory {
 }
 
 function Remove-TempDirectorySafe {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Remove temporary directory')) {
         return
     }
     try {
@@ -322,11 +360,17 @@ function Get-HostPowerShellPath {
 }
 
 function Invoke-SelfElevation {
-    if ($ElevatedChild) {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI uninstaller renders ANSI console UI directly to the host terminal.'
+    )]
+    param()
+    if ($script:Cfg.ElevatedChild) {
         throw 'Elevated child process is still not running as Administrator. Aborting to prevent repeated UAC prompts.'
     }
 
-    if (-not $Quiet) {
+    if (-not $script:Cfg.Quiet) {
         Write-Host 'omamic needs ONE Administrator prompt to uninstall cleanly.'
     }
 
@@ -340,11 +384,11 @@ function Invoke-SelfElevation {
         Set-Content -LiteralPath $scriptPath -Value $script:SelfScriptText -Encoding UTF8
     }
 
-    $resolvedUserProfile = $OriginalUserProfile
+    $resolvedUserProfile = $script:Cfg.OriginalUserProfile
     if ([string]::IsNullOrWhiteSpace($resolvedUserProfile)) {
         $resolvedUserProfile = $env:USERPROFILE
     }
-    $resolvedLocalAppData = $OriginalLocalAppData
+    $resolvedLocalAppData = $script:Cfg.OriginalLocalAppData
     if ([string]::IsNullOrWhiteSpace($resolvedLocalAppData)) {
         $resolvedLocalAppData = $env:LOCALAPPDATA
     }
@@ -365,13 +409,13 @@ function Invoke-SelfElevation {
         $argList.Add('-OriginalLocalAppData')
         $argList.Add((Format-WindowsArgument -Value $resolvedLocalAppData))
     }
-    if ($RemoveVBCable) { $argList.Add('-RemoveVBCable') }
-    if ($Purge)         { $argList.Add('-Purge') }
-    if ($NoReboot)      { $argList.Add('-NoReboot') }
-    if ($RebootNow)     { $argList.Add('-RebootNow') }
-    if ($NoAnim)        { $argList.Add('-NoAnim') }
-    if ($Quiet)         { $argList.Add('-Quiet') }
-    if ($Yes)           { $argList.Add('-Yes') }
+    if ($script:Cfg.RemoveVBCable) { $argList.Add('-RemoveVBCable') }
+    if ($script:Cfg.Purge)         { $argList.Add('-Purge') }
+    if ($script:Cfg.NoReboot)      { $argList.Add('-NoReboot') }
+    if ($script:Cfg.RebootNow)     { $argList.Add('-RebootNow') }
+    if ($script:Cfg.NoAnim)        { $argList.Add('-NoAnim') }
+    if ($script:Cfg.Quiet)         { $argList.Add('-Quiet') }
+    if ($script:Cfg.Yes)           { $argList.Add('-Yes') }
 
     $exePath = Get-HostPowerShellPath
     $argString = $argList.ToArray() -join ' '
@@ -403,7 +447,12 @@ function Get-InstallDirectory {
     return (Join-Path $progFiles 'omamic')
 }
 
-function Stop-OmamicProcesses {
+function Stop-OmamicProcess {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('omamic, omamicw', 'Stop running omamic processes')) {
+        return
+    }
     $omamicExe = Join-Path (Get-InstallDirectory) 'omamic.exe'
     if (Test-Path -LiteralPath $omamicExe) {
         try {
@@ -454,18 +503,18 @@ function Find-OmamicProductCode {
     return $null
 }
 
-function Get-UserDataDirectories {
-    $targetProfile = $OriginalUserProfile
+function Get-UserDataDirectoryList {
+    $targetProfile = $script:Cfg.OriginalUserProfile
     if ([string]::IsNullOrWhiteSpace($targetProfile)) {
         $targetProfile = $env:USERPROFILE
     }
-    $targetLocal = $OriginalLocalAppData
+    $targetLocal = $script:Cfg.OriginalLocalAppData
     if ([string]::IsNullOrWhiteSpace($targetLocal)) {
         $targetLocal = $env:LOCALAPPDATA
     }
     $roamingDir = ''
-    if (-not [string]::IsNullOrWhiteSpace($OriginalUserProfile) -and ($OriginalUserProfile -ne $env:USERPROFILE)) {
-        $roamingDir = Join-Path $OriginalUserProfile 'AppData\Roaming\omamic'
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.OriginalUserProfile) -and ($script:Cfg.OriginalUserProfile -ne $env:USERPROFILE)) {
+        $roamingDir = Join-Path $script:Cfg.OriginalUserProfile 'AppData\Roaming\omamic'
     } elseif (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
         $roamingDir = Join-Path $env:APPDATA 'omamic'
     } elseif (-not [string]::IsNullOrWhiteSpace($targetProfile)) {
@@ -479,8 +528,13 @@ function Get-UserDataDirectories {
 }
 
 function Uninstall-VbCableIfRequested {
-    if (-not $RemoveVBCable) {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+    if (-not $script:Cfg.RemoveVBCable) {
         Write-StatusLine -Kind 'skip' -Message 'Left VB-CABLE untouched (pass -RemoveVBCable to remove it)'
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess('VB-CABLE', 'Run registered VB-CABLE uninstaller')) {
         return
     }
 
@@ -548,15 +602,15 @@ function Uninstall-VbCableIfRequested {
 }
 
 function Invoke-RebootPrompt {
-    if (-not $script:RebootRequired -or $NoReboot) {
+    if (-not $script:RebootRequired -or $script:Cfg.NoReboot) {
         return
     }
     Write-StatusLine -Kind 'warn' -Message 'A Windows restart is required to finish removing the VB-CABLE driver.'
-    if ($RebootNow) {
+    if ($script:Cfg.RebootNow) {
         & shutdown.exe /r /t 5 /c 'omamic: completing VB-CABLE driver removal'
         return
     }
-    if ($Yes -or $Quiet) {
+    if ($script:Cfg.Yes -or $script:Cfg.Quiet) {
         Write-StatusLine -Kind 'info' -Message 'Restart skipped (default N). Pass -RebootNow to reboot automatically.'
         return
     }
@@ -582,7 +636,7 @@ try {
     Initialize-UiMode
     Show-Header
 
-    if ($DryRun) {
+    if ($script:Cfg.DryRun) {
         $productCode = Find-OmamicProductCode
         Write-StatusLine -Kind 'info' -Message 'Dry-run plan (no changes will be made)'
         Write-StatusLine -Kind 'info' -Message 'Would stop omamic.exe and omamicw.exe'
@@ -592,13 +646,13 @@ try {
             Write-StatusLine -Kind 'skip' -Message 'omamic MSI ProductCode not currently found in Uninstall registry'
         }
         Write-StatusLine -Kind 'info' -Message "MSI-managed firewall rules: $($script:FirewallRuleAudio), $($script:FirewallRuleMdns)"
-        if ($RemoveVBCable) {
+        if ($script:Cfg.RemoveVBCable) {
             Write-StatusLine -Kind 'info' -Message 'Would invoke registered VB-CABLE uninstaller (-RemoveVBCable)'
         } else {
             Write-StatusLine -Kind 'skip' -Message 'Would preserve VB-CABLE (pass -RemoveVBCable to remove)'
         }
-        $dataDirs = @(Get-UserDataDirectories)
-        if ($Purge) {
+        $dataDirs = @(Get-UserDataDirectoryList)
+        if ($script:Cfg.Purge) {
             Write-StatusLine -Kind 'info' -Message "Would remove paired keys and data (-Purge): $($dataDirs -join ', ')"
         } else {
             Write-StatusLine -Kind 'skip' -Message "Would preserve paired keys and data: $($dataDirs -join ', ')"
@@ -615,7 +669,7 @@ try {
     $script:TempDir = New-SecureTempDirectory -Prefix 'omamic-uninstall'
     $uninstallLog = Join-Path $script:TempDir 'omamic-msi-uninstall.log'
 
-    Stop-OmamicProcesses
+    Stop-OmamicProcess
 
     $productCode = Find-OmamicProductCode
     if ($null -ne $productCode) {
@@ -637,8 +691,8 @@ try {
         Write-StatusLine -Kind 'skip' -Message 'omamic MSI installation was not found'
     }
 
-    $dataDirs = @(Get-UserDataDirectories)
-    if ($Purge) {
+    $dataDirs = @(Get-UserDataDirectoryList)
+    if ($script:Cfg.Purge) {
         foreach ($dir in $dataDirs) {
             if (Test-Path -LiteralPath $dir) {
                 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

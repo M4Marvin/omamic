@@ -24,6 +24,11 @@
 .EXAMPLE
     .\scripts\install.ps1 -Uninstall
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSAvoidUsingWriteHost',
+    '',
+    Justification = 'Interactive CLI installer renders ANSI console UI directly to the host terminal.'
+)]
 [CmdletBinding()]
 param(
     [string]$Version = 'latest',
@@ -46,6 +51,25 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$script:Cfg = @{
+    Version              = $Version
+    SkipVBCable          = $SkipVBCable.IsPresent
+    NoReboot             = $NoReboot.IsPresent
+    RebootNow            = $RebootNow.IsPresent
+    NoAnim               = $NoAnim.IsPresent
+    Quiet                = $Quiet.IsPresent
+    Yes                  = $Yes.IsPresent
+    DryRun               = $DryRun.IsPresent
+    LocalMsi             = $LocalMsi
+    Sha256Sums           = $Sha256Sums
+    Uninstall            = $Uninstall.IsPresent
+    RemoveVBCable        = $RemoveVBCable.IsPresent
+    Purge                = $Purge.IsPresent
+    ElevatedChild        = $ElevatedChild.IsPresent
+    OriginalUserProfile  = $OriginalUserProfile
+    OriginalLocalAppData = $OriginalLocalAppData
+}
 
 # Capture script text at top-level so self-elevation works even when invoked via irm ... | iex.
 $script:SelfScriptText = $null
@@ -94,7 +118,7 @@ function Initialize-TlsProtocol {
 
 function Initialize-UiMode {
     $forcePlain = $false
-    if ($NoAnim -or $Quiet -or $Yes) {
+    if ($script:Cfg.NoAnim -or $script:Cfg.Quiet -or $script:Cfg.Yes) {
         $forcePlain = $true
     }
     if (-not [string]::IsNullOrEmpty($env:NO_COLOR)) {
@@ -190,7 +214,7 @@ function Format-Colored {
     return "$(Get-ColorCode -Role $Role)$Text$(Get-ColorCode -Role 'reset')"
 }
 
-function Get-Glyphs {
+function Get-GlyphSet {
     if ($script:UseUnicode) {
         return @{
             H    = [string][char]0x2500
@@ -224,16 +248,21 @@ function Get-Glyphs {
 }
 
 function Show-BridgeHeader {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI installer renders ANSI console UI directly to the host terminal.'
+    )]
     param(
         [string]$PhaseText,
         [string]$MicState = 'IDLE',
         [string]$SpkState = 'IDLE',
         [int]$Frame = 0
     )
-    if ($Quiet) {
+    if ($script:Cfg.Quiet) {
         return
     }
-    $g = Get-Glyphs
+    $g = Get-GlyphSet
     $pulse = $g.Dot
     if (($Frame % 2) -eq 1) {
         $pulse = $g.Ring
@@ -309,14 +338,19 @@ function Show-BridgeHeader {
 }
 
 function Write-StatusLine {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI installer renders ANSI console UI directly to the host terminal.'
+    )]
     param(
         [string]$Kind,
         [string]$Message
     )
-    if ($Quiet -and $Kind -ne 'error' -and $Kind -ne 'warn') {
+    if ($script:Cfg.Quiet -and $Kind -ne 'error' -and $Kind -ne 'warn') {
         return
     }
-    $g = Get-Glyphs
+    $g = Get-GlyphSet
     switch ($Kind) {
         'ok'   { $badge = Format-Colored -Text "[$($g.Ok)]" -Role 'bright' }
         'skip' { $badge = Format-Colored -Text "[--]" -Role 'muted' }
@@ -332,12 +366,17 @@ function Write-StatusLine {
 }
 
 function Show-BorderedNotice {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI installer renders ANSI console UI directly to the host terminal.'
+    )]
     param(
         [string]$Title,
         [string[]]$BodyLines,
         [string]$BorderRole = 'warn'
     )
-    $g = Get-Glyphs
+    $g = Get-GlyphSet
     $width = 66
     $rule = $g.H * $width
     Write-Host ''
@@ -409,10 +448,14 @@ function Format-WindowsArgument {
 }
 
 function New-SecureTempDirectory {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([string]$Prefix = 'omamic-install')
     $root = [IO.Path]::GetTempPath()
     $name = "$Prefix-$([Guid]::NewGuid().ToString('N'))"
     $dir = Join-Path $root $name
+    if (-not $PSCmdlet.ShouldProcess($dir, 'Create secure temporary directory')) {
+        return $dir
+    }
     $null = New-Item -ItemType Directory -Path $dir -Force
     try {
         $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -439,8 +482,12 @@ function New-SecureTempDirectory {
 }
 
 function Remove-TempDirectorySafe {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Remove temporary directory')) {
         return
     }
     try {
@@ -488,13 +535,18 @@ function Invoke-BridgePulse {
 }
 
 function Invoke-SelfElevation {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI installer renders ANSI console UI directly to the host terminal.'
+    )]
     param([string]$ActionLabel = 'install omamic and set up VB-CABLE')
 
-    if ($ElevatedChild) {
+    if ($script:Cfg.ElevatedChild) {
         throw 'Elevated child process is still not running as Administrator. Aborting to prevent repeated UAC prompts.'
     }
 
-    if (-not $Quiet) {
+    if (-not $script:Cfg.Quiet) {
         Write-Host "omamic needs ONE Administrator prompt to $ActionLabel."
     }
 
@@ -508,11 +560,11 @@ function Invoke-SelfElevation {
         Set-Content -LiteralPath $scriptPath -Value $script:SelfScriptText -Encoding UTF8
     }
 
-    $resolvedUserProfile = $OriginalUserProfile
+    $resolvedUserProfile = $script:Cfg.OriginalUserProfile
     if ([string]::IsNullOrWhiteSpace($resolvedUserProfile)) {
         $resolvedUserProfile = $env:USERPROFILE
     }
-    $resolvedLocalAppData = $OriginalLocalAppData
+    $resolvedLocalAppData = $script:Cfg.OriginalLocalAppData
     if ([string]::IsNullOrWhiteSpace($resolvedLocalAppData)) {
         $resolvedLocalAppData = $env:LOCALAPPDATA
     }
@@ -525,7 +577,7 @@ function Invoke-SelfElevation {
     $argList.Add((Format-WindowsArgument -Value $scriptPath))
     $argList.Add('-ElevatedChild')
     $argList.Add('-Version')
-    $argList.Add((Format-WindowsArgument -Value $Version))
+    $argList.Add((Format-WindowsArgument -Value $script:Cfg.Version))
 
     if (-not [string]::IsNullOrWhiteSpace($resolvedUserProfile)) {
         $argList.Add('-OriginalUserProfile')
@@ -535,27 +587,27 @@ function Invoke-SelfElevation {
         $argList.Add('-OriginalLocalAppData')
         $argList.Add((Format-WindowsArgument -Value $resolvedLocalAppData))
     }
-    if (-not [string]::IsNullOrWhiteSpace($LocalMsi)) {
-        $msiFull = $LocalMsi
-        try { $msiFull = (Resolve-Path -LiteralPath $LocalMsi).Path } catch { $null = $_ }
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.LocalMsi)) {
+        $msiFull = $script:Cfg.LocalMsi
+        try { $msiFull = (Resolve-Path -LiteralPath $script:Cfg.LocalMsi).Path } catch { $null = $_ }
         $argList.Add('-LocalMsi')
         $argList.Add((Format-WindowsArgument -Value $msiFull))
     }
-    if (-not [string]::IsNullOrWhiteSpace($Sha256Sums)) {
-        $sumsFull = $Sha256Sums
-        try { $sumsFull = (Resolve-Path -LiteralPath $Sha256Sums).Path } catch { $null = $_ }
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Sha256Sums)) {
+        $sumsFull = $script:Cfg.Sha256Sums
+        try { $sumsFull = (Resolve-Path -LiteralPath $script:Cfg.Sha256Sums).Path } catch { $null = $_ }
         $argList.Add('-Sha256Sums')
         $argList.Add((Format-WindowsArgument -Value $sumsFull))
     }
-    if ($SkipVBCable)   { $argList.Add('-SkipVBCable') }
-    if ($NoReboot)      { $argList.Add('-NoReboot') }
-    if ($RebootNow)     { $argList.Add('-RebootNow') }
-    if ($NoAnim)        { $argList.Add('-NoAnim') }
-    if ($Quiet)         { $argList.Add('-Quiet') }
-    if ($Yes)           { $argList.Add('-Yes') }
-    if ($Uninstall)     { $argList.Add('-Uninstall') }
-    if ($RemoveVBCable) { $argList.Add('-RemoveVBCable') }
-    if ($Purge)         { $argList.Add('-Purge') }
+    if ($script:Cfg.SkipVBCable)   { $argList.Add('-SkipVBCable') }
+    if ($script:Cfg.NoReboot)      { $argList.Add('-NoReboot') }
+    if ($script:Cfg.RebootNow)     { $argList.Add('-RebootNow') }
+    if ($script:Cfg.NoAnim)        { $argList.Add('-NoAnim') }
+    if ($script:Cfg.Quiet)         { $argList.Add('-Quiet') }
+    if ($script:Cfg.Yes)           { $argList.Add('-Yes') }
+    if ($script:Cfg.Uninstall)     { $argList.Add('-Uninstall') }
+    if ($script:Cfg.RemoveVBCable) { $argList.Add('-RemoveVBCable') }
+    if ($script:Cfg.Purge)         { $argList.Add('-Purge') }
 
     $exePath = Get-HostPowerShellPath
     $argString = $argList.ToArray() -join ' '
@@ -588,6 +640,11 @@ function Get-InstallDirectory {
 }
 
 function Update-ProcessPath {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('Env:Path', 'Refresh process PATH from Machine and User environment')) {
+        return
+    }
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = New-Object System.Collections.Generic.List[string]
@@ -815,6 +872,7 @@ function Show-VbCableManualGuidance {
 }
 
 function Install-VbCableSmart {
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [string]$OmamicExe,
         [string]$WorkDir
@@ -823,8 +881,11 @@ function Install-VbCableSmart {
         Write-StatusLine -Kind 'skip' -Message 'VB-CABLE already installed (skipped download & reboot)'
         return
     }
-    if ($SkipVBCable) {
+    if ($script:Cfg.SkipVBCable) {
         Write-StatusLine -Kind 'skip' -Message 'VB-CABLE installation skipped (-SkipVBCable)'
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess('VB-CABLE', 'Download and install VB-CABLE virtual audio driver')) {
         return
     }
 
@@ -939,25 +1000,31 @@ function Install-VbCableSmart {
 }
 
 function Invoke-EmbeddedUninstall {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSAvoidUsingWriteHost',
+        '',
+        Justification = 'Interactive CLI installer renders ANSI console UI directly to the host terminal.'
+    )]
+    param()
     # Fallback when install.ps1 -Uninstall is invoked standalone (e.g. via irm ... | iex)
     if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
         $sibling = Join-Path (Split-Path -Parent $PSCommandPath) 'uninstall.ps1'
         if (Test-Path -LiteralPath $sibling) {
             $uninstallArgs = @{}
-            if ($RemoveVBCable) { $uninstallArgs['RemoveVBCable'] = $true }
-            if ($Purge)         { $uninstallArgs['Purge'] = $true }
-            if ($NoReboot)      { $uninstallArgs['NoReboot'] = $true }
-            if ($RebootNow)     { $uninstallArgs['RebootNow'] = $true }
-            if ($NoAnim)        { $uninstallArgs['NoAnim'] = $true }
-            if ($Quiet)         { $uninstallArgs['Quiet'] = $true }
-            if ($Yes)           { $uninstallArgs['Yes'] = $true }
-            if ($DryRun)        { $uninstallArgs['DryRun'] = $true }
-            if ($ElevatedChild) { $uninstallArgs['ElevatedChild'] = $true }
-            if (-not [string]::IsNullOrWhiteSpace($OriginalUserProfile)) {
-                $uninstallArgs['OriginalUserProfile'] = $OriginalUserProfile
+            if ($script:Cfg.RemoveVBCable) { $uninstallArgs['RemoveVBCable'] = $true }
+            if ($script:Cfg.Purge)         { $uninstallArgs['Purge'] = $true }
+            if ($script:Cfg.NoReboot)      { $uninstallArgs['NoReboot'] = $true }
+            if ($script:Cfg.RebootNow)     { $uninstallArgs['RebootNow'] = $true }
+            if ($script:Cfg.NoAnim)        { $uninstallArgs['NoAnim'] = $true }
+            if ($script:Cfg.Quiet)         { $uninstallArgs['Quiet'] = $true }
+            if ($script:Cfg.Yes)           { $uninstallArgs['Yes'] = $true }
+            if ($script:Cfg.DryRun)        { $uninstallArgs['DryRun'] = $true }
+            if ($script:Cfg.ElevatedChild) { $uninstallArgs['ElevatedChild'] = $true }
+            if (-not [string]::IsNullOrWhiteSpace($script:Cfg.OriginalUserProfile)) {
+                $uninstallArgs['OriginalUserProfile'] = $script:Cfg.OriginalUserProfile
             }
-            if (-not [string]::IsNullOrWhiteSpace($OriginalLocalAppData)) {
-                $uninstallArgs['OriginalLocalAppData'] = $OriginalLocalAppData
+            if (-not [string]::IsNullOrWhiteSpace($script:Cfg.OriginalLocalAppData)) {
+                $uninstallArgs['OriginalLocalAppData'] = $script:Cfg.OriginalLocalAppData
             }
             $global:LASTEXITCODE = 0
             & $sibling @uninstallArgs
@@ -968,15 +1035,15 @@ function Invoke-EmbeddedUninstall {
         }
     }
 
-    if (-not $DryRun -and -not (Test-IsAdministrator)) {
+    if (-not $script:Cfg.DryRun -and -not (Test-IsAdministrator)) {
         return (Invoke-SelfElevation -ActionLabel 'uninstall omamic')
     }
 
-    if ($DryRun) {
+    if ($script:Cfg.DryRun) {
         Write-Host '[DryRun] Would stop omamic.exe and omamicw.exe'
         Write-Host '[DryRun] Would locate omamic MSI ProductCode and run msiexec.exe /x <ProductCode> /qn /norestart'
-        if ($RemoveVBCable) { Write-Host '[DryRun] Would look up VB-CABLE uninstaller (-RemoveVBCable)' }
-        if ($Purge) { Write-Host '[DryRun] Would delete omamic data under APPDATA/LOCALAPPDATA (-Purge)' }
+        if ($script:Cfg.RemoveVBCable) { Write-Host '[DryRun] Would look up VB-CABLE uninstaller (-RemoveVBCable)' }
+        if ($script:Cfg.Purge) { Write-Host '[DryRun] Would delete omamic data under APPDATA/LOCALAPPDATA (-Purge)' }
         return 0
     }
 
@@ -1008,10 +1075,10 @@ function Invoke-EmbeddedUninstall {
         Write-StatusLine -Kind 'skip' -Message 'omamic MSI installation not found'
     }
 
-    if ($Purge) {
-        $targetProfile = $OriginalUserProfile
+    if ($script:Cfg.Purge) {
+        $targetProfile = $script:Cfg.OriginalUserProfile
         if ([string]::IsNullOrWhiteSpace($targetProfile)) { $targetProfile = $env:USERPROFILE }
-        $targetLocal = $OriginalLocalAppData
+        $targetLocal = $script:Cfg.OriginalLocalAppData
         if ([string]::IsNullOrWhiteSpace($targetLocal)) { $targetLocal = $env:LOCALAPPDATA }
         $pathsToRemove = @()
         if (-not [string]::IsNullOrWhiteSpace($targetProfile)) {
@@ -1030,7 +1097,7 @@ function Invoke-EmbeddedUninstall {
         Write-StatusLine -Kind 'skip' -Message 'Preserved paired keys and config (pass -Purge to delete)'
     }
 
-    if ($RemoveVBCable) {
+    if ($script:Cfg.RemoveVBCable) {
         Write-StatusLine -Kind 'warn' -Message "For standalone VB-CABLE removal, use Windows Apps & Features or download uninstall.ps1 ($($script:VbCablePageUrl))."
     }
     return 0
@@ -1042,28 +1109,28 @@ function Invoke-DryRunPlan {
     $installDir = Get-InstallDirectory
     Write-StatusLine -Kind 'info' -Message "Target directory: $installDir"
     Write-StatusLine -Kind 'info' -Message "UpgradeCode: $($script:UpgradeCode)"
-    if (-not [string]::IsNullOrWhiteSpace($LocalMsi)) {
-        $sumsLabel = $Sha256Sums
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.LocalMsi)) {
+        $sumsLabel = $script:Cfg.Sha256Sums
         if ([string]::IsNullOrWhiteSpace($sumsLabel)) {
             $sumsLabel = 'adjacent SHA256SUMS (required)'
         }
-        Write-StatusLine -Kind 'info' -Message "Step 1: Verify local MSI '$LocalMsi' with SHA256SUMS '$sumsLabel'"
+        Write-StatusLine -Kind 'info' -Message "Step 1: Verify local MSI '$($script:Cfg.LocalMsi)' with SHA256SUMS '$sumsLabel'"
     } else {
-        Write-StatusLine -Kind 'info' -Message "Step 1: Download $($script:MsiFileName) and SHA256SUMS for version '$Version' and verify SHA-256"
+        Write-StatusLine -Kind 'info' -Message "Step 1: Download $($script:MsiFileName) and SHA256SUMS for version '$($script:Cfg.Version)' and verify SHA-256"
     }
     Write-StatusLine -Kind 'info' -Message "Step 2: Run msiexec.exe /i `"<msi>`" /qn /norestart /l*v `"<log>`" INSTALL_VBCABLE=0"
     Write-StatusLine -Kind 'info' -Message "Firewall rules (managed by MSI): $($script:FirewallRuleAudio), $($script:FirewallRuleMdns)"
     if ($vbInstalled) {
         Write-StatusLine -Kind 'skip' -Message 'Step 3: VB-CABLE already installed (would skip download & reboot)'
-    } elseif ($SkipVBCable) {
+    } elseif ($script:Cfg.SkipVBCable) {
         Write-StatusLine -Kind 'skip' -Message 'Step 3: Would skip VB-CABLE (-SkipVBCable)'
     } else {
         Write-StatusLine -Kind 'info' -Message "Step 3: Would snapshot defaults, download VB-CABLE from $($script:VbCablePageUrl), install with 90s timeout, and restore defaults"
     }
     Write-StatusLine -Kind 'info' -Message 'Step 4: Refresh PATH, run omamic.exe doctor, launch omamicw.exe if no reboot required'
-    if ($NoReboot) {
+    if ($script:Cfg.NoReboot) {
         Write-StatusLine -Kind 'skip' -Message 'Step 5: Reboot prompt disabled (-NoReboot)'
-    } elseif ($RebootNow) {
+    } elseif ($script:Cfg.RebootNow) {
         Write-StatusLine -Kind 'warn' -Message 'Step 5: Would reboot if VB-CABLE was newly installed (-RebootNow)'
     } else {
         Write-StatusLine -Kind 'info' -Message 'Step 5: Would prompt Restart Windows now? [y/N] if VB-CABLE was newly installed'
@@ -1071,7 +1138,7 @@ function Invoke-DryRunPlan {
 }
 
 function Invoke-RebootPrompt {
-    if (-not $script:RebootRequired -or $NoReboot) {
+    if (-not $script:RebootRequired -or $script:Cfg.NoReboot) {
         return
     }
 
@@ -1081,14 +1148,14 @@ function Invoke-RebootPrompt {
         'After signing back in, run: omamic pair'
     )
 
-    if ($RebootNow) {
+    if ($script:Cfg.RebootNow) {
         Write-StatusLine -Kind 'warn' -Message 'Restarting Windows in 5 seconds (-RebootNow specified)...'
         & shutdown.exe /r /t 5 /c 'omamic: completing VB-CABLE virtual microphone installation'
         return
     }
 
     # Even with -Yes, NEVER auto-reboot unless -RebootNow is explicitly passed.
-    if ($Yes -or $Quiet) {
+    if ($script:Cfg.Yes -or $script:Cfg.Quiet) {
         Write-StatusLine -Kind 'info' -Message 'Restart skipped (default N). Pass -RebootNow to reboot automatically.'
         return
     }
@@ -1116,12 +1183,12 @@ try {
     Initialize-TlsProtocol
     Initialize-UiMode
 
-    if ($Uninstall) {
+    if ($script:Cfg.Uninstall) {
         $script:ExitCode = Invoke-EmbeddedUninstall
         exit $script:ExitCode
     }
 
-    if ($DryRun) {
+    if ($script:Cfg.DryRun) {
         Invoke-DryRunPlan
         $script:ExitCode = 0
         exit 0
@@ -1142,11 +1209,11 @@ try {
     $sumsPath = ''
     $expectedAssetName = $script:MsiFileName
 
-    if (-not [string]::IsNullOrWhiteSpace($LocalMsi)) {
-        $msiPath = (Resolve-Path -LiteralPath $LocalMsi).Path
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.LocalMsi)) {
+        $msiPath = (Resolve-Path -LiteralPath $script:Cfg.LocalMsi).Path
         $expectedAssetName = Split-Path -Path $msiPath -Leaf
-        if (-not [string]::IsNullOrWhiteSpace($Sha256Sums)) {
-            $sumsPath = (Resolve-Path -LiteralPath $Sha256Sums).Path
+        if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Sha256Sums)) {
+            $sumsPath = (Resolve-Path -LiteralPath $script:Cfg.Sha256Sums).Path
         } else {
             $adjacentSums = Join-Path (Split-Path -Parent $msiPath) 'SHA256SUMS'
             if (Test-Path -LiteralPath $adjacentSums) {
@@ -1157,7 +1224,7 @@ try {
         }
         Write-StatusLine -Kind 'info' -Message "Using local MSI: $msiPath"
     } else {
-        $tag = Resolve-ReleaseTag -RequestedVersion $Version
+        $tag = Resolve-ReleaseTag -RequestedVersion $script:Cfg.Version
         $baseUrl = "https://github.com/$($script:GitHubRepo)/releases/download/$tag"
         $msiPath = Join-Path $script:TempDir $script:MsiFileName
         $sumsPath = Join-Path $script:TempDir 'SHA256SUMS'

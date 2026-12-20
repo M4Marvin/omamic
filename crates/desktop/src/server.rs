@@ -1870,6 +1870,9 @@ async fn listen(
     let (resume_tx, mut resume_rx) = watch::channel(0u64);
     let (reload_ipc_tx, mut reload_ipc_rx) = watch::channel(0u64);
     let (stop_ipc_tx, mut stop_ipc_rx) = watch::channel(false);
+    // Keep control channels open when the IPC listener exits so `select!` cannot spin on a closed watch.
+    let _reload_ipc_keep = reload_ipc_tx.clone();
+    let _stop_ipc_keep = stop_ipc_tx.clone();
     let (discovery_tx, mut discovery_rx) = watch::channel(0u64);
     let (fatal_tx, mut fatal_rx) = watch::channel(0u64);
     let (resolved_tx, _resolved_rx) = watch::channel(0u64);

@@ -793,7 +793,10 @@ impl<'c> Microphone<'c> {
                 "node.name" => "omamic.microphone",
                 "node.description" => "omamic Microphone",
                 "media.name" => "omamic Microphone",
-                "media.class" => "Audio/Source/Virtual",
+                // Raw `pw_stream` is not a `spa_audio_adapter`; `Audio/Source/Virtual` causes
+                // WirePlumber 0.5's `WpSiAudioAdapter` to attempt `PortConfig` DSP setup on a
+                // stream with 0 ports, stalling `WpEventDispatcher` across the entire desktop.
+                "media.class" => "Audio/Source",
                 "media.type" => "Audio",
                 "media.category" => "Capture",
                 "media.role" => "Communication",

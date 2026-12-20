@@ -184,10 +184,10 @@ Restarted `wireplumber` at `2026-12-20T12:10:34+05:30` (`MainPID` `3813236 → 3
 | :---: | --- | :---: | --- | --- |
 | **#2** | `feat/desktop-hardening-core` | **GO** | Linux + `A059P` + `cargo-xwin` | `1377740` skew-deadband fix verified by 1,000-quantum unit test & live idle reset; Windows runtime execution covered by `REQUIRES_WINDOWS_HOST`. |
 | **#3** | `feat/linux-pipewire-systemd` | **GO** | Linux + `A059P` (`10m` soak + WP restart) | All Linux PipeWire/WirePlumber/systemd checks passed (`10/10` doctor, `0` zombie nodes). |
-| **#4** | `feat/windows-wasapi-tray` | **CONDITIONAL-GO** | `cargo-xwin clippy` (`x86_64-pc-windows-msvc`) + static COM/Win32 audit | Compiles cleanly with 0 warnings; live Windows 11 WASAPI, tray DPI, and `IPolicyConfig` runtime test deferred to `REQUIRES_WINDOWS_HOST`. |
-| **#5** | `feat/omamic-doctor` | **CONDITIONAL-GO** | Linux `doctor --soak` (`10/10` PASS) + `cargo-xwin clippy` | Linux checks 100% verified; Windows `doctor --soak` + firewall/VB-CABLE checks deferred to `REQUIRES_WINDOWS_HOST`. |
-| **#6** | `feat/windows-msi-wix` | **CONDITIONAL-GO** | Static WiX v5 XML/RTF/VB-CABLE-exclusion audit | Requires Windows host / Forgejo `windows` runner for `wix build` (v5.0.2) and `msiexec` install/uninstall smoke test. |
-| **#7** | `feat/cli-installers` | **CONDITIONAL-GO** | Linux POSIX `sh` (`shellcheck` + dry-run + round-trip + tampered + PTY `SIGINT`) + static PS 5.1 audit | Linux installer 100% verified; Windows `scripts/install.ps1` + `PSScriptAnalyzer` deferred to `REQUIRES_WINDOWS_HOST`. |
+| **#4** | `feat/windows-wasapi-tray` | **CONDITIONAL-GO** | `cargo-xwin clippy` + Windows Pass A retest (`IPolicyConfig` snapshot/restore, release binaries) | Compiles cleanly with 0 warnings; `audio-snapshot`/`audio-restore` exited 0 on Windows 11. Pass B clean-room reboot/GUI/WASAPI soak still pending. |
+| **#5** | `feat/omamic-doctor` | **CONDITIONAL-GO** | Linux `doctor --soak` (`10/10` PASS) + Windows Pass A retest `doctor --json` | `loopback endpoints` `CO_E_NOTINITIALIZED` fixed via MTA COM init in `wasapi::capture::outputs()`; Windows VB-CABLE + `doctor --soak` pending Pass B. |
+| **#6** | `feat/windows-msi-wix` | **CONDITIONAL-GO** | WiX v5.0.2 MSI/Burn build + live `msiexec` install/uninstall smoke test (Pass A retest) | 0 ICE errors; binaries, Start Menu shortcut, and 2 firewall rules verified on install; clean uninstall removed them. Pass B clean-room installer flow pending. |
+| **#7** | `feat/cli-installers` | **CONDITIONAL-GO** | Linux POSIX `sh` + Pass A retest PS 5.1/7 `Invoke-ScriptAnalyzer` (0 warnings) + tampered-MSI rejection | `install.ps1` rejected a tampered MSI with exit 1 before `msiexec`; full clean-room install/VB-CABLE/uninstall pending Pass B. |
 | **#8** | `feat/ci-and-verification` | **GO** | Linux Forgejo gates + `cargo deny` (4 targets) + `shellcheck -s sh` + `cargo-xwin` | Ready after `#2`–`#7`; Windows CI job is cleanly gated on `vars.ENABLE_WINDOWS_RUNNER == 'true'`. |
 
 ### 6.2 `REQUIRES_WINDOWS_HOST` Checklist (Single Windows 11 Boot / Windows Forgejo Runner)
@@ -218,3 +218,14 @@ Run once on native Windows 11 (`x86_64-pc-windows-msvc`) or after enabling `ENAB
    ```powershell
    omamic.exe doctor --soak
    ```
+
+### 6.3 Windows 11 Pass A Retest Results & Follow-Up Fixes
+
+Pass A ran `verify-omamic-pass-a.ps1` on a fresh ephemeral Windows 11 overlay: **6/7 checks passed** (release binaries + `0` PSScriptAnalyzer warnings in PS 5.1/7, `IPolicyConfig` `audio-snapshot`/`audio-restore` exit `0`, WiX v5.0.2 MSI + Burn bundle with `0` ICE errors, live `msiexec` install/uninstall, tampered-MSI SHA-256 rejection). Full output: `.fleet/WIN_PHASE4_PASS_A_RETEST_REPORT.md`; artifacts: `/tmp/omamic-win-artifacts/pass-a/`.
+
+The 2 defects found were fixed and cross-compiled cleanly (`cargo-xwin clippy --target x86_64-pc-windows-msvc --workspace --all-targets --locked -- -D warnings` exit `0`):
+
+1. `crates/desktop/src/audio/wasapi/capture.rs`: `outputs()` now initializes MTA COM for callers outside the audio worker thread, fixing `doctor` `loopback endpoints` `CO_E_NOTINITIALIZED` (`0x800401F0`).
+2. `crates/desktop/src/server.rs`: `TestPhone::connect` and `open_bi` timeouts raised from `5s` to `15s` to prevent parallel-test QUIC handshake flake (`server_start_v3_two_phones_concurrent_control_and_takeover`).
+
+**Pass B** (clean-room `install.ps1` + VB-CABLE download, speaker snapshot/restore, guest reboot, post-reboot `doctor --soak`/`--json`, interactive tray/pairing GUI, `uninstall.ps1`) has not run yet. Re-run `cargo test --workspace --all-features --locked` and `doctor --json` on Windows to confirm both fixes.

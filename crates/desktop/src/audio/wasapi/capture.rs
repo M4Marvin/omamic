@@ -28,6 +28,8 @@ fn device_metadata(device: &Device) -> (Option<String>, String, Option<String>, 
 }
 
 pub fn outputs() -> Result<Vec<Endpoint>> {
+    // Ensure COM is initialized for callers outside the audio worker thread, such as `doctor`.
+    let _com = wasapi::initialize_mta().ok().map(|_| super::Com);
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     Ok((0..devices.get_nbr_devices()?)
         .filter_map(|i| devices.get_device_at_index(i).ok())

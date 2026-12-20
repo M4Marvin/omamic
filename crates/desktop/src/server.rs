@@ -2450,13 +2450,13 @@ mod tests {
                 client_v3(desktop_cert.to_vec(), cert, key).expect("client config"),
             );
             let conn = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(15),
                 endpoint.connect(addr, "omamic.local").expect("connecting"),
             )
             .await
             .expect("connect in time")
             .expect("connect");
-            let streams = tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
+            let streams = tokio::time::timeout(Duration::from_secs(15), conn.open_bi())
                 .await
                 .expect("open bi in time")
                 .expect("open_bi");

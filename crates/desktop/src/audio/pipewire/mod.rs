@@ -378,7 +378,47 @@ fn serve(
         Ok(wake) => wake,
         Err(error) => return exit.classify(Ok(()), Some(error.into())),
     };
-    let (capture, opened) = match capture::open(&core, &graph, &route, wake.clone()) {
+    let capture_active = Rc::new(Cell::new(false));
+    let capture_env = capture::CaptureEnv {
+        mainloop: mainloop.clone(),
+        active: capture_active.clone(),
+        on_rebinding: {
+            let supervisor = supervisor.clone();
+            let ui = ui.clone();
+            Rc::new(move |reason, _attempt| {
+                dispatch_supervisor(
+                    &supervisor,
+                    Some(&ui),
+                    SupervisorEvent::AudioServerRestart {
+                        reason: reason.to_owned(),
+                    },
+                );
+            })
+        },
+        on_running: {
+            let supervisor = supervisor.clone();
+            let ui = ui.clone();
+            Rc::new(move |endpoint_id| {
+                dispatch_supervisor(
+                    &supervisor,
+                    Some(&ui),
+                    SupervisorEvent::Running { endpoint_id },
+                );
+            })
+        },
+        on_fault: {
+            let supervisor = supervisor.clone();
+            let ui = ui.clone();
+            Rc::new(move |code, remediation| {
+                dispatch_supervisor(
+                    &supervisor,
+                    Some(&ui),
+                    SupervisorEvent::Fault { code, remediation },
+                );
+            })
+        },
+    };
+    let (capture, opened) = match capture::open(&core, &graph, &capture_env, &route, wake.clone()) {
         Ok((mut capture, opened)) => {
             capture.commit_watch(&graph);
             (Some(capture), Some(opened))
@@ -403,7 +443,6 @@ fn serve(
         }
     };
     let capture_slot = Rc::new(RefCell::new(capture));
-    let capture_active = Rc::new(Cell::new(false));
     let (commands, operations) = pw::channel::channel::<CaptureCommand>();
     let (power_resume_tx, power_resume_rx) = pw::channel::channel::<()>();
     let commands_attachment = operations.attach(
@@ -411,6 +450,7 @@ fn serve(
         answer(
             core.clone(),
             graph.clone(),
+            capture_env,
             capture_slot.clone(),
             capture_active.clone(),
             wake.clone(),
@@ -648,6 +688,7 @@ fn watch_core(
 fn answer(
     core: pw::core::CoreRc,
     graph: Rc<capture::Graph>,
+    capture_env: capture::CaptureEnv,
     capture: Rc<RefCell<Option<capture::Capture>>>,
     capture_active: Rc<Cell<bool>>,
     wake: Wake,
@@ -663,7 +704,7 @@ fn answer(
                     ActiveAdmit::Cancelled => return,
                     ActiveAdmit::Stale => false,
                     ActiveAdmit::Apply => match capture.borrow().as_ref() {
-                        Some(capture) => capture.stream.set_active(active).is_ok(),
+                        Some(capture) => capture.set_active(active).is_ok(),
                         None => super::active_without_capture_result(),
                     },
                 };
@@ -681,7 +722,7 @@ fn answer(
                 if !route_reply_open(&ticket, &reply) {
                     return;
                 }
-                match capture::open(&core, &graph, &route, wake.clone()) {
+                match capture::open(&core, &graph, &capture_env, &route, wake.clone()) {
                     Ok((mut next, opened)) => {
                         if !route_reply_open(&ticket, &reply) {
                             drop(next);

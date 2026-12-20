@@ -118,7 +118,10 @@
     </InstallExecuteSequence>
 
     <!-- Standard WiX v5 install-directory wizard using GPL-3.0-or-later License.rtf -->
-    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+    <?ifndef LicenseRtfPath?>
+      <?define LicenseRtfPath = "License.rtf" ?>
+    <?endif?>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
 
     <StandardDirectory Id="ProgramFiles64Folder">

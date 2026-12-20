@@ -46,6 +46,17 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..\..\..")).Path
 $BinDirResolved = (Resolve-Path $BinDir).Path
 $IconPath = (Resolve-Path (Join-Path $RepoRoot "packaging\windows\omamic.ico")).Path
+$LicenseRtfCandidate = Join-Path $ScriptDir "License.rtf"
+if (-not (Test-Path $LicenseRtfCandidate)) {
+    throw "Missing License.rtf in script directory: $LicenseRtfCandidate"
+}
+$LicenseRtfPath = (Resolve-Path $LicenseRtfCandidate).Path
+foreach ($RootAsset in @("LICENSE", "THIRD_PARTY_NOTICES")) {
+    $AssetPath = Join-Path $RepoRoot $RootAsset
+    if (-not (Test-Path $AssetPath)) {
+        throw "Missing required asset in RepoRoot: $AssetPath"
+    }
+}
 
 if (-not (Test-Path (Join-Path $BinDirResolved "omamic.exe"))) {
     throw "Missing omamic.exe in BinDir: $BinDirResolved"
@@ -107,12 +118,14 @@ $MsiArgs = @(
     "build",
     $PackageWxs,
     "-arch", "x64",
+    "-b", $ScriptDir,
     "-ext", "WixToolset.Firewall.wixext",
     "-ext", "WixToolset.Util.wixext",
     "-ext", "WixToolset.UI.wixext",
     "-d", "ProductVersion=$ProductVersion",
     "-d", "BinDir=$BinDirResolved",
     "-d", "IconPath=$IconPath",
+    "-d", "LicenseRtfPath=$LicenseRtfPath",
     "-d", "RepoRoot=$RepoRoot",
     "-o", $MsiPath
 )
@@ -146,6 +159,7 @@ $BundleArgs = @(
     "build",
     $BundleWxs,
     "-arch", "x64",
+    "-b", $ScriptDir,
     "-ext", "WixToolset.BootstrapperApplications.wixext",
     "-ext", "WixToolset.Util.wixext",
     "-d", "ProductVersion=$ProductVersion",

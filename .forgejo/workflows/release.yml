@@ -159,6 +159,29 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Ensure VS CMake on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+              if (-not $vsPath) {
+                $vsPath = (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+              }
+              if ($vsPath) {
+                $cmakeBin = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+                if (Test-Path (Join-Path $cmakeBin "cmake.exe")) {
+                  if ($env:GITHUB_PATH) {
+                    $cmakeBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                  }
+                  $env:PATH = "$cmakeBin;$env:PATH"
+                }
+              }
+            }
+          }
+          cmake --version
+
       - name: Version check
         run: |
           $ErrorActionPreference = 'Stop'

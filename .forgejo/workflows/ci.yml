@@ -116,6 +116,28 @@ jobs:
       - uses: https://code.forgejo.org/actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Ensure VS CMake on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+              if (-not $vsPath) {
+                $vsPath = (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+              }
+              if ($vsPath) {
+                $cmakeBin = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+                if (Test-Path (Join-Path $cmakeBin "cmake.exe")) {
+                  if ($env:GITHUB_PATH) {
+                    $cmakeBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                  }
+                  $env:PATH = "$cmakeBin;$env:PATH"
+                }
+              }
+            }
+          }
+          cmake --version
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -206,13 +228,17 @@ jobs:
           }
       - name: Lint PowerShell installer scripts (PSScriptAnalyzer)
         run: |
+          $ErrorActionPreference = 'Stop'
           if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
             Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
           }
-          $issues = @(Invoke-ScriptAnalyzer -Path scripts\install.ps1, scripts\uninstall.ps1 -Severity Error)
+          $issues = @()
+          foreach ($p in @('scripts/install.ps1', 'scripts/uninstall.ps1')) {
+            $issues += @(Invoke-ScriptAnalyzer -Path $p -Severity Warning,Error)
+          }
           if ($issues.Count -gt 0) {
             $issues | Format-Table -AutoSize
-            throw "PSScriptAnalyzer reported $($issues.Count) error(s)"
+            throw "PSScriptAnalyzer reported $($issues.Count) warning/error(s)"
           }
       - name: Smoke test PowerShell installer dry-run
         run: |

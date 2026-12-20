@@ -236,7 +236,8 @@ impl MicBlock {
 }
 
 const CAPTURE_SAMPLE_RATE: u32 = 48_000;
-const CAPTURE_TARGET_FILL_FRAMES: f64 = 960.0;
+const CAPTURE_TARGET_FILL_FRAMES: f64 = 320.0;
+const CAPTURE_DEADBAND_FRAMES: f64 = 256.0;
 const CAPTURE_STALL_THRESHOLD: Duration = Duration::from_millis(120);
 const SKEW_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -264,6 +265,7 @@ impl CaptureClockSkew {
         let config = ClockSkewConfig {
             sample_rate: CAPTURE_SAMPLE_RATE,
             target_fill_frames,
+            deadband_frames: CAPTURE_DEADBAND_FRAMES,
             ..ClockSkewConfig::default()
         };
         Self {
@@ -429,6 +431,7 @@ impl Drop for Pump {
             self.ui.set_mic_live(false);
             self.ui.set_pc_listening(false);
             self.ui.set_active_endpoint(None);
+            self.ui.set_skew_ppm(0.0);
             self.reset.store(true, Ordering::Release);
             retire_worker_blocking(self.voice.take());
             if let Some(rig) = self.take_rig()
@@ -570,6 +573,7 @@ impl Pump {
                             self.ui.set_mic_live(false);
                             self.ui.set_pc_listening(false);
                             self.ui.set_active_endpoint(None);
+                            self.ui.set_skew_ppm(0.0);
                             retire_worker_blocking(self.voice.take());
                             self.voice_op = None;
                             self.reset.store(true, Ordering::Release);
@@ -754,6 +758,7 @@ impl Pump {
                 self.captured_frames = 0;
                 self.capture_skew.reset(false);
                 self.sync_playback_telemetry();
+                self.ui.set_skew_ppm(0.0);
             }
             MediaPumpCmd::InstallVoiceWorker { op, worker } => {
                 if let Some(current) = self.voice_op
@@ -818,6 +823,7 @@ impl Pump {
         self.capture_skew.reset(false);
         self.encoder = None;
         self.sync_playback_telemetry();
+        self.ui.set_skew_ppm(0.0);
         self.fault(PumpFault::CaptureFault);
     }
 
@@ -2203,5 +2209,74 @@ mod tests {
 
         drop(resolved_tx);
         drop(default_tx);
+    }
+
+    #[tokio::test]
+    async fn capture_clock_skew_stays_near_zero_on_512_frame_quanta_and_resets_on_stop() {
+        let (mut producer, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
+        let (_resolved_tx, resolved) = watch::channel(Some("out".to_string()));
+        let mut capture = CaptureRoute {
+            samples,
+            fault: Arc::new(TestAtomicBool::new(false)),
+            resolved,
+        };
+        let mut skew = CaptureClockSkew::new();
+        let base = Instant::now();
+        let gap = Arc::new(TestAtomicBool::new(false));
+        let mut buf = [[0.0f32; 2]; FRAME];
+        let mut buffered = 0usize;
+
+        for quantum in 0..1_000u64 {
+            let quantum_at = base + Duration::from_nanos(quantum * 512 * 1_000_000_000 / 48_000);
+            for i in 0..512 {
+                let s = ((quantum * 512 + i) as f32 * 0.01).sin();
+                producer
+                    .push(crate::audio::Captured::new(
+                        [s, -s],
+                        quantum_at,
+                        gap.clone(),
+                    ))
+                    .expect("push 512-frame quantum");
+            }
+            let mut pull_step = 0u64;
+            loop {
+                let pull_at = quantum_at + Duration::from_micros(pull_step * 5);
+                pull_step += 1;
+                let outcome = skew.observe_and_pull(&mut capture, &mut buf[buffered..], pull_at);
+                assert!(!outcome.stalled);
+                assert!(!outcome.gap);
+                buffered += outcome.produced_frames;
+                if buffered < FRAME {
+                    break;
+                }
+                buffered = 0;
+            }
+            let ppm = skew.controller.ppm();
+            assert!(
+                ppm.abs() < 50.0,
+                "normal 512-frame quantum sawtooth must not wind up skew_ppm (quantum {quantum}: {ppm})"
+            );
+        }
+
+        let conn = loopback_conn().await;
+        let (pump_capture, pump_resolved_tx) = test_capture();
+        let mut pump = test_pump(conn, pump_capture);
+        let epoch = Epoch::new(1).expect("epoch");
+        let (reply, reply_rx) = oneshot::channel();
+        pump.command(MediaPumpCmd::StartPlayback {
+            r#gen: 1,
+            epoch,
+            reply,
+        })
+        .await;
+        assert_eq!(reply_rx.await.expect("start reply"), Ok(()));
+
+        pump.ui.set_skew_ppm(-420.5);
+        assert_eq!(pump.ui.status_telemetry().skew_ppm, -420.5);
+
+        pump.command(MediaPumpCmd::StopPlayback { r#gen: 2 }).await;
+        assert_eq!(pump.ui.status_telemetry().skew_ppm, 0.0);
+
+        drop(pump_resolved_tx);
     }
 }

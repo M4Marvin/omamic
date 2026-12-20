@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const MDNS_PORT: u16 = 5353;
 const SOAK_DURATION: Duration = Duration::from_millis(2000);
 const SOAK_STALL_THRESHOLD: Duration = Duration::from_millis(150);
+const SOAK_CHANNELS: usize = 2;
+const SOAK_FRAME_BYTES: usize = SOAK_CHANNELS * size_of::<f32>();
 
 fn rank(check: &Check) -> u8 {
     match check.verdict {
@@ -734,13 +736,14 @@ fn check_service_and_socket(
     )
 }
 
-fn build_mono_f32_format_pod() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn build_stereo_f32_format_pod() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::F32LE);
     info.set_rate(pcm::RATE);
-    info.set_channels(1);
+    info.set_channels(SOAK_CHANNELS as u32);
     let mut all = [0; spa::param::audio::MAX_CHANNELS];
-    all[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
+    all[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+    all[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
     info.set_position(all);
     let (bytes, _) = spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
@@ -751,6 +754,189 @@ fn build_mono_f32_format_pod() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(bytes.into_inner())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SoakSinkCandidate {
+    name: String,
+    is_null: bool,
+}
+
+fn select_best_soak_sink(
+    sinks: &[SoakSinkCandidate],
+    default_sink: Option<&str>,
+) -> Option<String> {
+    let default_non_omamic =
+        default_sink.filter(|name| !name.is_empty() && !is_omamic_node_name(name));
+
+    if let Some(default_name) = default_non_omamic
+        && sinks
+            .iter()
+            .any(|s| s.name == default_name && !s.is_null && !is_omamic_node_name(&s.name))
+    {
+        return Some(default_name.to_owned());
+    }
+
+    if let Some(alsa) = sinks
+        .iter()
+        .find(|s| !s.is_null && !is_omamic_node_name(&s.name) && s.name.starts_with("alsa_output."))
+    {
+        return Some(alsa.name.clone());
+    }
+    if let Some(hw) = sinks
+        .iter()
+        .find(|s| !s.is_null && !is_omamic_node_name(&s.name))
+    {
+        return Some(hw.name.clone());
+    }
+
+    if let Some(default_name) = default_non_omamic
+        && sinks.iter().any(|s| s.name == default_name)
+    {
+        return Some(default_name.to_owned());
+    }
+
+    sinks
+        .iter()
+        .find(|s| !is_omamic_node_name(&s.name))
+        .map(|s| s.name.clone())
+}
+
+fn soak_roundtrip(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let seq = core.sync(0)?;
+    let complete = Rc::new(Cell::new(false));
+    let done = complete.clone();
+    let _listener = core
+        .add_listener_local()
+        .done(move |id, answered| {
+            if id == pw::core::PW_ID_CORE && answered == seq {
+                done.set(true);
+            }
+        })
+        .register();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !complete.get() {
+        if Instant::now() >= deadline {
+            return Err("PipeWire registry roundtrip timed out".into());
+        }
+        let timeout = pw::loop_::Timeout::Finite(Duration::from_millis(20));
+        if mainloop.loop_().iterate(timeout) < 0 {
+            return Err("PipeWire dispatch failed".into());
+        }
+    }
+    Ok(())
+}
+
+struct SoakRegistryState {
+    sinks: Vec<SoakSinkCandidate>,
+    default_sink: Option<String>,
+    configured_default_sink: Option<String>,
+    metadata: Option<(pw::metadata::MetadataListener, pw::metadata::Metadata)>,
+}
+
+fn discover_soak_sink_target(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct DefaultNode {
+        name: String,
+    }
+
+    let registry = core.get_registry_rc().ok()?;
+    let state = Rc::new(RefCell::new(SoakRegistryState {
+        sinks: Vec::new(),
+        default_sink: None,
+        configured_default_sink: None,
+        metadata: None,
+    }));
+
+    let state_ref = Rc::downgrade(&state);
+    let binder = core.clone();
+    let listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            let (Some(state), Some(props)) = (state_ref.upgrade(), global.props) else {
+                return;
+            };
+            match global.type_ {
+                pw::types::ObjectType::Node => {
+                    if props.get("media.class") != Some("Audio/Sink") {
+                        return;
+                    }
+                    let Some(name) = props.get("node.name") else {
+                        return;
+                    };
+                    if is_omamic_node_name(name) {
+                        return;
+                    }
+                    let is_null = props.get("factory.name") == Some("support.null-audio-sink")
+                        || name == "auto_null";
+                    state.borrow_mut().sinks.push(SoakSinkCandidate {
+                        name: name.to_owned(),
+                        is_null,
+                    });
+                }
+                pw::types::ObjectType::Metadata
+                    if props.get("metadata.name") == Some("default")
+                        && state.borrow().metadata.is_none() =>
+                {
+                    let Ok(reg) = binder.get_registry() else {
+                        return;
+                    };
+                    let Ok(metadata) = reg.bind::<pw::metadata::Metadata, _>(global) else {
+                        return;
+                    };
+                    let meta_state = Rc::downgrade(&state);
+                    let meta_listener = metadata
+                        .add_listener_local()
+                        .property(move |subject, key, _, value| {
+                            if subject == 0
+                                && let Some(state) = meta_state.upgrade()
+                            {
+                                let parse = || {
+                                    value
+                                        .and_then(|v| serde_json::from_str::<DefaultNode>(v).ok())
+                                        .map(|node| node.name)
+                                };
+                                match key {
+                                    Some("default.audio.sink") => {
+                                        state.borrow_mut().default_sink = parse();
+                                    }
+                                    Some("default.configured.audio.sink") => {
+                                        state.borrow_mut().configured_default_sink = parse();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            0
+                        })
+                        .register();
+                    state.borrow_mut().metadata = Some((meta_listener, metadata));
+                }
+                _ => {}
+            }
+        })
+        .register();
+
+    let _ = soak_roundtrip(core, mainloop);
+    let _ = soak_roundtrip(core, mainloop);
+
+    drop(listener);
+    drop(registry);
+    let mut borrowed = state.borrow_mut();
+    borrowed.metadata.take();
+
+    let default_sink = borrowed
+        .default_sink
+        .clone()
+        .or_else(|| borrowed.configured_default_sink.clone())
+        .or_else(resolve_default_audio_sink);
+
+    select_best_soak_sink(&borrowed.sinks, default_sink.as_deref())
 }
 
 fn run_pipewire_soak() -> (Check, SoakReport) {
@@ -822,25 +1008,27 @@ fn run_pipewire_soak_inner() -> Result<SoakReport, Box<dyn std::error::Error>> {
     let total_frames = Rc::new(Cell::new(0u64));
     let last_cb: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
-    let stream = pw::stream::StreamBox::new(
-        &core,
-        "omamic doctor soak",
-        properties! {
-            "node.name" => "omamic.doctor.soak",
-            "node.description" => "omamic doctor soak",
-            "media.name" => "omamic doctor soak",
-            "media.type" => "Audio",
-            "media.category" => "Playback",
-            "media.role" => "Test",
-            "node.virtual" => "true",
-            "audio.rate" => "48000",
-            "audio.channels" => "1",
-            "audio.position" => "[ MONO ]",
-            "node.latency" => "512/48000",
-            "node.always-process" => "true",
-            "node.pause-on-idle" => "false",
-        },
-    )?;
+    let target_sink = discover_soak_sink_target(&core, &mainloop);
+    let mut props = properties! {
+        "node.name" => "omamic.doctor.soak",
+        "node.description" => "omamic doctor soak",
+        "media.name" => "omamic doctor soak",
+        "media.type" => "Audio",
+        "media.category" => "Playback",
+        "media.role" => "Music",
+        "audio.rate" => "48000",
+        "audio.channels" => "2",
+        "audio.position" => "[ FL, FR ]",
+        "node.dont-reconnect" => "true",
+        "node.latency" => "512/48000",
+        "node.always-process" => "true",
+        "node.pause-on-idle" => "false",
+    };
+    if let Some(sink_name) = target_sink.as_deref() {
+        props.insert("target.object", sink_name);
+    }
+
+    let stream = pw::stream::StreamBox::new(&core, "omamic doctor soak", props)?;
 
     let _state_listener = stream
         .add_local_listener_with_user_data(())
@@ -872,20 +1060,20 @@ fn run_pipewire_soak_inner() -> Result<SoakReport, Box<dyn std::error::Error>> {
                     return;
                 };
                 let frames = data.data().map_or(0usize, |bytes| {
-                    let capacity = bytes.len() / size_of::<f32>();
+                    let capacity = bytes.len() / SOAK_FRAME_BYTES;
                     let frames = if requested == 0 {
                         capacity
                     } else {
                         capacity.min(requested as usize)
                     };
-                    let size = frames * size_of::<f32>();
+                    let size = frames * SOAK_FRAME_BYTES;
                     bytes[..size].fill(0);
                     frames
                 });
-                let size = frames * size_of::<f32>();
+                let size = frames * SOAK_FRAME_BYTES;
                 let chunk = data.chunk_mut();
                 *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = size_of::<f32>() as i32;
+                *chunk.stride_mut() = SOAK_FRAME_BYTES as i32;
                 *chunk.size_mut() = size as u32;
 
                 let now = Instant::now();
@@ -901,7 +1089,7 @@ fn run_pipewire_soak_inner() -> Result<SoakReport, Box<dyn std::error::Error>> {
         })
         .register()?;
 
-    let format_bytes = build_mono_f32_format_pod()?;
+    let format_bytes = build_stereo_f32_format_pod()?;
     let pod = spa::pod::Pod::from_bytes(&format_bytes).ok_or("failed to build format pod")?;
     stream.connect(
         spa::utils::Direction::Output,
@@ -1048,6 +1236,71 @@ table inet filter {
         assert_eq!(
             path.file_name().and_then(|name| name.to_str()),
             Some("omamic.sock")
+        );
+    }
+
+    #[test]
+    fn select_best_soak_sink_prefers_hardware_over_null_and_handles_empty_default() {
+        let sinks = vec![
+            SoakSinkCandidate {
+                name: "msink3".to_owned(),
+                is_null: true,
+            },
+            SoakSinkCandidate {
+                name: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_owned(),
+                is_null: false,
+            },
+        ];
+
+        assert_eq!(
+            select_best_soak_sink(&sinks, Some("msink3")).as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
+        );
+        assert_eq!(
+            select_best_soak_sink(&sinks, None).as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo")
+        );
+
+        let multi_hw = vec![
+            SoakSinkCandidate {
+                name: "msink3".to_owned(),
+                is_null: true,
+            },
+            SoakSinkCandidate {
+                name: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_owned(),
+                is_null: false,
+            },
+            SoakSinkCandidate {
+                name: "alsa_output.usb-DAC".to_owned(),
+                is_null: false,
+            },
+        ];
+        assert_eq!(
+            select_best_soak_sink(&multi_hw, Some("alsa_output.usb-DAC")).as_deref(),
+            Some("alsa_output.usb-DAC")
+        );
+
+        let null_only = vec![SoakSinkCandidate {
+            name: "msink3".to_owned(),
+            is_null: true,
+        }];
+        assert_eq!(
+            select_best_soak_sink(&null_only, Some("msink3")).as_deref(),
+            Some("msink3")
+        );
+        assert_eq!(
+            select_best_soak_sink(&null_only, None).as_deref(),
+            Some("msink3")
+        );
+
+        assert_eq!(select_best_soak_sink(&[], None), None);
+        assert_eq!(
+            select_best_soak_sink(&[], Some("alsa_output.stale-default")),
+            None
+        );
+        assert_eq!(
+            select_best_soak_sink(&null_only, Some("alsa_output.stale-default")).as_deref(),
+            Some("msink3")
         );
     }
 }

@@ -5,35 +5,32 @@
 | Phase | Scope | Branch | Status |
 | --- | --- | --- | --- |
 | **Phase 0** | Audit, Baseline & Inventory | `dev` (`9b72289`) | ✅ Complete — [desktop-hardening-audit.md](file:///home/marvin/codes/omamic/docs/reports/desktop-hardening-audit.md) |
-| **Phase 1** | Desktop Core (`AudioSupervisor`, `ClockSkewController`, `NetworkInterfaceRanker`, IPC/CLI, `agent.lock`) | `feat/desktop-hardening-core` (`bd0aa3a`) | ✅ Complete |
-| **Phase 2** | Linux Audio (PipeWire metadata/mic recovery, power resume, `doctor`, `sd_notify` / `Type=notify`) | `feat/linux-pipewire-systemd` (`ae857c2`) | ✅ Complete |
-| **Phase 3** | Windows Audio & Tray (WASAPI silent keepalive, `RATEADJUST`, hot-plug/MMCSS, `IPolicyConfig`, VB-CABLE helper, `.ico`, tray) | `feat/windows-wasapi-tray` (`7a2a035`) | ✅ Complete |
-| **Phase 4** | Windows Doctor, Tray & Pairing Window (`omamic doctor`, ducking/firewall checks, readiness polish) | `feat/omamic-doctor` (`ee6be54`) | ✅ Complete |
-| **Phase 5** | Windows Packaging & Signing (WiX v5 MSI + Burn bundle, WinGet manifests, signing guide) | `feat/windows-msi-wix` (`988ae9a`) | ✅ Complete |
-| **Phase 6** | CLI Installers (`scripts/install.sh`, `uninstall.sh`, `install.ps1`, `uninstall.ps1`) | `feat/cli-installers` (`a570de5`) | ✅ Complete |
-| **Phase 7** | Forgejo Actions CI & Release Workflows, Planted-Bug Proofs, Live Linux Verification & Final Report | `feat/ci-and-verification` | ✅ Complete — [phase-6-desktop-hardening.md](file:///home/marvin/codes/omamic/docs/reports/phase-6-desktop-hardening.md) |
+| **Phase 1** | Desktop Core (`AudioSupervisor`, `ClockSkewController`, `NetworkInterfaceRanker`, IPC/CLI, `agent.lock`) | `feat/desktop-hardening-core` (`1377740`) | ✅ Complete (PR #2) |
+| **Phase 2** | Linux Audio (PipeWire metadata/mic recovery, power resume, `doctor`, `sd_notify` / `Type=notify`) | `feat/linux-pipewire-systemd` (`0fded6e`) | ✅ Complete (PR #3) |
+| **Phase 3** | Windows Audio & Tray (WASAPI silent keepalive, `RATEADJUST`, hot-plug/MMCSS, `IPolicyConfig`, VB-CABLE helper, `.ico`, tray) | `feat/windows-wasapi-tray` (`2a6692e`) | ✅ Complete (PR #4) |
+| **Phase 4** | Windows Doctor, Tray & Pairing Window (`omamic doctor`, ducking/firewall checks, readiness polish) | `feat/omamic-doctor` (`14753e2`) | ✅ Complete (PR #5) |
+| **Phase 5** | Windows Packaging & Signing (WiX v5 MSI + Burn bundle, WinGet manifests, signing guide) | `feat/windows-msi-wix` (`932635b`) | ✅ Complete (PR #6) |
+| **Phase 6** | CLI Installers (`scripts/install.sh`, `uninstall.sh`, `install.ps1`, `uninstall.ps1`) | `feat/cli-installers` (`85f5860`) | ✅ Complete (PR #7) |
+| **Phase 7** | Forgejo Actions CI & Release Workflows, Planted-Bug Proofs, Live Linux + `A059P` Pre-Merge Verification | `feat/ci-and-verification` | ✅ Pre-Merge Verification Complete (PR #8) — [phase-7-pre-merge-verification.md](file:///home/marvin/codes/omamic/docs/reports/phase-7-pre-merge-verification.md) |
 
 ---
 
-## Pre-Existing Uncommitted WIP
+## `dev` Divergence & Stash Reconciliation
 
-Pre-existing `dev` Forgejo workflow/versioning updates (`.forgejo/workflows/ci.yml`, `.forgejo/workflows/release.yml`, `CONTRIBUTING.md`, `android/app/build.gradle.kts`, and `packaging/check-version.sh`) are committed on `dev` (`b1a51c2`), and their Forgejo conventions are preserved in `.forgejo/workflows/` on `feat/ci-and-verification`.
+- `git stash list` is empty (`stash@{0}` was already committed into local `dev` at `b1a51c2`).
+- Local `dev` (`b1a51c2`) is 1 commit ahead of `forgejo/dev` (`9b72289`). Minor context overlap exists only in `.forgejo/workflows/ci.yml` and `.forgejo/workflows/release.yml` (where `feat/ci-and-verification` already preserves `fetch-depth: 0`, `packaging/check-version.sh`, and `Release tag on main`). See [phase-7-pre-merge-verification.md](file:///home/marvin/codes/omamic/docs/reports/phase-7-pre-merge-verification.md#L48-L62) for the merge recommendation.
 
 ---
 
-## Remaining User-Only Validation Actions
+## Remaining User-Only Validation Actions (`REQUIRES_WINDOWS_HOST`)
 
-No code blockers remain in this branch stack. The following actions require a Windows Forgejo runner, a Windows desktop, or restarting the user's live daemon:
+**Zero Linux blockers remain.** All Linux checks (`481` workspace tests, `cargo-xwin clippy`, `cargo deny check`, POSIX `shellcheck`, `omamic doctor --soak` `10/10 PASS`, physical `A059P` Checks 1–8 including WirePlumber restart recovery and 10-minute duplex soak) are complete and passing. Remaining runtime checks require a Windows 11 host or `windows` Forgejo runner (`ENABLE_WINDOWS_RUNNER=true`):
 
-1. **Register a `windows` Forgejo runner and enable `ENABLE_WINDOWS_RUNNER=true`:**
-   - Exercises Windows binary compilation (`omamic.exe`, `omamicw.exe`), WiX v5.0.2 MSI/Burn build, live `msiexec` install/firewall/`doctor --json`/uninstall smoke test, `PSScriptAnalyzer`, and tampered-MSI rejection via Forgejo Actions (`.forgejo/workflows/ci.yml` and `.forgejo/workflows/release.yml`).
-   - Linux `beast` runner exercises Rust checks, Android checks, `shellcheck`, installer dry-run, isolated round-trip install/uninstall, and tampered-tarball rejection.
-2. **Optional Windows hardware test on the Windows partition:**
-   - Run `scripts/install.ps1`, verify VB-CABLE snapshot/restore (`audio-defaults-backup.json`), and run `omamic.exe doctor --soak`.
-3. **Optional live 10-minute `A059P` duplex soak:**
-   - `A059P` is visible over wireless ADB (`adb-00170153J004012-Kc5YYG._adb-tls-connect._tcp`). The live pre-upgrade `omamic.service` (PID 1811) was left running undisturbed; upgrade and restart `omamic.service` before running the 10-minute soak command in [phase-6-desktop-hardening.md](file:///home/marvin/codes/omamic/docs/reports/phase-6-desktop-hardening.md).
-4. **Optional restore of stashed `dev` WIP:**
-   - Run `git switch dev && git stash pop stash@{0}` when ready to resume the stashed `pre-goal-mode-dev-wip` edits.
+1. `cargo test --workspace --all-features --locked` on `x86_64-pc-windows-msvc`
+2. `packaging/windows/wix/build-msi.ps1` (WiX v5.0.2 MSI/Burn build) + `msiexec /i` & `msiexec /x` smoke test
+3. `omamic.exe internal audio-snapshot` / `audio-restore` (`IPolicyConfig` runtime verification)
+4. `scripts/install.ps1` dry-run + `Invoke-ScriptAnalyzer` on `scripts/install.ps1` and `scripts/uninstall.ps1`
+5. `omamic.exe doctor --soak` on Windows 11 with VB-CABLE
 
 ---
 
@@ -48,3 +45,4 @@ No code blockers remain in this branch stack. The following actions require a Wi
 - **2026-12-19 23:59 +05:30** — Phase 6 complete on `feat/cli-installers` (`a570de5`): added `scripts/install.sh`, `scripts/uninstall.sh`, `scripts/install.ps1`, and `scripts/uninstall.ps1` with single-elevation flows, strict `SHA256SUMS` verification before extraction/`msiexec`, `osaka-jade` color fallback, cursor reset, and zero bundled VB-CABLE binaries.
 - **2026-12-20 00:05 +05:30** — Phase 7 complete on `feat/ci-and-verification`: fixed active `omamic.service` UDP 47165 detection in `crates/desktop/src/doctor/linux.rs` (`omamic doctor`: 8 passed / 1 warned / 0 failed, `omamic doctor --soak`: 9 passed / 1 warned / 0 failed, `187 callbacks`, `0 stalls`, zero zombie PipeWire nodes), fixed a bonus `omamic-state` proptest invariant in `crates/state/src/desktop.rs` (saved seed `10811690841624588792` in `crates/state/tests/model_sim.proptest-regressions`, zero wire changes: reset and push `voice_runtime: Off` before replacing `self.lease` in `acquire` handover and `release`), recorded all 4 planted-bug proofs and live Linux hardware verification in `docs/reports/phase-6-desktop-hardening.md`, and verified `cargo fmt --all`, `git diff --check`, `RUSTC_WRAPPER='' fleet-gate` (`PASS`), and `cargo deny check`.
 - **2026-12-20 00:20 +05:30** — Migrated CI and release workflows from GitHub Actions to **Forgejo Actions**: deleted `.github/workflows/ci.yml` and `.github/workflows/release.yml`, updated `.forgejo/workflows/ci.yml` and `.forgejo/workflows/release.yml` (preserving `runs-on: beast`, `https://code.forgejo.org/actions/checkout@v4`, `fetch-depth: 0`, `packaging/check-version.sh`, `Release tag on main`, Forgejo release publish, optional GitHub mirror, and adding Linux installer checks + gated `windows` Forgejo runner jobs), and updated `docs/RELEASE_SIGNING.md`, `packaging/windows/README.md`, `docs/reports/phase-6-desktop-hardening.md`, and `progress_and_blockers.md`.
+- **2026-12-20 12:30 +05:30** — **Pre-Merge Verification COMPLETE** ([phase-7-pre-merge-verification.md](file:///home/marvin/codes/omamic/docs/reports/phase-7-pre-merge-verification.md)): resolved Windows `cargo-xwin clippy` (`x86_64-pc-windows-msvc`) errors/warnings, audited `IPolicyConfig` / `tray.rs` / `pairing_window.rs` / WiX v5 / PowerShell 5.1, converted Linux installers to strict POSIX `sh` (`shellcheck -s sh` 0 warnings), pruned stale `deny.toml` ignores and updated `pin-project-lite` (`0.2.17 → 0.2.19`), fixed 5 live-hardware catches across PRs `#2`/`#3`/`#5` (including `Audio/Source`, in-mainloop WirePlumber capture rebind, `mic_live`/`endpoint`/NDJSON `--watch`, `CaptureClockSkew` sawtooth target/deadband + stop reset, and `doctor --soak` stereo sink targeting), verified `omamic doctor --soak` (`10 passed, 0 warned, 0 failed`), and passed Hardware Matrix Checks 1–8 + 10-minute duplex soak (`130` samples / `646.0 s`, `0` drops) on physical `A059P`.

@@ -143,7 +143,6 @@ impl UiState {
         self.bump_change();
     }
 
-    #[cfg(test)]
     pub fn take_stop_requested(&self) -> bool {
         self.stop_requested.swap(false, Ordering::AcqRel)
     }

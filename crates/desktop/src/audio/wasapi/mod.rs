@@ -921,6 +921,10 @@ fn serve(
         dispatch_supervisor(supervisor, Some(&ui), SupervisorEvent::PowerSuspend);
     }
     while !STOP.load(Ordering::Acquire) && !worker_disconnected && !fatal_pending(&fatal_error) {
+        if ui.take_stop_requested() {
+            stop();
+            break;
+        }
         let suspended = ui.status_telemetry().suspended;
         if suspended && !was_suspended {
             was_suspended = true;

@@ -41,13 +41,32 @@ struct InterfaceFilterPlan {
     disable_names: Vec<String>,
 }
 
-fn build_filter_plan(ranked_ipv4s: &[Ipv4Addr], excluded_ifaces: &[String]) -> InterfaceFilterPlan {
+fn build_filter_plan(
+    ranked_ipv4s: &[Ipv4Addr],
+    excluded_ifaces: &[String],
+    bind_override: Option<IpAddr>,
+) -> InterfaceFilterPlan {
     let mut enable_addrs = Vec::new();
-    for ip in ranked_ipv4s {
-        if !ip.is_unspecified() && !ip.is_loopback() && !enable_addrs.contains(ip) {
-            enable_addrs.push(*ip);
+    let disable_all_first = match bind_override {
+        Some(IpAddr::V4(ip)) if !ip.is_unspecified() => {
+            if !ip.is_loopback() {
+                enable_addrs.push(ip);
+            }
+            true
         }
-    }
+        Some(IpAddr::V6(ip)) if !ip.is_unspecified() => {
+            let _ = ip;
+            true
+        }
+        _ => {
+            for ip in ranked_ipv4s {
+                if !ip.is_unspecified() && !ip.is_loopback() && !enable_addrs.contains(ip) {
+                    enable_addrs.push(*ip);
+                }
+            }
+            !enable_addrs.is_empty()
+        }
+    };
     let mut disable_names = Vec::new();
     for name in excluded_ifaces {
         let trimmed = name.trim();
@@ -56,7 +75,7 @@ fn build_filter_plan(ranked_ipv4s: &[Ipv4Addr], excluded_ifaces: &[String]) -> I
         }
     }
     InterfaceFilterPlan {
-        disable_all_first: !enable_addrs.is_empty(),
+        disable_all_first,
         enable_addrs,
         disable_names,
     }
@@ -90,12 +109,26 @@ impl Publisher {
         ranked_ipv4s: &[Ipv4Addr],
         excluded_ifaces: &[String],
     ) -> omamic_core::transport::Result<Self> {
+        Self::try_new_with_bind(name, id, port, ranked_ipv4s, excluded_ifaces, None)
+    }
+
+    pub fn try_new_with_bind(
+        name: &str,
+        id: &str,
+        port: u16,
+        ranked_ipv4s: &[Ipv4Addr],
+        excluded_ifaces: &[String],
+        bind_override: Option<IpAddr>,
+    ) -> omamic_core::transport::Result<Self> {
         if std::env::var_os("OMAMIC_DISABLE_DISCOVERY").is_some() {
+            return Ok(Self(None));
+        }
+        if bind_override.is_some_and(|ip| ip.is_loopback()) {
             return Ok(Self(None));
         }
         let info = service_info(name, id, port)?;
         let daemon = ServiceDaemon::new()?;
-        let plan = build_filter_plan(ranked_ipv4s, excluded_ifaces);
+        let plan = build_filter_plan(ranked_ipv4s, excluded_ifaces, bind_override);
         if let Err(error) = apply_filter_plan(&daemon, &plan) {
             let _ = daemon.shutdown();
             return Err(error);
@@ -123,15 +156,34 @@ impl Publisher {
         .await?
     }
 
+    pub async fn start_with_bind(
+        name: &str,
+        id: &str,
+        port: u16,
+        bind_override: Option<IpAddr>,
+    ) -> omamic_core::transport::Result<Self> {
+        if bind_override.is_some_and(|ip| ip.is_loopback()) {
+            return Ok(Self(None));
+        }
+        let (ranked_ipv4s, excluded_ifaces) =
+            crate::network_ranker::mdns_filter_inputs(bind_override);
+        let name = name.to_owned();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Self::try_new_with_bind(
+                &name,
+                &id,
+                port,
+                &ranked_ipv4s,
+                &excluded_ifaces,
+                bind_override,
+            )
+        })
+        .await?
+    }
+
     pub async fn start(name: &str, id: &str, port: u16) -> omamic_core::transport::Result<Self> {
-        Self::start_with_interfaces(
-            name,
-            id,
-            port,
-            crate::network_ranker::ranked_ipv4s(),
-            crate::network_ranker::excluded_interface_names(),
-        )
-        .await
+        Self::start_with_bind(name, id, port, None).await
     }
 }
 impl Drop for Publisher {
@@ -171,7 +223,7 @@ mod tests {
             "   ".to_owned(),
         ];
 
-        let plan = build_filter_plan(&ranked, &excluded);
+        let plan = build_filter_plan(&ranked, &excluded, None);
         assert!(plan.disable_all_first);
         assert_eq!(
             plan.enable_addrs,
@@ -189,10 +241,48 @@ mod tests {
     #[test]
     fn filter_plan_without_ranked_ips_still_disables_excluded_ifaces() {
         let excluded = vec!["tailscale0".to_owned(), "docker0".to_owned()];
-        let plan = build_filter_plan(&[], &excluded);
+        let plan = build_filter_plan(&[], &excluded, None);
         assert!(!plan.disable_all_first);
         assert!(plan.enable_addrs.is_empty());
         assert_eq!(plan.disable_names, vec!["tailscale0", "docker0"]);
+    }
+
+    #[test]
+    fn filter_plan_honors_specific_non_loopback_bind_only() {
+        let ranked = vec![
+            Ipv4Addr::new(192, 168, 42, 10),
+            Ipv4Addr::new(192, 168, 1, 20),
+        ];
+        let plan = build_filter_plan(
+            &ranked,
+            &["docker0".to_owned()],
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))),
+        );
+        assert!(plan.disable_all_first);
+        assert_eq!(plan.enable_addrs, vec![Ipv4Addr::new(10, 0, 0, 7)]);
+        assert_eq!(plan.disable_names, vec!["docker0"]);
+    }
+
+    #[test]
+    fn filter_plan_disables_publication_for_loopback_bind() {
+        let ranked = vec![Ipv4Addr::new(192, 168, 42, 10)];
+        let plan = build_filter_plan(&ranked, &[], Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(plan.disable_all_first);
+        assert!(plan.enable_addrs.is_empty());
+        assert!(
+            Publisher::try_new_with_bind(
+                "Studio",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                47165,
+                &ranked,
+                &[],
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            )
+            .expect("loopback bind skips publisher")
+            .0
+            .is_none(),
+            "loopback bind must not start an mDNS daemon"
+        );
     }
 
     #[test]
@@ -201,6 +291,7 @@ mod tests {
         let plan = build_filter_plan(
             &[Ipv4Addr::new(192, 168, 1, 10)],
             &["docker0".to_owned(), "tailscale0".to_owned()],
+            None,
         );
         let result = apply_filter_plan(&daemon, &plan);
         let _ = daemon.shutdown();

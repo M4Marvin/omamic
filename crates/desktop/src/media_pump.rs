@@ -380,6 +380,12 @@ impl CaptureClockSkew {
             self.pending_fade_in = false;
         }
     }
+
+    fn finish_output_frame(&mut self, frames: &mut [[f32; 2]], gap: bool) {
+        if !gap {
+            self.apply_pending_fade_in(frames);
+        }
+    }
 }
 
 struct Pump {
@@ -1074,7 +1080,7 @@ impl Pump {
                 break;
             }
             let stereo = self.captured.as_chunks_mut::<2>().0;
-            self.capture_skew.apply_pending_fade_in(stereo);
+            self.capture_skew.finish_output_frame(stereo, outcome.gap);
             self.captured_frames = 0;
             let Some(encoder) = &mut self.encoder else {
                 break;
@@ -2060,13 +2066,16 @@ mod tests {
 
         skew.apply_fade_out(&mut pre_buf[..outcome.produced_frames]);
         assert_eq!(pre_buf[outcome.produced_frames - 1], [0.0, 0.0]);
+        // The zero-filled gap frame must not consume the pending fade-in.
+        skew.finish_output_frame(&mut pre_buf, true);
+        assert!(skew.pending_fade_in);
 
         let mut post_buf = [[0.0f32; 2]; FRAME];
         let next =
             skew.observe_and_pull(&mut capture, &mut post_buf, now + Duration::from_millis(20));
         assert!(!next.gap);
         assert_eq!(next.produced_frames, FRAME);
-        skew.apply_pending_fade_in(&mut post_buf);
+        skew.finish_output_frame(&mut post_buf, false);
         assert_eq!(
             post_buf[0],
             [0.0, 0.0],

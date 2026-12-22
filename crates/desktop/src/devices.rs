@@ -503,7 +503,7 @@ pub fn pair(timeout_secs: u64) -> Result<()> {
     let _ = io::stdout().flush();
 
     let sigint = sigint::Guard::install();
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = pair_deadline(Instant::now(), timeout_secs)?;
     while Instant::now() < deadline {
         if sigint.interrupted() {
             println!("Pairing cancelled.");
@@ -530,8 +530,12 @@ pub fn pair(timeout_secs: u64) -> Result<()> {
         }
     }
 
-    println!("Timed out waiting for a phone to pair.");
-    Ok(())
+    Err("timed out waiting for a phone to pair".into())
+}
+
+fn pair_deadline(now: Instant, timeout_secs: u64) -> Result<Instant> {
+    now.checked_add(Duration::from_secs(timeout_secs))
+        .ok_or_else(|| "pairing timeout is too large".into())
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -1518,5 +1522,12 @@ mod tests {
         let decoded_offline: DaemonStatus =
             serde_json::from_str(offline_text.trim()).expect("valid offline JSON");
         assert_eq!(decoded_offline, offline);
+    }
+
+    #[test]
+    fn pair_deadline_rejects_overflowing_timeout_without_panicking() {
+        let now = Instant::now();
+        assert!(pair_deadline(now, u64::MAX).is_err());
+        assert!(pair_deadline(now, 5).is_ok());
     }
 }

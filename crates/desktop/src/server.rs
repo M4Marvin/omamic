@@ -992,6 +992,12 @@ impl LiveCoordinatorRuntime {
         pump_cmd_tx(&self.pump)
     }
 
+    fn on_reload(&self) {
+        refresh_for_reload(&self.discovery_tx, &self.resume_tx);
+        #[cfg(windows)]
+        self.commands.notify_power_resume();
+    }
+
     fn active_control(&self) -> ActiveControl {
         ActiveControl {
             gate: self.gate.clone(),
@@ -1678,6 +1684,11 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     }
 }
 
+fn refresh_for_reload(discovery_tx: &watch::Sender<u64>, _resume_tx: &watch::Sender<u64>) {
+    let next = discovery_tx.borrow().saturating_add(1);
+    let _ = discovery_tx.send(next);
+}
+
 pub fn start(
     claim: &Claim,
     hardware: AudioHardware,
@@ -1759,8 +1770,13 @@ fn peer_source(conn: &quinn::Connection) -> PeerSourceId {
     }
 }
 
-async fn start_publisher(name: &str, id: &str, port: u16) -> Option<crate::discovery::Publisher> {
-    match crate::discovery::Publisher::start(name, id, port).await {
+async fn start_publisher(
+    name: &str,
+    id: &str,
+    port: u16,
+    bind_override: Option<std::net::IpAddr>,
+) -> Option<crate::discovery::Publisher> {
+    match crate::discovery::Publisher::start_with_bind(name, id, port, bind_override).await {
         Ok(publisher) => Some(publisher),
         Err(error) => {
             warning!("mDNS discovery unavailable: {error}");
@@ -1803,6 +1819,12 @@ async fn listen(
     shutting_down: Arc<AtomicBool>,
 ) -> transport::Result<()> {
     crate::platform::raise_thread_priority().await;
+    if let Some(std::net::IpAddr::V6(ip)) = bind_override {
+        return Err(format!(
+            "--bind {ip} is not supported: omamic pairing and QUIC transport use IPv4 addresses only"
+        )
+        .into());
+    }
     let identity: Identity = store
         .load_or_create_identity()
         .map_err(|error| error.to_string())?;
@@ -1843,7 +1865,8 @@ async fn listen(
         None,
         bind_override,
     );
-    let mut publisher = start_publisher(&service_name, &device_id, initial_port).await;
+    let mut publisher =
+        start_publisher(&service_name, &device_id, initial_port, bind_override).await;
 
     let (resume_tx, mut resume_rx) = watch::channel(0u64);
     let (reload_ipc_tx, mut reload_ipc_rx) = watch::channel(0u64);
@@ -2043,7 +2066,7 @@ async fn listen(
             changed = reload_ipc_rx.changed() => {
                 if changed.is_ok() {
                     info!("reload requested via control IPC");
-                    runtime.on_power_resume();
+                    runtime.on_reload();
                 }
             }
             changed = resume_rx.changed() => {
@@ -2104,7 +2127,7 @@ async fn listen(
                     bind_override,
                 );
                 if let Some(fresh_publisher) =
-                    start_publisher(&service_name, &device_id, port).await
+                    start_publisher(&service_name, &device_id, port, bind_override).await
                 {
                     publisher = Some(fresh_publisher);
                 }
@@ -2119,7 +2142,7 @@ async fn listen(
                     .unwrap_or(bind_addr)
                     .port();
                 if let Some(fresh_publisher) =
-                    start_publisher(&service_name, &device_id, port).await
+                    start_publisher(&service_name, &device_id, port, bind_override).await
                 {
                     publisher = Some(fresh_publisher);
                 }
@@ -2576,6 +2599,19 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn reload_refreshes_discovery_without_triggering_endpoint_rebind() {
+        let (discovery_tx, discovery_rx) = watch::channel(0u64);
+        let (resume_tx, resume_rx) = watch::channel(0u64);
+        refresh_for_reload(&discovery_tx, &resume_tx);
+        assert_eq!(*discovery_rx.borrow(), 1);
+        assert_eq!(
+            *resume_rx.borrow(),
+            0,
+            "reload must not trigger QUIC endpoint rebind that closes active phones"
+        );
     }
 
     #[tokio::test]

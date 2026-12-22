@@ -189,7 +189,12 @@ pub fn parse(args: Vec<String>) -> Result<Command, &'static str> {
                     .ok_or("--bind requires an IP address")?;
                 let ip: IpAddr = raw
                     .parse()
-                    .map_err(|_| "--bind requires a valid IPv4 or IPv6 address")?;
+                    .map_err(|_| "--bind requires a valid IPv4 address")?;
+                if ip.is_ipv6() {
+                    return Err(
+                        "--bind requires an IPv4 address; pairing URI and omamic/3 QUIC transport do not support IPv6",
+                    );
+                }
                 opts.bind = Some(ip);
             }
             "--default-priority" if opts.default_priority.is_none() => {
@@ -262,6 +267,7 @@ mod tests {
         ));
         assert!(parse_args("--test-tone").is_err());
         assert!(parse_args("--bind not-an-ip").is_err());
+        assert!(parse_args("--bind ::1").is_err());
         assert!(parse_args("--bind 127.0.0.1 --bind 127.0.0.2").is_err());
         assert!(parse_args("--default-priority nope").is_err());
     }

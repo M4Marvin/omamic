@@ -521,13 +521,55 @@ pub fn ranked_ipv4s() -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Returns the names of hard-excluded interfaces, excluding any NIC that also has a ranked address.
+pub fn excluded_interface_names_from_report(report: &InterfaceReport) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in &report.excluded {
+        let has_ranked_address = report
+            .ranked
+            .iter()
+            .any(|ranked| ranked.info.name == entry.name);
+        if !has_ranked_address && !names.iter().any(|name| name == &entry.name) {
+            names.push(entry.name.clone());
+        }
+    }
+    names
+}
+
 /// Returns the names of all hard-excluded interfaces on the current host.
 pub fn excluded_interface_names() -> Vec<String> {
-    system_interface_report()
-        .excluded
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect()
+    excluded_interface_names_from_report(&system_interface_report())
+}
+
+/// Returns the mDNS publication inputs for an optional explicit bind address.
+pub fn mdns_filter_inputs(bind_override: Option<IpAddr>) -> (Vec<Ipv4Addr>, Vec<String>) {
+    mdns_filter_inputs_from(&enumerate_system_interfaces(), bind_override)
+}
+
+/// Computes mDNS publication inputs from an explicit interface snapshot.
+pub fn mdns_filter_inputs_from(
+    interfaces: &[InterfaceInfo],
+    bind_override: Option<IpAddr>,
+) -> (Vec<Ipv4Addr>, Vec<String>) {
+    let report = rank_interfaces(interfaces);
+    let mut ranked: Vec<Ipv4Addr> = report.ranked.iter().map(|entry| entry.info.ipv4).collect();
+    let mut excluded = excluded_interface_names_from_report(&report);
+    if let Some(IpAddr::V4(ip)) = bind_override
+        && !ip.is_unspecified()
+    {
+        ranked = if ip.is_loopback() {
+            Vec::new()
+        } else {
+            vec![ip]
+        };
+        let bound_names: Vec<&str> = interfaces
+            .iter()
+            .filter(|info| info.ipv4 == ip)
+            .map(|info| info.name.as_str())
+            .collect();
+        excluded.retain(|name| !bound_names.contains(&name.as_str()));
+    }
+    (ranked, excluded)
 }
 
 #[cfg(test)]
@@ -745,6 +787,45 @@ mod tests {
         assert_eq!(report.ranked[2].score, 300);
         assert_eq!(report.ranked[3].info.name, "eth0");
         assert_eq!(report.ranked[3].score, 100);
+    }
+
+    #[test]
+    fn multi_address_interface_with_ranked_ip_is_not_disabled_for_link_local_secondary() {
+        let interfaces = vec![
+            nic("enp3s0", "Realtek PCIe GbE", [192, 168, 1, 20]),
+            nic("enp3s0", "Realtek PCIe GbE", [169, 254, 10, 2]),
+            nic("docker0", "", [172, 17, 0, 1]),
+        ];
+
+        let report = rank_interfaces(&interfaces);
+        assert_eq!(report.ranked.len(), 1);
+        assert_eq!(report.ranked[0].info.name, "enp3s0");
+        assert_eq!(report.excluded.len(), 2);
+        assert_eq!(
+            excluded_interface_names_from_report(&report),
+            vec!["docker0"],
+            "ranked enp3s0 must stay enabled despite its link-local secondary address"
+        );
+    }
+
+    #[test]
+    fn mdns_filter_inputs_follow_bind_override_and_keep_bound_excluded_nic_enabled() {
+        let interfaces = vec![
+            nic("tailscale0", "", [100, 64, 0, 5]),
+            nic("eth0", "", [192, 168, 1, 20]),
+        ];
+
+        let (ranked, excluded) = mdns_filter_inputs_from(&interfaces, None);
+        assert_eq!(ranked, vec![Ipv4Addr::new(192, 168, 1, 20)]);
+        assert_eq!(excluded, vec!["tailscale0"]);
+
+        let (ranked, excluded) =
+            mdns_filter_inputs_from(&interfaces, Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5))));
+        assert_eq!(ranked, vec![Ipv4Addr::new(100, 64, 0, 5)]);
+        assert!(
+            !excluded.iter().any(|name| name == "tailscale0"),
+            "explicitly bound interface must not be disabled by name"
+        );
     }
 
     #[test]

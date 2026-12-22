@@ -1,4 +1,4 @@
-mod capture;
+pub(crate) mod capture;
 
 use crate::audio::active_without_capture_result;
 use crate::audio::supervisor::{
@@ -276,22 +276,6 @@ fn adapter_service(node: u32) -> Option<String> {
         .trim_end_matches('\0')
         .to_string()
         .into()
-}
-
-pub fn vbcable_present() -> bool {
-    let com_init = wasapi::initialize_mta().is_ok();
-    let found = (|| -> Result<bool> {
-        let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
-        let count = devices.get_nbr_devices()?;
-        Ok((0..count)
-            .filter_map(|i| devices.get_device_at_index(i).ok())
-            .any(|device| is_cable(&device)))
-    })()
-    .unwrap_or(false);
-    if com_init {
-        wasapi::deinitialize();
-    }
-    found
 }
 
 struct MicSink(Render);

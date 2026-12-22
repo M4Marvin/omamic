@@ -767,7 +767,7 @@ fn spawn_handler_coordinator<S: AsyncRead + AsyncWrite + Send + 'static>(
 }
 
 #[cfg(target_os = "linux")]
-fn socket_path() -> Result<std::path::PathBuf> {
+pub(crate) fn socket_path() -> Result<std::path::PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
     Ok(match runtime {
         Some(directory) => directory.join("omamic"),

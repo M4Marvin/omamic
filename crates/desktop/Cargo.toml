@@ -17,6 +17,7 @@ rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
 ndarray = "=0.15.6"
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract"] }
@@ -72,6 +73,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_Networking_NetworkListManager",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Variant",
     "Win32_UI_Notifications",

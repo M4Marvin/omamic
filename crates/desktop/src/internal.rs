@@ -66,6 +66,26 @@ impl EndpointFlow {
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreFlow {
+    All,
+    RenderOnly,
+    #[allow(dead_code)]
+    CaptureOnly,
+}
+
+#[cfg(any(windows, test))]
+impl RestoreFlow {
+    fn includes_render(self) -> bool {
+        matches!(self, Self::All | Self::RenderOnly)
+    }
+
+    fn includes_capture(self) -> bool {
+        matches!(self, Self::All | Self::CaptureOnly)
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointRole {
     Console,
     Multimedia,
@@ -260,6 +280,7 @@ pub fn verify_pinned_sha256(bytes: &[u8], expected_hex: &str) -> bool {
 pub fn plan_default_restores(
     saved: &AudioDefaultsSnapshot,
     current: &AudioDefaultsSnapshot,
+    flow: RestoreFlow,
     is_render_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool,
     is_capture_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool,
     is_available: &dyn Fn(&str) -> bool,
@@ -267,32 +288,36 @@ pub fn plan_default_restores(
     let mut actions = Vec::new();
     let mut warnings = Vec::new();
 
-    plan_flow_restores(
-        EndpointFlow::Render,
-        FlowPair {
-            saved_console: saved.render_console.as_ref(),
-            saved_comm: saved.render_communications.as_ref(),
-            current_console: current.render_console.as_ref(),
-            current_comm: current.render_communications.as_ref(),
-        },
-        is_render_vbcable,
-        is_available,
-        &mut actions,
-        &mut warnings,
-    );
-    plan_flow_restores(
-        EndpointFlow::Capture,
-        FlowPair {
-            saved_console: saved.capture_console.as_ref(),
-            saved_comm: saved.capture_communications.as_ref(),
-            current_console: current.capture_console.as_ref(),
-            current_comm: current.capture_communications.as_ref(),
-        },
-        is_capture_vbcable,
-        is_available,
-        &mut actions,
-        &mut warnings,
-    );
+    if flow.includes_render() {
+        plan_flow_restores(
+            EndpointFlow::Render,
+            FlowPair {
+                saved_console: saved.render_console.as_ref(),
+                saved_comm: saved.render_communications.as_ref(),
+                current_console: current.render_console.as_ref(),
+                current_comm: current.render_communications.as_ref(),
+            },
+            is_render_vbcable,
+            is_available,
+            &mut actions,
+            &mut warnings,
+        );
+    }
+    if flow.includes_capture() {
+        plan_flow_restores(
+            EndpointFlow::Capture,
+            FlowPair {
+                saved_console: saved.capture_console.as_ref(),
+                saved_comm: saved.capture_communications.as_ref(),
+                current_console: current.capture_console.as_ref(),
+                current_comm: current.capture_communications.as_ref(),
+            },
+            is_capture_vbcable,
+            is_available,
+            &mut actions,
+            &mut warnings,
+        );
+    }
 
     (actions, warnings)
 }
@@ -428,7 +453,7 @@ pub fn audio_snapshot(out: &Path) -> Result<()> {
 #[cfg(windows)]
 pub fn audio_restore(input: &Path) -> Result<()> {
     let snapshot = read_snapshot_file(input)?;
-    let restored = crate::windows::audio_policy::restore_defaults(&snapshot)?;
+    let restored = crate::windows::audio_policy::restore_defaults(&snapshot, RestoreFlow::All)?;
     if restored.is_empty() {
         crate::log::info!("no default audio endpoints required restoration");
     } else {
@@ -514,6 +539,7 @@ mod tests {
         let (actions, warnings) = plan_default_restores(
             &saved,
             &current,
+            RestoreFlow::All,
             &|r| is_vbcable_render_name(&r.friendly_name),
             &|r| is_vbcable_capture_name(&r.friendly_name),
             &|id| id == "{spk}" || id == "{mic}",
@@ -546,6 +572,7 @@ mod tests {
         let (actions, warnings) = plan_default_restores(
             &saved,
             &current,
+            RestoreFlow::All,
             &|r| is_vbcable_render_name(&r.friendly_name),
             &|r| is_vbcable_capture_name(&r.friendly_name),
             &|_| true,
@@ -576,6 +603,7 @@ mod tests {
         let (actions, warnings) = plan_default_restores(
             &saved,
             &current,
+            RestoreFlow::All,
             &|r| is_vbcable_render_name(&r.friendly_name),
             &|r| is_vbcable_capture_name(&r.friendly_name),
             &|id| id != "{gone}",
@@ -605,6 +633,7 @@ mod tests {
         let (actions, warnings) = plan_default_restores(
             &saved,
             &current,
+            RestoreFlow::All,
             &|r| is_vbcable_render_name(&r.friendly_name),
             &|r| is_vbcable_capture_name(&r.friendly_name),
             &|_| true,
@@ -633,6 +662,7 @@ mod tests {
         let (actions, warnings) = plan_default_restores(
             &saved,
             &current,
+            RestoreFlow::All,
             &|r| is_vbcable_render_name(&r.friendly_name),
             &|r| is_vbcable_capture_name(&r.friendly_name),
             &|_| true,
@@ -667,6 +697,7 @@ mod tests {
         let (actions, warnings) = plan_default_restores(
             &saved,
             &current,
+            RestoreFlow::All,
             &|r| is_vbcable_render_name(&r.friendly_name),
             &|r| is_vbcable_capture_name(&r.friendly_name),
             &|_| true,
@@ -751,6 +782,58 @@ mod tests {
         if let Some(parent) = outside.parent() {
             let _ = fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn render_only_restore_leaves_vbcable_capture_default_untouched() {
+        let saved = AudioDefaultsSnapshot {
+            captured_at_unix: 1_700_000_000,
+            render_console: rec("{spk}", "Speakers (Realtek)"),
+            render_communications: rec("{spk}", "Speakers (Realtek)"),
+            capture_console: rec("{mic}", "Desk Mic"),
+            capture_communications: rec("{mic}", "Desk Mic"),
+        };
+        let current = AudioDefaultsSnapshot {
+            captured_at_unix: 1_700_000_010,
+            render_console: rec("{vbc-r}", "CABLE Input (VB-Audio Virtual Cable)"),
+            render_communications: rec("{vbc-r}", "CABLE Input (VB-Audio Virtual Cable)"),
+            capture_console: rec("{vbc-c}", "CABLE Output (VB-Audio Virtual Cable)"),
+            capture_communications: rec("{vbc-c}", "CABLE Output (VB-Audio Virtual Cable)"),
+        };
+
+        let (actions, warnings) = plan_default_restores(
+            &saved,
+            &current,
+            RestoreFlow::RenderOnly,
+            &|r| is_vbcable_render_name(&r.friendly_name),
+            &|r| is_vbcable_capture_name(&r.friendly_name),
+            &|_| true,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].flow, EndpointFlow::Render);
+        assert_eq!(actions[0].target.id, "{spk}");
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.flow != EndpointFlow::Capture),
+            "RenderOnly restore must not reset the VB-CABLE capture default microphone"
+        );
+
+        let (capture_actions, _) = plan_default_restores(
+            &saved,
+            &current,
+            RestoreFlow::CaptureOnly,
+            &|r| is_vbcable_render_name(&r.friendly_name),
+            &|r| is_vbcable_capture_name(&r.friendly_name),
+            &|_| true,
+        );
+        assert!(
+            capture_actions
+                .iter()
+                .all(|action| action.flow == EndpointFlow::Capture),
+            "CaptureOnly restore must not reset render playback"
+        );
     }
 
     #[test]

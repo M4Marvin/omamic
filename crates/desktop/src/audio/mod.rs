@@ -9,6 +9,8 @@ pub mod supervisor;
 pub mod voice;
 #[cfg(windows)]
 pub mod wasapi;
+#[path = "wasapi/policy.rs"]
+pub mod wasapi_policy;
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub enum CommandSender {
@@ -56,6 +58,9 @@ pub fn run(opts: crate::cli::RunOptions) -> Result<(), Box<dyn std::error::Error
     }
     #[cfg(windows)]
     {
+        if let Err(error) = crate::windows::audio_policy::apply_pending_vbcable_restore() {
+            crate::log::warning!("pending VB-CABLE restore check failed: {error}");
+        }
         let mut backend = wasapi::WasapiBackend::new(claim, route, trusted)?;
         supervisor::run(&mut backend)
     }

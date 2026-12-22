@@ -55,14 +55,33 @@ pub async fn raise_thread_priority() {
 }
 #[cfg(windows)]
 pub async fn raise_thread_priority() {
-    pro_audio_thread();
+    // Keep the engine thread registered until it exits; audio threads hold
+    // the returned `MmcssGuard` directly for their lifetime.
+    if let Some(guard) = pro_audio_thread() {
+        std::mem::forget(guard);
+    }
 }
 #[cfg(windows)]
-pub fn pro_audio_thread() {
+pub struct MmcssGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+        if !self.0.is_null() {
+            // SAFETY: handle was returned by AvSetMmThreadCharacteristicsW on
+            // this thread and is reverted exactly once when the guard drops.
+            unsafe { AvRevertMmThreadCharacteristics(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn pro_audio_thread() -> Option<MmcssGuard> {
     use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
     let mut task = 0;
     // SAFETY: a static NUL-terminated task name and a valid out pointer. The
-    // registration lasts until the thread exits.
+    // returned handle is reverted by MmcssGuard::drop.
     let handle =
         unsafe { AvSetMmThreadCharacteristicsW(windows_sys::core::w!("Pro Audio"), &mut task) };
     if handle.is_null() {
@@ -70,6 +89,9 @@ pub fn pro_audio_thread() {
             "thread keeps the default priority: {}",
             io::Error::last_os_error()
         );
+        None
+    } else {
+        Some(MmcssGuard(handle))
     }
 }
 pub fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {

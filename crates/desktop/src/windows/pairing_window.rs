@@ -2,29 +2,31 @@ use crate::doctor::windows::{Readiness, readiness};
 use crate::ui_state::UiState;
 use qrcode::QrCode;
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HBRUSH, HFONT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HFONT,
     InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
     IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SPI_GETWORKAREA,
-    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-    SystemParametersInfoW, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_PAINT,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_PAINT, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 const CLIENT_W: i32 = 480;
 const CLIENT_H: i32 = 360;
+const BASE_DPI: u32 = 96;
 const TIMER_REFRESH_ID: usize = 1;
 pub const WM_PAIRING_REFRESH: u32 = WM_APP + 10;
 
@@ -41,6 +43,103 @@ static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn ensure_dpi_awareness() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(*mut c_void) -> i32;
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        let user32 = wide("user32.dll");
+        // SAFETY: `user32.dll` is already loaded in every Win32 GUI process.
+        let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+        if module.is_null() {
+            return;
+        }
+        // SAFETY: looks up optional Windows 10 1703+ DPI API symbol by NUL-terminated ASCII name.
+        let proc =
+            unsafe { GetProcAddress(module, c"SetProcessDpiAwarenessContext".as_ptr().cast()) };
+        if let Some(raw_fn) = proc {
+            // SAFETY: `SetProcessDpiAwarenessContext` matches the documented Win32 ABI.
+            let set_ctx: SetProcessDpiAwarenessContextFn = unsafe { std::mem::transmute(raw_fn) };
+            // SAFETY: invokes `SetProcessDpiAwarenessContext` with PER_MONITOR_AWARE_V2 sentinel.
+            let _ = unsafe { set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut c_void) };
+        }
+    });
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+    let user32 = wide("user32.dll");
+    // SAFETY: `user32.dll` is already loaded in every Win32 GUI process.
+    let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+    if module.is_null() {
+        return BASE_DPI;
+    }
+    // SAFETY: looks up optional Windows 10 1607+ `GetDpiForWindow` symbol.
+    let proc = unsafe { GetProcAddress(module, c"GetDpiForWindow".as_ptr().cast()) };
+    if let Some(raw_fn) = proc {
+        // SAFETY: `GetDpiForWindow` matches the documented Win32 ABI.
+        let get_dpi: GetDpiForWindowFn = unsafe { std::mem::transmute(raw_fn) };
+        // SAFETY: `hwnd` is a valid window handle owned by this thread.
+        let dpi = unsafe { get_dpi(hwnd) };
+        if dpi > 0 {
+            return dpi;
+        }
+    }
+    BASE_DPI
+}
+
+fn scale_px(px: i32, dpi: u32) -> i32 {
+    let eff = dpi.max(BASE_DPI) as i32;
+    if px >= 0 {
+        (px * eff + (BASE_DPI as i32 / 2)) / BASE_DPI as i32
+    } else {
+        (px * eff - (BASE_DPI as i32 / 2)) / BASE_DPI as i32
+    }
+}
+
+fn scale_rect(r: RECT, dpi: u32) -> RECT {
+    RECT {
+        left: scale_px(r.left, dpi),
+        top: scale_px(r.top, dpi),
+        right: scale_px(r.right, dpi),
+        bottom: scale_px(r.bottom, dpi),
+    }
+}
+
+fn adjust_window_rect_for_dpi(rect: &mut RECT, style: u32, menu: i32, ex_style: u32, dpi: u32) {
+    type AdjustWindowRectExForDpiFn =
+        unsafe extern "system" fn(*mut RECT, u32, i32, u32, u32) -> i32;
+    let user32 = wide("user32.dll");
+    // SAFETY: `user32.dll` is already loaded in every Win32 GUI process.
+    let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+    if !module.is_null() {
+        // SAFETY: looks up optional Windows 10 1607+ `AdjustWindowRectExForDpi` symbol.
+        let proc = unsafe { GetProcAddress(module, c"AdjustWindowRectExForDpi".as_ptr().cast()) };
+        if let Some(raw_fn) = proc {
+            // SAFETY: `AdjustWindowRectExForDpi` matches the documented Win32 ABI.
+            let adjust_for_dpi: AdjustWindowRectExForDpiFn = unsafe { std::mem::transmute(raw_fn) };
+            // SAFETY: `rect` is a valid mutable RECT for the duration of the call.
+            if unsafe { adjust_for_dpi(rect, style, menu, ex_style, dpi) } != 0 {
+                return;
+            }
+        }
+    }
+    // SAFETY: fallback computes outer window frame size when `AdjustWindowRectExForDpi` is unavailable.
+    unsafe { AdjustWindowRectEx(rect, style, menu, ex_style) };
+}
+
+fn outer_window_size(dpi: u32) -> (i32, i32) {
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale_px(CLIENT_W, dpi),
+        bottom: scale_px(CLIENT_H, dpi),
+    };
+    adjust_window_rect_for_dpi(&mut rect, style, 0, WS_EX_APPWINDOW, dpi);
+    (rect.right - rect.left, rect.bottom - rect.top)
 }
 
 pub fn close_if_open() {
@@ -73,6 +172,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
         return;
     }
 
+    ensure_dpi_awareness();
     ui.set_just_paired_phone(None);
     ui.clear_pairing_uri();
     ui.activate_qr_pairing();
@@ -102,16 +202,7 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     unsafe { RegisterClassExW(&wc) };
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: CLIENT_W,
-        bottom: CLIENT_H,
-    };
-    // SAFETY: computes outer window frame size for fixed 480x360 client area.
-    unsafe { AdjustWindowRectEx(&mut rect, style, 0, WS_EX_APPWINDOW) };
-    let win_w = rect.right - rect.left;
-    let win_h = rect.bottom - rect.top;
+    let (win_w, win_h) = outer_window_size(BASE_DPI);
 
     let mut work = RECT {
         left: 0,
@@ -129,7 +220,8 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
         default_mic_set: false,
         readiness: readiness(),
         last_readiness_at: Instant::now(),
-        fonts: WindowFonts::new(),
+        dpi: BASE_DPI,
+        fonts: WindowFonts::new(BASE_DPI),
         animating: false,
     });
     let state_ptr = Box::into_raw(state);
@@ -159,6 +251,28 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     }
 
     ACTIVE_HWND.store(hwnd as isize, Ordering::Release);
+    let actual_dpi = window_dpi(hwnd);
+    if actual_dpi != BASE_DPI {
+        // SAFETY: updates stored DPI and fonts on the newly created window before first show.
+        let state_ref = unsafe { &mut *state_ptr };
+        state_ref.dpi = actual_dpi;
+        state_ref.fonts = WindowFonts::new(actual_dpi);
+        let (scaled_w, scaled_h) = outer_window_size(actual_dpi);
+        let scaled_x = (work.left + ((work.right - work.left) - scaled_w) / 2).max(work.left);
+        let scaled_y = (work.top + ((work.bottom - work.top) - scaled_h) / 2).max(work.top);
+        // SAFETY: resizes and re-centers window frame to match actual monitor DPI.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                scaled_x,
+                scaled_y,
+                scaled_w,
+                scaled_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
     let dark: i32 = 1;
     // SAFETY: enables dark titlebar on Windows 10/11.
     unsafe {
@@ -179,6 +293,7 @@ struct WindowState {
 
     readiness: Readiness,
     last_readiness_at: Instant,
+    dpi: u32,
     fonts: WindowFonts,
     animating: bool,
 }
@@ -190,12 +305,12 @@ struct WindowFonts {
     mono: HFONT,
 }
 impl WindowFonts {
-    fn new() -> Self {
+    fn new(dpi: u32) -> Self {
         Self {
-            regular: create_ui_font(-14, false, false),
-            bold: create_ui_font(-15, true, false),
-            small: create_ui_font(-12, false, false),
-            mono: create_ui_font(-13, false, true),
+            regular: create_ui_font(scale_px(-14, dpi), false, false),
+            bold: create_ui_font(scale_px(-15, dpi), true, false),
+            small: create_ui_font(scale_px(-12, dpi), false, false),
+            mono: create_ui_font(scale_px(-13, dpi), false, true),
         }
     }
 }
@@ -230,31 +345,40 @@ fn follow_live_meter(hwnd: HWND, state: &mut WindowState) {
     }
 }
 
-fn net_pill_rect() -> RECT {
-    RECT {
-        left: 246,
-        top: 16,
-        right: 460,
-        bottom: 44,
-    }
+fn net_pill_rect(dpi: u32) -> RECT {
+    scale_rect(
+        RECT {
+            left: 246,
+            top: 16,
+            right: 460,
+            bottom: 44,
+        },
+        dpi,
+    )
 }
 
-fn default_mic_btn_rect() -> RECT {
-    RECT {
-        left: 70,
-        top: 280,
-        right: 300,
-        bottom: 320,
-    }
+fn default_mic_btn_rect(dpi: u32) -> RECT {
+    scale_rect(
+        RECT {
+            left: 70,
+            top: 280,
+            right: 300,
+            bottom: 320,
+        },
+        dpi,
+    )
 }
 
-fn done_btn_rect() -> RECT {
-    RECT {
-        left: 316,
-        top: 280,
-        right: 410,
-        bottom: 320,
-    }
+fn done_btn_rect(dpi: u32) -> RECT {
+    scale_rect(
+        RECT {
+            left: 316,
+            top: 280,
+            right: 410,
+            bottom: 320,
+        },
+        dpi,
+    )
 }
 
 fn pt_in_rect(pt: POINT, r: RECT) -> bool {
@@ -306,6 +430,56 @@ unsafe extern "system" fn wnd_proc(
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
         }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam >> 16) & 0xFFFF) as u32;
+            let dpi = if new_dpi > 0 { new_dpi } else { BASE_DPI };
+            // SAFETY: retrieves `WindowState` pointer stored during `WM_CREATE`.
+            let ptr = unsafe {
+                GetWindowLongPtrW(
+                    hwnd,
+                    windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                )
+            } as *mut WindowState;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` remains valid until `WM_DESTROY`.
+                let state = unsafe { &mut *ptr };
+                state.dpi = dpi;
+                state.fonts = WindowFonts::new(dpi);
+            }
+            let (win_w, win_h) = outer_window_size(dpi);
+            if lparam != 0 {
+                // SAFETY: `lparam` points to the suggested RECT provided by Windows for `WM_DPICHANGED`.
+                let suggested = unsafe { &*(lparam as *const RECT) };
+                // SAFETY: resizes and moves window to the new monitor's suggested position.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        win_w,
+                        win_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            } else {
+                // SAFETY: resizes window in place when Windows did not supply a suggested RECT.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        win_w,
+                        win_h,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            // SAFETY: repaints client area at the new DPI scale.
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
         WM_LBUTTONUP => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -320,20 +494,21 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 // SAFETY: `ptr` remains valid until `WM_DESTROY`.
                 let state = unsafe { &mut *ptr };
-                if pt_in_rect(pt, net_pill_rect()) {
+                let dpi = state.dpi;
+                if pt_in_rect(pt, net_pill_rect(dpi)) {
                     if !state.readiness.network_ready {
                         open_uri("ms-settings:network-wifi");
                     }
                 } else if state.ui.just_paired_phone().is_some() {
-                    if pt_in_rect(pt, default_mic_btn_rect()) {
-                        if set_default_omamic_mic() {
+                    if pt_in_rect(pt, default_mic_btn_rect(dpi)) {
+                        if super::audio_policy::set_default_omamic_mic() {
                             state.default_mic_set = true;
                         } else {
                             open_uri("ms-settings:sound");
                         }
                         // SAFETY: repaints button label.
                         unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                    } else if pt_in_rect(pt, done_btn_rect()) {
+                    } else if pt_in_rect(pt, done_btn_rect(dpi)) {
                         // SAFETY: closes the window on Done click.
                         unsafe { DestroyWindow(hwnd) };
                     }
@@ -482,11 +657,14 @@ fn draw_text(hdc: *mut c_void, text: &str, mut r: RECT, color: COLORREF, font: H
 }
 
 fn paint_window(hdc: *mut c_void, state: &WindowState) {
+    let dpi = state.dpi;
+    let client_w = scale_px(CLIENT_W, dpi);
+    let client_h = scale_px(CLIENT_H, dpi);
     let full = RECT {
         left: 0,
         top: 0,
-        right: CLIENT_W,
-        bottom: CLIENT_H,
+        right: client_w,
+        bottom: client_h,
     };
     fill_rect_color(hdc, full, COL_BASE);
 
@@ -498,13 +676,16 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
     } = &state.fonts;
 
     let ready = &state.readiness;
-    let mic_pill = RECT {
-        left: 20,
-        top: 16,
-        right: 234,
-        bottom: 44,
-    };
-    draw_round_box(hdc, mic_pill, COL_SURFACE0, COL_SURFACE0, 14);
+    let mic_pill = scale_rect(
+        RECT {
+            left: 20,
+            top: 16,
+            right: 234,
+            bottom: 44,
+        },
+        dpi,
+    );
+    draw_round_box(hdc, mic_pill, COL_SURFACE0, COL_SURFACE0, scale_px(14, dpi));
     let mic_text = if ready.mic_ready {
         format!("✓ {}", ready.mic_label)
     } else {
@@ -520,11 +701,11 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             COL_PEACH
         },
         *font_small,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    let net_pill = net_pill_rect();
-    draw_round_box(hdc, net_pill, COL_SURFACE0, COL_SURFACE0, 14);
+    let net_pill = net_pill_rect(dpi);
+    draw_round_box(hdc, net_pill, COL_SURFACE0, COL_SURFACE0, scale_px(14, dpi));
     let net_text = if ready.network_ready {
         format!("✓ {}", ready.network_label)
     } else {
@@ -540,63 +721,73 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             COL_PEACH
         },
         *font_small,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
     if let Some(phone) = state.ui.just_paired_phone() {
-        let title_r = RECT {
-            left: 24,
-            top: 76,
-            right: CLIENT_W - 24,
-            bottom: 108,
-        };
+        let title_r = scale_rect(
+            RECT {
+                left: 24,
+                top: 76,
+                right: CLIENT_W - 24,
+                bottom: 108,
+            },
+            dpi,
+        );
         draw_text(
             hdc,
             &format!("Connected to {phone} — speak to test"),
             title_r,
             COL_TEXT,
             *font_bold,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let meter_bg = RECT {
-            left: 48,
-            top: 146,
-            right: CLIENT_W - 48,
-            bottom: 174,
-        };
-        draw_round_box(hdc, meter_bg, COL_MANTLE, COL_SURFACE0, 12);
+        let meter_bg = scale_rect(
+            RECT {
+                left: 48,
+                top: 146,
+                right: CLIENT_W - 48,
+                bottom: 174,
+            },
+            dpi,
+        );
+        draw_round_box(hdc, meter_bg, COL_MANTLE, COL_SURFACE0, scale_px(12, dpi));
 
         let level = state.ui.mic_level();
-        let inner_w = (meter_bg.right - meter_bg.left - 8) as f32;
+        let pad = scale_px(4, dpi);
+        let inner_w = (meter_bg.right - meter_bg.left - pad * 2) as f32;
         let fill_w = (inner_w * level.sqrt().clamp(0.0, 1.0)) as i32;
-        if fill_w > 4 {
+        if fill_w > pad {
             let meter_fill = RECT {
-                left: meter_bg.left + 4,
-                top: meter_bg.top + 4,
-                right: meter_bg.left + 4 + fill_w,
-                bottom: meter_bg.bottom - 4,
+                left: meter_bg.left + pad,
+                top: meter_bg.top + pad,
+                right: meter_bg.left + pad + fill_w,
+                bottom: meter_bg.bottom - pad,
             };
-            draw_round_box(hdc, meter_fill, COL_GREEN, COL_GREEN, 8);
+            draw_round_box(hdc, meter_fill, COL_GREEN, COL_GREEN, scale_px(8, dpi));
         }
 
-        let hint_r = RECT {
-            left: 24,
-            top: 196,
-            right: CLIENT_W - 24,
-            bottom: 224,
-        };
+        let hint_r = scale_rect(
+            RECT {
+                left: 24,
+                top: 196,
+                right: CLIENT_W - 24,
+                bottom: 224,
+            },
+            dpi,
+        );
         draw_text(
             hdc,
             "Select omamic Microphone in Discord, Meet, or OBS.",
             hint_r,
             COL_SUBTEXT0,
             *font_regular,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let btn_mic = default_mic_btn_rect();
-        draw_round_box(hdc, btn_mic, COL_SURFACE0, COL_MAUVE, 10);
+        let btn_mic = default_mic_btn_rect(dpi);
+        draw_round_box(hdc, btn_mic, COL_SURFACE0, COL_MAUVE, scale_px(10, dpi));
         let btn_label = if state.default_mic_set {
             "✓ Default mic set"
         } else {
@@ -612,33 +803,36 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
                 COL_TEXT
             },
             *font_small,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let btn_done = done_btn_rect();
-        draw_round_box(hdc, btn_done, COL_MAUVE, COL_MAUVE, 10);
+        let btn_done = done_btn_rect(dpi);
+        draw_round_box(hdc, btn_done, COL_MAUVE, COL_MAUVE, scale_px(10, dpi));
         draw_text(
             hdc,
             "Done",
             btn_done,
             COL_BASE,
             *font_bold,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     } else {
-        let title_r = RECT {
-            left: 24,
-            top: 56,
-            right: CLIENT_W - 24,
-            bottom: 82,
-        };
+        let title_r = scale_rect(
+            RECT {
+                left: 24,
+                top: 56,
+                right: CLIENT_W - 24,
+                bottom: 82,
+            },
+            dpi,
+        );
         draw_text(
             hdc,
             "Scan with omamic on your phone",
             title_r,
             COL_TEXT,
             *font_bold,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         let code = state
@@ -648,19 +842,20 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
         if let Some(code) = code {
             let width = code.width() as i32;
             let quiet = 2;
-            let card_size = 196;
-            let module_px = (card_size / (width + quiet * 2)).max(2);
+            let card_size = scale_px(196, dpi);
+            let module_px = (card_size / (width + quiet * 2)).max(1);
             let total_px = (width + quiet * 2) * module_px;
-            let ox = (CLIENT_W - total_px) / 2;
-            let oy = 90;
+            let ox = (client_w - total_px) / 2;
+            let oy = scale_px(90, dpi);
+            let margin = scale_px(6, dpi);
 
             let card = RECT {
-                left: ox - 6,
-                top: oy - 6,
-                right: ox + total_px + 6,
-                bottom: oy + total_px + 6,
+                left: ox - margin,
+                top: oy - margin,
+                right: ox + total_px + margin,
+                bottom: oy + total_px + margin,
             };
-            draw_round_box(hdc, card, COL_TEXT, COL_TEXT, 12);
+            draw_round_box(hdc, card, COL_TEXT, COL_TEXT, scale_px(12, dpi));
 
             // SAFETY: creates a brush for dark QR modules.
             let dark_brush = unsafe { CreateSolidBrush(COL_BASE) };
@@ -683,20 +878,23 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             // SAFETY: deletes `dark_brush`.
             unsafe { DeleteObject(dark_brush.cast()) };
         } else {
-            let card = RECT {
-                left: 48,
-                top: 90,
-                right: CLIENT_W - 48,
-                bottom: 286,
-            };
-            draw_round_box(hdc, card, COL_MANTLE, COL_SURFACE0, 12);
+            let card = scale_rect(
+                RECT {
+                    left: 48,
+                    top: 90,
+                    right: CLIENT_W - 48,
+                    bottom: 286,
+                },
+                dpi,
+            );
+            draw_round_box(hdc, card, COL_MANTLE, COL_SURFACE0, scale_px(12, dpi));
             draw_text(
                 hdc,
                 "QR unavailable — enter IP manually",
                 card,
                 COL_SUBTEXT0,
                 *font_regular,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
 
@@ -704,195 +902,40 @@ fn paint_window(hdc: *mut c_void, state: &WindowState) {
             .ui
             .pairing_endpoint()
             .unwrap_or_else(|| "Starting listener...".into());
-        let ep_r = RECT {
-            left: 24,
-            top: 300,
-            right: CLIENT_W - 24,
-            bottom: 322,
-        };
+        let ep_r = scale_rect(
+            RECT {
+                left: 24,
+                top: 300,
+                right: CLIENT_W - 24,
+                bottom: 322,
+            },
+            dpi,
+        );
         draw_text(
             hdc,
             &ep_text,
             ep_r,
             COL_MAUVE,
             *font_mono,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        let sub_r = RECT {
-            left: 24,
-            top: 324,
-            right: CLIENT_W - 24,
-            bottom: 346,
-        };
+        let sub_r = scale_rect(
+            RECT {
+                left: 24,
+                top: 324,
+                right: CLIENT_W - 24,
+                bottom: 346,
+            },
+            dpi,
+        );
         draw_text(
             hdc,
             "Auto-approves while this window is open",
             sub_r,
             COL_SUBTEXT0,
             *font_small,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
-
-    let _ = DT_LEFT;
-    let _ = HBRUSH::default();
-}
-
-fn set_default_omamic_mic() -> bool {
-    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications,
-        eConsole, eMultimedia,
-    };
-    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-    use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        CoUninitialize, STGM_READ,
-    };
-    use windows::core::{GUID, HRESULT, PCWSTR};
-
-    struct ComGuard(bool);
-    impl ComGuard {
-        fn init() -> Self {
-            // SAFETY: initializes COM on the calling UI thread.
-            Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
-        }
-    }
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: only the call that initialized the apartment
-                // uninitializes it.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    #[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
-    unsafe trait IPolicyConfig: windows::core::IUnknown {
-        fn get_mix_format(&self, device_id: PCWSTR, format: *mut *mut c_void) -> HRESULT;
-        fn get_device_format(
-            &self,
-            device_id: PCWSTR,
-            default: i32,
-            format: *mut *mut c_void,
-        ) -> HRESULT;
-        fn reset_device_format(&self, device_id: PCWSTR) -> HRESULT;
-        fn set_device_format(
-            &self,
-            device_id: PCWSTR,
-            ep: *const c_void,
-            mix: *const c_void,
-        ) -> HRESULT;
-        fn get_processing_period(
-            &self,
-            device_id: PCWSTR,
-            default: i32,
-            pm1: *mut i64,
-            pm2: *mut i64,
-        ) -> HRESULT;
-        fn set_processing_period(&self, device_id: PCWSTR, pm: *mut i64) -> HRESULT;
-        fn get_share_mode(&self, device_id: PCWSTR, mode: *mut c_void) -> HRESULT;
-        fn set_share_mode(&self, device_id: PCWSTR, mode: *const c_void) -> HRESULT;
-        fn get_property_value(
-            &self,
-            device_id: PCWSTR,
-            fx: i32,
-            key: *const c_void,
-            pv: *mut c_void,
-        ) -> HRESULT;
-        fn set_property_value(
-            &self,
-            device_id: PCWSTR,
-            fx: i32,
-            key: *const c_void,
-            pv: *const c_void,
-        ) -> HRESULT;
-        fn set_default_endpoint(&self, device_id: PCWSTR, role: i32) -> HRESULT;
-    }
-
-    const CLSID_POLICY_CONFIG_CLIENT: GUID =
-        GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
-
-    let _com = ComGuard::init();
-
-    // SAFETY: enumerates active capture endpoints to locate VB-CABLE.
-    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
-    else {
-        return false;
-    };
-    // SAFETY: enumerates active capture devices.
-    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) })
-    else {
-        return false;
-    };
-    // SAFETY: queries device count.
-    let Ok(count) = (unsafe { collection.GetCount() }) else {
-        return false;
-    };
-
-    let mut target_id = None;
-    for i in 0..count {
-        // SAFETY: gets capture device `i`.
-        let Ok(device) = (unsafe { collection.Item(i) }) else {
-            continue;
-        };
-        // SAFETY: opens device property store.
-        let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-            continue;
-        };
-        // SAFETY: reads friendly name property.
-        let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
-            continue;
-        };
-        // SAFETY: converts PROPVARIANT to an owned PWSTR.
-        let Ok(name_pwstr) = (unsafe { PropVariantToStringAlloc(&prop) }) else {
-            continue;
-        };
-        // SAFETY: reads the UTF-16 string, then frees the allocated copy.
-        let name = unsafe { name_pwstr.to_string() }.unwrap_or_default();
-        // SAFETY: the buffer came from PropVariantToStringAlloc, so we own it.
-        unsafe { CoTaskMemFree(Some(name_pwstr.0 as *const c_void)) };
-        // SAFETY: retrieves the endpoint id, also caller-owned.
-        let Ok(id) = (unsafe { device.GetId() }) else {
-            continue;
-        };
-        // SAFETY: reads the UTF-16 endpoint id before freeing it.
-        let id_text = unsafe { id.to_string() }.unwrap_or_default();
-        // SAFETY: the id buffer belongs to us after GetId.
-        unsafe { CoTaskMemFree(Some(id.0 as *const c_void)) };
-
-        if name.to_ascii_lowercase().contains("cable output")
-            || crate::audio::wasapi::is_cable_id(&id_text)
-        {
-            target_id = Some(
-                id_text
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect::<Vec<u16>>(),
-            );
-            break;
-        }
-    }
-
-    let Some(id) = target_id else {
-        return false;
-    };
-    // SAFETY: creates `CPolicyConfigClient` COM instance.
-    let Ok(policy): windows::core::Result<IPolicyConfig> =
-        (unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) })
-    else {
-        return false;
-    };
-    let id = PCWSTR(id.as_ptr());
-
-    // SAFETY: sets the virtual mic as default for Console role.
-    let c_ok = unsafe { policy.set_default_endpoint(id, eConsole.0).is_ok() };
-    // SAFETY: sets the virtual mic as default for Multimedia role.
-    let m_ok = unsafe { policy.set_default_endpoint(id, eMultimedia.0).is_ok() };
-    // SAFETY: sets the virtual mic as default for Communications role.
-    let k_ok = unsafe { policy.set_default_endpoint(id, eCommunications.0).is_ok() };
-    c_ok && m_ok && k_ok
 }

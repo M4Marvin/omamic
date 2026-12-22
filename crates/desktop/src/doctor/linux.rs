@@ -62,7 +62,10 @@ pub(super) fn run(opts: DoctorOptions) -> Result<ExitCode, Box<dyn std::error::E
         check_loopback_sinks(parsed_nodes.as_deref()),
         check_network_nics(),
     ];
-    checks.extend(check_udp_port_and_mdns(is_daemon_running || service_active));
+    checks.extend(check_udp_port_and_mdns(omamic_udp_ownership_confirmed(
+        is_daemon_running,
+        service_active,
+    )));
     checks.push(check_firewall());
     checks.push(check_service_and_socket(
         is_daemon_running,
@@ -603,6 +606,74 @@ fn nft() -> Check {
         ),
         None => Check::warn(label, "nftables is active but nft is missing", fix_both),
     }
+}
+
+fn parse_udp_inodes(table: &str, port: u16) -> std::collections::HashSet<u64> {
+    let suffix = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 10 || !fields[1].ends_with(&suffix) {
+                return None;
+            }
+            fields[9].parse::<u64>().ok()
+        })
+        .collect()
+}
+
+fn proc_udp_inodes(port: u16) -> std::collections::HashSet<u64> {
+    let mut inodes = std::collections::HashSet::new();
+    for path in ["/proc/net/udp", "/proc/net/udp6"] {
+        if let Ok(table) = std::fs::read_to_string(path) {
+            inodes.extend(parse_udp_inodes(&table, port));
+        }
+    }
+    inodes
+}
+
+fn pid_owns_inode(pid: u32, inode: u64) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let needle = format!("socket:[{inode}]");
+    entries.flatten().any(|entry| {
+        std::fs::read_link(entry.path())
+            .map(|target| target.to_string_lossy() == needle)
+            .unwrap_or(false)
+    })
+}
+
+fn service_mainpid_owns_udp(port: u16) -> bool {
+    let Some(out) = output(
+        "systemctl",
+        &[
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            "omamic.service",
+        ],
+    ) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(pid) = plain(&out).parse::<u32>() else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    let inodes = proc_udp_inodes(port);
+    !inodes.is_empty() && inodes.iter().any(|inode| pid_owns_inode(pid, *inode))
+}
+
+fn omamic_udp_ownership_confirmed(is_daemon_running: bool, service_active: bool) -> bool {
+    is_daemon_running || (service_active && service_mainpid_owns_udp(PORT))
 }
 
 fn expected_socket_path() -> PathBuf {
@@ -1219,6 +1290,21 @@ table inet filter {
             parse_wpctl_node_name(wpctl).as_deref(),
             Some("alsa_output.usb-DAC")
         );
+    }
+
+    #[test]
+    fn udp_inode_parser_matches_local_port_only() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+"
+            .to_owned()
+            + "   0: 00000000:B83D 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 0
+"
+            + "   1: 0100007F:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 999 1 0000000000000000 0
+";
+        let inodes = parse_udp_inodes(&table, 47165);
+        assert_eq!(inodes.len(), 1);
+        assert!(inodes.contains(&12345));
+        assert!(!inodes.contains(&999));
     }
 
     #[test]

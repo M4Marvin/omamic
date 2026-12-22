@@ -65,7 +65,10 @@ jobs:
           cmake --install build --prefix "$PWD/dist/$name"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
-          cp packaging/install.sh dist/
+          cp scripts/install.sh dist/
+          cp scripts/uninstall.sh dist/
+          cp scripts/install.ps1 dist/
+          cp scripts/uninstall.ps1 dist/
           (cd build && cpack -G "DEB;RPM" >/dev/null)
           mv build/*.deb build/*.rpm dist/
 
@@ -95,7 +98,7 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum install.sh omamic-*.tar.gz *.deb *.rpm *.apk > SHA256SUMS
+          sha256sum install.sh uninstall.sh install.ps1 uninstall.ps1 omamic-*.tar.gz *.deb *.rpm *.apk > SHA256SUMS
 
       - name: Publish Forgejo release
         env:
@@ -119,7 +122,7 @@ jobs:
               -d "$payload" "$api/releases" > rel.json
           fi
           id=$(jq -r .id rel.json)
-          for f in dist/install.sh dist/omamic-*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/SHA256SUMS; do
+          for f in dist/install.sh dist/uninstall.sh dist/install.ps1 dist/uninstall.ps1 dist/omamic-*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/SHA256SUMS; do
             name=$(basename "$f")
             asset=$(jq -r --arg n "$name" '.assets[]? | select(.name==$n) | .id' rel.json | head -1)
             [ -n "$asset" ] && curl -fsS -X DELETE -H "$auth" "$api/releases/$id/assets/$asset"
@@ -136,11 +139,13 @@ jobs:
           tag="$GITHUB_REF_NAME"
           if gh release view "$tag" -R M4Marvin/omamic >/dev/null 2>&1; then
             gh release upload "$tag" -R M4Marvin/omamic --clobber \
-              dist/install.sh dist/omamic-*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/SHA256SUMS
+              dist/install.sh dist/uninstall.sh dist/install.ps1 dist/uninstall.ps1 \
+              dist/omamic-*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/SHA256SUMS
           else
             gh release create "$tag" -R M4Marvin/omamic --title "omamic ${tag#v}" \
-              --notes-file notes.md dist/install.sh dist/omamic-*.tar.gz dist/*.deb \
-              dist/*.rpm dist/*.apk dist/SHA256SUMS
+              --notes-file notes.md dist/install.sh dist/uninstall.sh dist/install.ps1 \
+              dist/uninstall.ps1 dist/omamic-*.tar.gz dist/*.deb dist/*.rpm \
+              dist/*.apk dist/SHA256SUMS
           fi
 
   # Optional self-hosted Windows Forgejo runner release job.
@@ -239,35 +244,42 @@ jobs:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
           SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not $env:SIGNING_CERT_PFX -and -not $env:SIGNPATH_API_TOKEN) {
-            Write-Host "No Windows signing secrets configured; skipping executable signing."
+          $allowUnsigned = ($env:ALLOW_UNSIGNED_RELEASE -eq 'true')
+          if ($env:SIGNPATH_API_TOKEN) {
+            if (-not $allowUnsigned) {
+              throw 'SIGNPATH_API_TOKEN is configured, but SignPath submission is not implemented in this workflow. Configure SIGNING_CERT_PFX/SIGNING_CERT_PASSWORD, or set ALLOW_UNSIGNED_RELEASE=true to explicitly publish unsigned.'
+            }
+            Write-Host 'SIGNPATH_API_TOKEN present with ALLOW_UNSIGNED_RELEASE=true; skipping Authenticode signing.'
             exit 0
           }
-          if ($env:SIGNING_CERT_PFX) {
-            $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-            $pfxPath = Join-Path $baseTmp "omamic-signing.pfx"
-            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
-            try {
-              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
-                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-                Sort-Object FullName -Descending |
-                Select-Object -First 1 -ExpandProperty FullName
-              if (-not $signtool) {
-                throw "signtool.exe not found on runner"
-              }
-              foreach ($bin in @("target\dist\omamic.exe", "target\dist\omamicw.exe")) {
-                & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
-                if ($LASTEXITCODE -ne 0) {
-                  throw "signtool failed on $bin (exit $LASTEXITCODE)"
-                }
-              }
-            } finally {
-              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          if (-not $env:SIGNING_CERT_PFX) {
+            if ($allowUnsigned) {
+              Write-Host 'No Windows signing secrets configured; ALLOW_UNSIGNED_RELEASE=true permits unsigned publication.'
+              exit 0
             }
-          } else {
-            Write-Host "SIGNPATH_API_TOKEN configured; submit omamic.exe and omamicw.exe per docs/RELEASE_SIGNING.md."
+            throw 'Windows signing is not configured (SIGNING_CERT_PFX/SIGNING_CERT_PASSWORD). Configure signing secrets or explicitly set ALLOW_UNSIGNED_RELEASE=true.'
+          }
+          if (-not $env:SIGNING_CERT_PASSWORD) {
+            throw 'SIGNING_CERT_PASSWORD is required with SIGNING_CERT_PFX.'
+          }
+          $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $pfxPath = Join-Path $baseTmp 'omamic-signing.pfx'
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
+          try {
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found on runner' }
+            foreach ($bin in @('target\dist\omamic.exe', 'target\dist\omamicw.exe')) {
+              & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed on $bin (exit $LASTEXITCODE)" }
+            }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
       - name: Install WiX Toolset v5
@@ -282,7 +294,7 @@ jobs:
           $env:PATH = "$dotnetTools;$env:PATH"
           wix --version
 
-      - name: Build WiX MSI and Burn bundle
+      - name: Build WiX MSI
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:GITHUB_REF_NAME.Substring(1)
@@ -290,42 +302,97 @@ jobs:
             -Version $version `
             -BinDir target/dist `
             -ModelPath target/model/DeepFilterNet3_onnx.tar.gz `
-            -OutDir dist
+            -OutDir dist `
+            -MsiOnly
+          if (-not (Test-Path 'dist\omamic-x64.msi')) { throw 'Expected dist\omamic-x64.msi to exist' }
 
-      - name: Sign Windows installers (optional Authenticode / SignPath)
+      - name: Sign omamic-x64.msi (optional Authenticode / SignPath)
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
           SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not $env:SIGNING_CERT_PFX -and -not $env:SIGNPATH_API_TOKEN) {
-            Write-Host "No Windows signing secrets configured; skipping installer signing."
+          $allowUnsigned = ($env:ALLOW_UNSIGNED_RELEASE -eq 'true')
+          if ($env:SIGNPATH_API_TOKEN) {
+            if (-not $allowUnsigned) {
+              throw 'SIGNPATH_API_TOKEN is configured, but SignPath submission is not implemented in this workflow. Configure SIGNING_CERT_PFX/SIGNING_CERT_PASSWORD, or set ALLOW_UNSIGNED_RELEASE=true to explicitly publish unsigned.'
+            }
+            Write-Host 'SIGNPATH_API_TOKEN present with ALLOW_UNSIGNED_RELEASE=true; skipping MSI signing.'
             exit 0
           }
-          if ($env:SIGNING_CERT_PFX) {
-            $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-            $pfxPath = Join-Path $baseTmp "omamic-signing.pfx"
-            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
-            try {
-              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
-                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-                Sort-Object FullName -Descending |
-                Select-Object -First 1 -ExpandProperty FullName
-              if (-not $signtool) {
-                throw "signtool.exe not found on runner"
-              }
-              foreach ($installer in @("dist\omamic-x64.msi", "dist\omamic-setup-x64.exe")) {
-                & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $installer
-                if ($LASTEXITCODE -ne 0) {
-                  throw "signtool failed on $installer (exit $LASTEXITCODE)"
-                }
-              }
-            } finally {
-              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          if (-not $env:SIGNING_CERT_PFX) {
+            if ($allowUnsigned) {
+              Write-Host 'No Windows signing secrets configured; ALLOW_UNSIGNED_RELEASE=true permits unsigned publication.'
+              exit 0
             }
-          } else {
-            Write-Host "SIGNPATH_API_TOKEN configured; submit dist\omamic-x64.msi and dist\omamic-setup-x64.exe per docs/RELEASE_SIGNING.md."
+            throw 'Windows signing is not configured (SIGNING_CERT_PFX/SIGNING_CERT_PASSWORD). Configure signing secrets or explicitly set ALLOW_UNSIGNED_RELEASE=true.'
+          }
+          if (-not $env:SIGNING_CERT_PASSWORD) { throw 'SIGNING_CERT_PASSWORD is required with SIGNING_CERT_PFX.' }
+          $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $pfxPath = Join-Path $baseTmp 'omamic-signing.pfx'
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
+          try {
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found on runner' }
+            & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 'dist\omamic-x64.msi'
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on dist\omamic-x64.msi (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build Burn bundle from signed MSI
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          pwsh -NoProfile -File packaging/windows/wix/build-msi.ps1 `
+            -Version $version `
+            -OutDir dist `
+            -BundleOnly `
+            -MsiPath 'dist/omamic-x64.msi'
+          if (-not (Test-Path 'dist\omamic-setup-x64.exe')) { throw 'Expected dist\omamic-setup-x64.exe to exist' }
+
+      - name: Sign omamic-setup-x64.exe (optional Authenticode / SignPath)
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allowUnsigned = ($env:ALLOW_UNSIGNED_RELEASE -eq 'true')
+          if ($env:SIGNPATH_API_TOKEN) {
+            if (-not $allowUnsigned) {
+              throw 'SIGNPATH_API_TOKEN is configured, but SignPath submission is not implemented in this workflow. Configure SIGNING_CERT_PFX/SIGNING_CERT_PASSWORD, or set ALLOW_UNSIGNED_RELEASE=true to explicitly publish unsigned.'
+            }
+            Write-Host 'SIGNPATH_API_TOKEN present with ALLOW_UNSIGNED_RELEASE=true; skipping Burn signing.'
+            exit 0
+          }
+          if (-not $env:SIGNING_CERT_PFX) {
+            if ($allowUnsigned) {
+              Write-Host 'No Windows signing secrets configured; ALLOW_UNSIGNED_RELEASE=true permits unsigned publication.'
+              exit 0
+            }
+            throw 'Windows signing is not configured (SIGNING_CERT_PFX/SIGNING_CERT_PASSWORD). Configure signing secrets or explicitly set ALLOW_UNSIGNED_RELEASE=true.'
+          }
+          if (-not $env:SIGNING_CERT_PASSWORD) { throw 'SIGNING_CERT_PASSWORD is required with SIGNING_CERT_PFX.' }
+          $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $pfxPath = Join-Path $baseTmp 'omamic-signing.pfx'
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGNING_CERT_PFX))
+          try {
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found on runner' }
+            & $signtool sign /f $pfxPath /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 'dist\omamic-setup-x64.exe'
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on dist\omamic-setup-x64.exe (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
       - name: Package Windows portable zip

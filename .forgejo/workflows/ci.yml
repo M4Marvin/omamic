@@ -22,11 +22,11 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-features --locked
       - name: Dependency policy
-        run: cargo deny check
+        run: mise x cargo-deny@0.22.3 -- cargo deny check
       - name: License notices
         run: packaging/licenses.sh && git diff --exit-code -- licenses/
       - name: Lint Linux installer scripts (shellcheck)
-        run: shellcheck -s sh -S warning scripts/install.sh scripts/uninstall.sh
+        run: mise x shellcheck@0.12.0 -- shellcheck -s sh -S warning scripts/install.sh scripts/uninstall.sh
       - name: Smoke test Linux installer dry-run
         run: ./scripts/install.sh --dry-run --no-anim
       - name: Build omamic binary for installer smoke tests
@@ -34,29 +34,78 @@ jobs:
       - name: Local round-trip install and uninstall smoke test
         run: |
           set -euo pipefail
-          tmp_home=$(mktemp -d)
-          trap 'rm -rf "$tmp_home"' EXIT
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tmp_home="$tmp_dir/home"
+          stub_dir="$tmp_dir/stub-bin"
+          mkdir -p "$tmp_home" "$stub_dir"
+          cat > "$stub_dir/systemctl" <<'STUB'
+          #!/bin/sh
+          echo "stub-systemctl $*" >> "${OMAMIC_SYSTEMCTL_LOG:-/dev/null}"
+          exit 0
+          STUB
+          chmod +x "$stub_dir/systemctl"
 
-          HOME="$tmp_home" \
-          XDG_CONFIG_HOME="$tmp_home/.config" \
-          XDG_STATE_HOME="$tmp_home/.local/state" \
-            ./scripts/install.sh --user --local-bin "$PWD/target/debug/omamic" --no-anim --yes
+          ws_version=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')
+          pkg_name="omamic-${ws_version}-linux-x86_64"
+          pkg_dir="$tmp_dir/$pkg_name"
+          mkdir -p "$pkg_dir/bin" "$pkg_dir/systemd/user" "$pkg_dir/share/omamic" "$pkg_dir/share/licenses/omamic"
+          cp "$PWD/target/debug/omamic" "$pkg_dir/bin/omamic"
+          cat > "$pkg_dir/systemd/user/omamic.service" <<'UNIT'
+          [Unit]
+          Description=mock omamic
+          [Service]
+          ExecStart=/usr/local/bin/omamic daemon
+          UNIT
+          printf 'mock-model' > "$pkg_dir/share/omamic/DeepFilterNet3_onnx.tar.gz"
+          printf 'GPL-3.0-or-later' > "$pkg_dir/share/licenses/omamic/LICENSE"
+          tar -C "$tmp_dir" -czf "$tmp_dir/${pkg_name}.tar.gz" "$pkg_name"
+          (cd "$tmp_dir" && sha256sum "${pkg_name}.tar.gz" > SHA256SUMS)
+
+          env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+            HOME="$tmp_home" \
+            XDG_CONFIG_HOME="$tmp_home/.config" \
+            XDG_STATE_HOME="$tmp_home/.local/state" \
+            XDG_DATA_HOME="$tmp_home/.local/share" \
+            PATH="$stub_dir:$PATH" OMAMIC_SYSTEMCTL_LOG="$tmp_dir/systemctl.log" \
+            ./scripts/install.sh --user \
+              --local-tarball "$tmp_dir/${pkg_name}.tar.gz" \
+              --sha256sums "$tmp_dir/SHA256SUMS" \
+              --no-anim --yes
 
           test -x "$tmp_home/.local/bin/omamic"
+          test -f "$tmp_home/.local/share/omamic/DeepFilterNet3_onnx.tar.gz"
+          test -f "$tmp_home/.local/share/omamic/licenses/LICENSE"
           "$tmp_home/.local/bin/omamic" --version
+          mkdir -p "$tmp_home/.config/omamic"
+          printf 'paired-key' > "$tmp_home/.config/omamic/keep"
 
-          HOME="$tmp_home" \
-          XDG_CONFIG_HOME="$tmp_home/.config" \
-          XDG_STATE_HOME="$tmp_home/.local/state" \
+          env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+            HOME="$tmp_home" \
+            XDG_CONFIG_HOME="$tmp_home/.config" \
+            XDG_STATE_HOME="$tmp_home/.local/state" \
+            XDG_DATA_HOME="$tmp_home/.local/share" \
+            PATH="$stub_dir:$PATH" OMAMIC_SYSTEMCTL_LOG="$tmp_dir/systemctl.log" \
             ./scripts/uninstall.sh --user --yes
 
           test ! -e "$tmp_home/.local/bin/omamic"
           test ! -e "$tmp_home/.config/systemd/user/omamic.service"
+          test ! -e "$tmp_home/.local/share/omamic/DeepFilterNet3_onnx.tar.gz"
+          test ! -e "$tmp_home/.local/share/omamic/licenses/LICENSE"
+          test -f "$tmp_home/.config/omamic/keep"
       - name: Tampered tarball SHA-256 rejection smoke test
         run: |
           set -euo pipefail
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "$tmp_dir"' EXIT
+          stub_dir="$tmp_dir/stub-bin"
+          mkdir -p "$stub_dir"
+          cat > "$stub_dir/systemctl" <<'STUB'
+          #!/bin/sh
+          echo "stub-systemctl $*" >> "${OMAMIC_SYSTEMCTL_LOG:-/dev/null}"
+          exit 0
+          STUB
+          chmod +x "$stub_dir/systemctl"
 
           ws_version=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')
           tmp_home="$tmp_dir/home"
@@ -79,9 +128,12 @@ jobs:
           PY
 
           set +e
-          HOME="$tmp_home" \
-          XDG_CONFIG_HOME="$tmp_home/.config" \
-          XDG_STATE_HOME="$tmp_home/.local/state" \
+          env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+            HOME="$tmp_home" \
+            XDG_CONFIG_HOME="$tmp_home/.config" \
+            XDG_STATE_HOME="$tmp_home/.local/state" \
+            XDG_DATA_HOME="$tmp_home/.local/share" \
+            PATH="$stub_dir:$PATH" OMAMIC_SYSTEMCTL_LOG="$tmp_dir/systemctl.log" \
             ./scripts/install.sh --user \
               --local-tarball "$tmp_dir/${pkg_name}.tar.gz" \
               --sha256sums "$tmp_dir/SHA256SUMS" \
@@ -169,10 +221,16 @@ jobs:
             -Version $wsVersion `
             -BinDir target/release `
             -OutDir dist `
-            -AllowMissingModel
+            -AllowMissingModel `
+            -MsiOnly
           if (-not (Test-Path "dist\omamic-x64.msi")) {
             throw "Expected dist\omamic-x64.msi to exist"
           }
+          pwsh -NoProfile -File packaging/windows/wix/build-msi.ps1 `
+            -Version $wsVersion `
+            -OutDir dist `
+            -BundleOnly `
+            -MsiPath "dist\omamic-x64.msi"
           if (-not (Test-Path "dist\omamic-setup-x64.exe")) {
             throw "Expected dist\omamic-setup-x64.exe to exist"
           }

@@ -2,16 +2,37 @@
 
 Authenticode signing is required for production Windows releases so users do not encounter Windows Defender SmartScreen "Unknown Publisher" warnings or unsigned binary blocks in enterprise environments.
 
-## What Must Be Signed
+## Signing Order
 
-Sign binaries **before** wrapping them into the MSI, sign the MSI **before** wrapping it into the Burn bundle, and sign the Burn engine + final bundle:
+Sign binaries **before** wrapping them into the MSI, sign the MSI **before** wrapping it into the Burn bundle, and sign the Burn bundle last:
 
-1. `omamic.exe`
-2. `omamicw.exe`
-3. `omamic-x64.msi`
-4. `omamic-setup-x64.exe` (both the detached Burn engine via `wix burn detach`/`reattach` and the final executable)
+1. Build and sign `omamic.exe` + `omamicw.exe`
+2. Build `omamic-x64.msi` (`build-msi.ps1 -MsiOnly`) and run `wix msi validate`
+3. Sign `omamic-x64.msi`
+4. Build `omamic-setup-x64.exe` from the signed MSI (`build-msi.ps1 -BundleOnly -MsiPath dist/omamic-x64.msi`)
+5. Sign `omamic-setup-x64.exe`
 
-Always timestamp signatures with an RFC 3161 server (for example `http://timestamp.digicert.com` or `http://timestamp.acs.microsoft.com`) so signatures remain valid after the signing certificate expires.
+`.forgejo/workflows/release.yml` implements this exact order in its Windows release job. The embedded MSI in the Burn bundle is therefore signed before Burn packaging.
+
+Always timestamp signatures with an RFC 3161 server (for example `http://timestamp.digicert.com`) so signatures remain valid after the signing certificate expires.
+
+## Supported CI Signing Configuration (`SIGNING_CERT_PFX` + `SIGNING_CERT_PASSWORD`)
+
+The release workflow currently implements PFX-based signing with Windows SDK `signtool.exe`:
+
+- `SIGNING_CERT_PFX`: base64-encoded `.pfx`/`.p12` Authenticode code-signing certificate (including private key)
+- `SIGNING_CERT_PASSWORD`: password for that PFX file
+
+No other signing environment variables are consumed by `.forgejo/workflows/release.yml`.
+
+### Fail-Closed Behavior
+
+- If neither `SIGNING_CERT_PFX` nor `SIGNPATH_API_TOKEN` is configured, the Windows release job **fails** unless the repository variable `ALLOW_UNSIGNED_RELEASE=true` is explicitly set.
+- If `SIGNPATH_API_TOKEN` is configured, the Windows release job **fails** with a clear error because SignPath submission is not implemented in this workflow, unless `ALLOW_UNSIGNED_RELEASE=true` is explicitly set.
+- Setting `ALLOW_UNSIGNED_RELEASE=true` makes unsigned publication an explicit opt-out; it must not be used for production releases.
+- A configured `SIGNING_CERT_PFX` without `SIGNING_CERT_PASSWORD` fails.
+
+Tagged production releases should configure `SIGNING_CERT_PFX` and `SIGNING_CERT_PASSWORD` (and leave `ALLOW_UNSIGNED_RELEASE` unset).
 
 ## SmartScreen Reputation Notes
 
@@ -19,52 +40,9 @@ Always timestamp signatures with an RFC 3161 server (for example `http://timesta
 - **EV certificates / cloud HSM signing** provide higher initial trust and protect private keys in FIPS 140-2 Level 3 HSMs (keys never touch CI runners or developer laptops).
 - **Consistent Publisher / Subject**: keep the certificate subject name stable across releases so reputation carries forward across upgrades alongside the locked WiX `UpgradeCode` GUIDs.
 
-## Option 1: SignPath Foundation (Free for Open Source)
+## Future Managed Signing Options (Not Implemented in Workflow Yet)
 
-[SignPath Foundation](https://signpath.org/) provides free HSM-backed Authenticode signing for qualifying open-source projects with transparent release builds.
-
-1. Apply for an OSS project account at `signpath.org` referencing `https://git.m4marvin.com/M4Marvin/omamic` and its `GPL-3.0-or-later` license.
-2. Configure a signing policy in SignPath tied to Forgejo Actions (`.forgejo/workflows/release.yml`) workflow artifacts (approver review required before release promotion).
-3. Add the Forgejo repository secrets:
-   - `SIGNPATH_API_TOKEN`
-   - `SIGNPATH_ORGANIZATION_ID`
-   - `SIGNPATH_PROJECT_SLUG`
-   - `SIGNPATH_SIGNING_POLICY_SLUG`
-4. Submit `omamic.exe`, `omamicw.exe`, `omamic-x64.msi`, and `omamic-setup-x64.exe` from `.forgejo/workflows/release.yml` (via the SignPath API or `SIGNING_CERT_PFX` + `signtool.exe`).
-
-## Option 2: Azure Artifact Signing (Trusted Signing)
-
-[Azure Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/) is Microsoft's managed HSM signing service with fast SmartScreen reputation integration and low monthly cost.
-
-1. Create an Artifact Signing account and validate your identity/organization profile.
-2. Create a Certificate Profile (`Public Trust`).
-3. Configure Forgejo Actions repository secrets for Azure Artifact Signing (or OIDC federation where supported):
-   - `AZURE_CLIENT_ID`
-   - `AZURE_TENANT_ID`
-   - `AZURE_SUBSCRIPTION_ID`
-   - `AZURE_ARTIFACT_SIGNING_ENDPOINT`
-   - `AZURE_ARTIFACT_SIGNING_ACCOUNT`
-   - `AZURE_ARTIFACT_SIGNING_PROFILE`
-4. Sign inside `.forgejo/workflows/release.yml` with `signtool.exe sign /dlib Azure.CodeSigning.Dlib.dll /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256`.
-
-## Forgejo Actions Secret Hooks
-
-Release workflows in `.forgejo/workflows/release.yml` pass signing secrets through `env:` so PR/unsigned builds skip signing cleanly while tagged production releases sign automatically when configured:
-
-```yaml
-- name: Sign Windows binaries (if configured)
-  env:
-    SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-    SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
-    SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
-  run: |
-    if (-not $env:SIGNING_CERT_PFX -and -not $env:SIGNPATH_API_TOKEN) {
-      Write-Host "No Windows signing secrets configured; skipping signing."
-      exit 0
-    }
-    Write-Host "Dispatching Authenticode signing for omamic artifacts..."
-    # Call signtool.exe, SignPath API, or Azure Artifact Signing step here.
-```
+The workflow does not yet submit artifacts to SignPath Foundation or Azure Artifact Signing / Trusted Signing. If those services are added later, update this document and `.forgejo/workflows/release.yml` together; do not configure `SIGNPATH_API_TOKEN` expecting it to sign today.
 
 ## Verification Command (Windows)
 

@@ -1,6 +1,6 @@
 # Phase 7 Pre-Merge Verification Report — Desktop Hardening Stack (`PR #2`–`#8`)
 
-- **Date:** 2026-12-20 (+05:30)
+- **Date:** 2026-12-20 (+05:30); fresh native Windows rerun documented 2026-12-22 (+05:30)
 - **Host:** Arch/Omarchy Linux (`beast`, `x86_64`)
 - **Physical Android Device:** `A059P` (`adb-00170153J004012-Kc5YYG._adb-tls-connect._tcp`, unlocked, `audio.omamic` `0.7.0` / `versionCode=7`)
 - **Stack Base (`main` / `forgejo/main` / `forgejo/dev` / local `main`):** `9b72289` (`docs(readme): rewrite README for everyday non-technical users`)
@@ -47,7 +47,7 @@ Merge strictly in bottom-up dependency order (`#2` → `#8`). All 7 branches wer
 
 - **Backup refs:** Pre-reconcile remote tips for all 7 branches were saved under `refs/backup/forgejo-pre-reconcile/*` (including remote `feat/ci-and-verification` tip `9daf3e9`).
 - **Linear local stack:** `9b72289` → `#2 af03ab8` → `#3 a5b9083` → `#4 864baaf` → `#5 48ece05` → `#6 7f4960c` → `#7 bf92937` → `#8 9aea748` → this report commit. Every intermediate branch is a strict ancestor of the next; no PR points at an orphaned commit.
-- **Diff audit (code audit at `9aea748`, `git diff --stat forgejo/feat/ci-and-verification..9aea748`):** `13 files changed, 430 insertions(+), 139 deletions(-)` across `.forgejo/workflows/{ci,release}.yml`, `wasapi/{capture,mod}.rs`, `identity.rs`, `server.rs`, `ui_state.rs`, WiX files, PowerShell installers, and docs. Removed lines are superseded direct-parameter references, PSScriptAnalyzer fixes, `CmdletBinding`/`ShouldProcess` wrappers, renames, and the old Windows lock flow; **no lost fixes found**. Report/log edits update the same two docs paths only; no frozen `android/` or `omamic/3` wire files changed.
+- **Diff audit (13 files):** Remote `forgejo/feat/ci-and-verification` (`9daf3e9`) vs local stack audited in full: `13 files changed, 427 insertions(+), 139 deletions(-)` at `c324895` (`430/139` at `9aea748`, `482/163` at final `HEAD`, reverse `139/427` at `c324895`) across `.forgejo/workflows/{ci,release}.yml`, `wasapi/{capture,mod}.rs`, `identity.rs`, `server.rs`, `ui_state.rs`, WiX files, PowerShell installers, and docs. Removed lines are superseded direct-parameter references, PSScriptAnalyzer fixes, `CmdletBinding`/`ShouldProcess` wrappers, renames, and the old Windows lock flow; **no lost fixes found**. Report/log edits update the same two docs paths only; no frozen `android/` or `omamic/3` wire files changed.
 - **Push discipline:** Dry-run first, then `git push --force-with-lease forgejo` for all 7 stack refs; local backup refs retained.
 
 ---
@@ -101,18 +101,18 @@ Installed `rust-std-x86_64-pc-windows-msvc` and `cargo-xwin@0.25.0` via `mise`. 
 
 ### 3.7 Native Windows Full Test Suite & Root-Cause Fix
 
-Ran on a fresh ephemeral Windows 11 overlay via `winvm` (`C:\work\omamic`), full parallel `cargo test --workspace --all-features --locked --no-fail-fast` twice after syncing the reworked stack:
+Fresh rerun on 2026-12-22 on a clean `/dev/shm` ephemeral Windows 11 overlay via `winvm` (`C:\work\omamic` synced from local `HEAD` with `9aea748`; `server.rs` marker confirmed), full parallel `cargo test --workspace --all-features --locked --no-fail-fast` twice:
 
 | Run | Exit | Elapsed | `omamic` | Other suites | Total |
 | --- | :---: | ---: | --- | --- | --- |
-| 1 | `0` | `49.09 s` | `184 passed; 0 failed; 2 ignored` (`3.09 s`) | `core 56`, `secure_peers 15`, `phone 35`, `state 80`, `model_sim 61` | **`431 passed; 0 failed; 2 ignored`** |
-| 2 | `0` | `40.00 s` | `184 passed; 0 failed; 2 ignored` (`3.10 s`) | `core 56`, `secure_peers 15`, `phone 35`, `state 80`, `model_sim 61` | **`431 passed; 0 failed; 2 ignored`** |
+| 1 | `0` | `257.91 s` (incl. build) | `184 passed; 0 failed; 2 ignored` (`3.10 s`) | `core 56`, `secure_peers 15`, `phone 35`, `state 80`, `model_sim 61` | **`431 passed; 0 failed; 2 ignored`** |
+| 2 | `0` | `42.36 s` | `184 passed; 0 failed; 2 ignored` (`3.09 s`) | `core 56`, `secure_peers 15`, `phone 35`, `state 80`, `model_sim 61` | **`431 passed; 0 failed; 2 ignored`** |
 
 - Both runs include `server_start_v3_pair_acquire_stream_and_graceful_shutdown ... ok` and `server_start_v3_two_phones_concurrent_control_and_takeover ... ok` inside the full parallel run.
-- Targeted reruns: `server_start_v3_two_phones_concurrent_control_and_takeover` passed `5/5` (`0.34 s`, `0.32 s`, `0.36 s`, `0.36 s`, `0.34 s`); `server_start_v3_pair_acquire_stream_and_graceful_shutdown` passed (`0.32 s`).
+- Targeted stress reruns on the same overlay: `server_start_v3_two_phones_concurrent_control_and_takeover` passed `5/5` (`0.37 s`, `0.37 s`, `0.35 s`, `0.35 s`, `0.34 s`); all seven step exits were `0`.
 - **Root cause fixed (`9aea748`):** Parallel test servers collide on the per-user Windows control pipe (`\.\pipe\omamic-<SID>`, `Access is denied`). When `devices::serve` exits, it drops the only `watch::Sender` clones; the `select!` branches on `stop_ipc_rx.changed()` / `reload_ipc_rx.changed()` then return immediately forever, spinning CPU and starving QUIC `endpoint.accept()` until the client hits the transport idle timeout (`connect: TimedOut`). Keeping `_stop_ipc_keep` / `_reload_ipc_keep` sender clones alive in `listen()` lets the server continue serving QUIC after an IPC listener error. No wire or production IPC protocol change.
 - **Post-fix gates:** Linux `cargo fmt --check` exit `0`; `cargo test --workspace --all-features --locked --no-fail-fast` `482 passed; 0 failed; 14 ignored`; `cargo-xwin clippy --target x86_64-pc-windows-msvc --workspace --all-targets --locked -- -D warnings` exit `0`.
-- **Artifacts:** `/tmp/omamic-win-artifacts/pass-b/full-test-fixed-1.out`, `full-test-fixed-2.out`.
+- **Artifacts:** `/tmp/omamic-win-artifacts/pass-b/full-test-1.log`, `full-test-2.log`, `stress-1.log`–`stress-5.log`.
 - **VM teardown:** `~/vms/win-builder/winvm down` exit `0`; `/dev/shm/win-builder-ephemeral` absent; no `win-builder` container running.
 
 ---

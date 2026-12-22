@@ -17,7 +17,15 @@ C_RESET=""; C_BOLD=""; C_EMERALD_BRIGHT=""; C_BONE=""; C_STEEL=""; C_RED=""
 cleanup() {
   if [ "$COLOR_ENABLED" -eq 1 ]; then printf '\033[0m'; COLOR_ENABLED=0; fi
 }
-trap cleanup EXIT INT TERM
+on_int() { cleanup; printf '
+[omamic] Interrupted.
+' >&2; exit 130; }
+on_term() { cleanup; printf '
+[omamic] Terminated.
+' >&2; exit 143; }
+trap cleanup EXIT
+trap on_int INT
+trap on_term TERM
 
 usage() {
   cat <<'EOF'
@@ -120,18 +128,17 @@ parse_args() {
 run_system_uninstall() {
   _priv='
 set -eu
-sb="$1"; su="$2"; do_fw="$3"; qp="$4"; mp="$5"
+sb="$1"; su="$2"; dd="$3"; do_fw="$4"; qp="$5"; mp="$6"
 rm -f "$sb" "$su"
+rm -f "$dd/DeepFilterNet3_onnx.tar.gz"
+rm -rf "$dd/licenses"
+rmdir "$dd" 2>/dev/null || true
+rmdir "$(dirname "$dd")" 2>/dev/null || true
 [ "$do_fw" -eq 1 ] || exit 0
 if command -v ufw >/dev/null 2>&1; then
-  ufw_out=$(ufw status 2>/dev/null || true)
-  if printf "%s\n" "$ufw_out" | grep -qi "^Status: active"; then
-    for port in "$qp" "$mp"; do
-      if printf "%s\n" "$ufw_out" | grep -qE "(^|[[:space:]])${port}/udp([[:space:]]|$)"; then
-        ufw delete allow "${port}/udp" >/dev/null 2>&1 || true
-      fi
-    done
-  fi
+  ufw status numbered 2>/dev/null | grep -E "#[[:space:]]+omamic([[:space:]]|$)" | sed -n "s/^\[[[:space:]]*\([0-9][0-9]*\)\].*/\1/p" | sort -rn | while read -r _n; do
+    [ -n "$_n" ] && ufw --force delete "$_n" >/dev/null 2>&1 || true
+  done
 fi
 if command -v firewall-cmd >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 &&
    systemctl is-active --quiet firewalld 2>/dev/null; then
@@ -146,14 +153,14 @@ if command -v firewall-cmd >/dev/null 2>&1 && command -v systemctl >/dev/null 2>
 fi
 '
   if [ "$(id -u)" -eq 0 ]; then
-    sh -eu -c "$_priv" _ "$1" "$2" "$DO_FIREWALL" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT"
+    sh -eu -c "$_priv" _ "$1" "$2" "$3" "$DO_FIREWALL" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT"
   else
-    log_info "Privileged removal (single sudo): $1, $2"
+    log_info "Privileged removal (single sudo): $1, $2, $3"
     sudo -v; USED_SUDO=1
-    sudo sh -eu -c "$_priv" _ "$1" "$2" "$DO_FIREWALL" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT"
+    sudo sh -eu -c "$_priv" _ "$1" "$2" "$3" "$DO_FIREWALL" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT"
     sudo -k 2>/dev/null || true
   fi
-  log_ok "Removed system binary and systemd unit"
+  log_ok "Removed system binary, unit, model/licenses, and omamic-owned firewall rules"
 }
 
 main() {
@@ -162,6 +169,8 @@ main() {
   user_unit="${HOME}/.config/systemd/user/${SERVICE_NAME}"
   sys_bin="/usr/local/bin/omamic"
   sys_unit="/usr/local/lib/systemd/user/${SERVICE_NAME}"
+  user_data="${XDG_DATA_HOME:-${HOME}/.local/share}/omamic"
+  sys_data="/usr/local/share/omamic"
   config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/omamic"
   state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/omamic"
   remove_user=0; remove_system=0
@@ -169,8 +178,8 @@ main() {
     user) remove_user=1 ;;
     system) remove_system=1 ;;
     auto)
-      if [ -e "$user_bin" ] || [ -L "$user_bin" ] || [ -e "$user_unit" ] || [ -L "$user_unit" ]; then remove_user=1; fi
-      if [ -e "$sys_bin" ] || [ -L "$sys_bin" ] || [ -e "$sys_unit" ] || [ -L "$sys_unit" ]; then remove_system=1; fi
+      if [ -e "$user_bin" ] || [ -L "$user_bin" ] || [ -e "$user_unit" ] || [ -L "$user_unit" ] || [ -e "$user_data" ]; then remove_user=1; fi
+      if [ -e "$sys_bin" ] || [ -L "$sys_bin" ] || [ -e "$sys_unit" ] || [ -L "$sys_unit" ] || [ -e "$sys_data" ]; then remove_system=1; fi
       ;;
   esac
   if [ "$QUIET" -eq 0 ]; then
@@ -191,16 +200,22 @@ main() {
     ur=0
     if remove_file_if_present "$user_bin"; then ur=1; fi
     if remove_file_if_present "$user_unit"; then ur=1; fi
-    if [ "$ur" -eq 0 ]; then log_info "No user-mode files found under ~/.local/bin or ~/.config/systemd/user"; fi
+    if remove_file_if_present "$user_data/DeepFilterNet3_onnx.tar.gz"; then ur=1; fi
+    if [ -d "$user_data/licenses" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then log_info "Would remove $user_data/licenses"; else rm -rf "$user_data/licenses"; log_ok "Removed $user_data/licenses"; fi
+      ur=1
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then rmdir "$user_data" 2>/dev/null || true; fi
+    if [ "$ur" -eq 0 ]; then log_info "No user-mode files found under ~/.local/bin, ~/.config/systemd/user, or ~/.local/share/omamic"; fi
   fi
   if [ "$remove_system" -eq 1 ]; then
-    if [ ! -e "$sys_bin" ] && [ ! -L "$sys_bin" ] && [ ! -e "$sys_unit" ] && [ ! -L "$sys_unit" ]; then
-      log_info "No system-mode files found at ${sys_bin} or ${sys_unit}"
+    if [ ! -e "$sys_bin" ] && [ ! -L "$sys_bin" ] && [ ! -e "$sys_unit" ] && [ ! -L "$sys_unit" ] && [ ! -e "$sys_data" ]; then
+      log_info "No system-mode files found at ${sys_bin}, ${sys_unit}, or ${sys_data}"
     elif [ "$DRY_RUN" -eq 1 ]; then
-      log_info "Would remove ${sys_bin} and ${sys_unit} (single sudo)"
-      if [ "$DO_FIREWALL" -eq 1 ]; then log_info "Would remove omamic UDP ${FIREWALL_QUIC_PORT} & ${FIREWALL_MDNS_PORT} firewall rules if present"; fi
+      log_info "Would remove ${sys_bin}, ${sys_unit}, and ${sys_data} payload (single sudo)"
+      if [ "$DO_FIREWALL" -eq 1 ]; then log_info "Would remove only omamic-owned UFW rules (comment 'omamic') / firewalld UDP ${FIREWALL_QUIC_PORT} & ${FIREWALL_MDNS_PORT}"; fi
     else
-      run_system_uninstall "$sys_bin" "$sys_unit"
+      run_system_uninstall "$sys_bin" "$sys_unit" "$sys_data"
     fi
   fi
   if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ] && has_user_bus; then
@@ -209,10 +224,14 @@ main() {
   fi
   if [ "$PURGE" -eq 1 ]; then
     confirmed=1
-    if [ -t 0 ] && [ "$YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-      printf 'Delete %s and %s (including paired keys)? [y/N] ' "$config_dir" "$state_dir"
-      reply=""; read -r reply || true
-      case "$reply" in y|Y|yes|YES) confirmed=1 ;; *) confirmed=0 ;; esac
+    if [ "$YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+      if [ -t 0 ]; then
+        printf 'Delete %s and %s (including paired keys)? [y/N] ' "$config_dir" "$state_dir"
+        reply=""; read -r reply || true
+        case "$reply" in y|Y|yes|YES) confirmed=1 ;; *) confirmed=0 ;; esac
+      else
+        die "Pass --yes with --purge in non-interactive mode"
+      fi
     fi
     if [ "$confirmed" -eq 1 ]; then
       if [ "$DRY_RUN" -eq 1 ]; then

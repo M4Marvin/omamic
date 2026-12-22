@@ -89,6 +89,8 @@ $script:FirewallRuleAudio = 'omamic Wireless Audio (UDP 47165)'
 $script:FirewallRuleMdns = 'omamic Local Discovery (mDNS UDP 5353)'
 $script:VbCablePageUrl = 'https://vb-audio.com/Cable/'
 $script:VbCableDefaultZipUrl = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
+$script:VbCablePackSha256 = 'bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90'
+$script:VbCableSignerSubjectMarkers = @('BUREL VINCENT', 'Entrepreneur individuel')
 $script:VbCableSetupTimeoutMs = 90000
 $script:Esc = [char]27
 
@@ -748,6 +750,43 @@ function Test-Sha256FromSumsFile {
     return $actualHash
 }
 
+function Get-VerifiedMsiPayload {
+    param([Parameter(Mandatory = $true)][string]$WorkDir)
+    $msiPath = ''
+    $sumsPath = ''
+    $expectedAssetName = $script:MsiFileName
+    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.LocalMsi)) {
+        $msiPath = (Resolve-Path -LiteralPath $script:Cfg.LocalMsi).Path
+        $expectedAssetName = Split-Path -Path $msiPath -Leaf
+        if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Sha256Sums)) {
+            $sumsPath = (Resolve-Path -LiteralPath $script:Cfg.Sha256Sums).Path
+        } else {
+            $adjacentSums = Join-Path (Split-Path -Parent $msiPath) 'SHA256SUMS'
+            if (Test-Path -LiteralPath $adjacentSums) {
+                $sumsPath = $adjacentSums
+            } else {
+                throw 'Passing -LocalMsi requires -Sha256Sums (or an adjacent SHA256SUMS file) for strict SHA-256 verification.'
+            }
+        }
+        Write-StatusLine -Kind 'info' -Message "Using local MSI: $msiPath"
+    } else {
+        $tag = Resolve-ReleaseTag -RequestedVersion $script:Cfg.Version
+        $baseUrl = "https://github.com/$($script:GitHubRepo)/releases/download/$tag"
+        $msiPath = Join-Path $WorkDir $script:MsiFileName
+        $sumsPath = Join-Path $WorkDir 'SHA256SUMS'
+        Write-StatusLine -Kind 'info' -Message "Downloading omamic $tag from GitHub Releases..."
+        Invoke-WebRequest -Uri "$baseUrl/$($script:MsiFileName)" -OutFile $msiPath -UseBasicParsing -TimeoutSec 120
+        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsPath -UseBasicParsing -TimeoutSec 30
+    }
+    $verifiedHash = Test-Sha256FromSumsFile -FilePath $msiPath -SumsPath $sumsPath -ExpectedFileName $expectedAssetName
+    Write-StatusLine -Kind 'ok' -Message "SHA-256 verified ($($verifiedHash.Substring(0, 12))...)"
+    return @{
+        MsiPath   = $msiPath
+        SumsPath  = $sumsPath
+        Hash      = $verifiedHash
+    }
+}
+
 function Test-VBCableInstalled {
     $services = @(
         'HKLM:\SYSTEM\CurrentControlSet\Services\VBAudioVACMME',
@@ -845,6 +884,31 @@ function Test-ZipArchiveIntegrity {
     return $true
 }
 
+function Confirm-VbCableTrusted {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$SetupExe
+    )
+    $actualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $script:VbCablePackSha256) {
+        throw "Downloaded VB-CABLE archive SHA-256 mismatch (got $actualHash, expected $($script:VbCablePackSha256)); refusing to extract or execute. Download manually from $($script:VbCablePageUrl)"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $SetupExe
+    if ($signature.Status -ne 'Valid') {
+        throw "VBCABLE_Setup_x64.exe Authenticode status is '$($signature.Status)' (expected Valid); refusing to execute. Download manually from $($script:VbCablePageUrl)"
+    }
+    $subject = ''
+    if ($null -ne $signature.SignerCertificate) {
+        $subject = [string]$signature.SignerCertificate.Subject
+    }
+    foreach ($marker in $script:VbCableSignerSubjectMarkers) {
+        if ($subject.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            throw "VBCABLE_Setup_x64.exe signer '$subject' is not VB-Audio (expected BUREL VINCENT Entrepreneur individuel); refusing to execute. Download manually from $($script:VbCablePageUrl)"
+        }
+    }
+    Write-StatusLine -Kind 'ok' -Message "Verified VB-CABLE archive SHA-256 and Authenticode signer ($subject)"
+}
+
 function Find-VbCableSetupExe {
     param([string]$ExtractDir)
     $direct = Join-Path $ExtractDir 'VBCABLE_Setup_x64.exe'
@@ -932,10 +996,13 @@ function Install-VbCableSmart {
         return
     }
 
+    $downloadedHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($downloadedHash -ne $script:VbCablePackSha256) {
+        throw "VB-CABLE archive SHA-256 mismatch (got $downloadedHash, expected $($script:VbCablePackSha256)); refusing to extract or execute. Download manually from $($script:VbCablePageUrl)"
+    }
+
     if (-not (Test-ZipArchiveIntegrity -ZipPath $zipPath)) {
-        Write-StatusLine -Kind 'warn' -Message 'Downloaded VB-CABLE archive failed integrity verification'
-        Show-VbCableManualGuidance
-        return
+        throw "Downloaded VB-CABLE archive failed integrity verification; refusing to extract or execute. Download manually from $($script:VbCablePageUrl)"
     }
 
     $extractDir = Join-Path $WorkDir 'vbcable'
@@ -954,6 +1021,8 @@ function Install-VbCableSmart {
         Show-VbCableManualGuidance
         return
     }
+
+    Confirm-VbCableTrusted -ZipPath $zipPath -SetupExe $setupExe
 
     $setupExit = $null
     $timedOut = $false
@@ -1195,6 +1264,11 @@ try {
     }
 
     if (-not (Test-IsAdministrator)) {
+        # Download and SHA-256 verify the MSI in the unelevated parent BEFORE UAC.
+        $script:TempDir = New-SecureTempDirectory -Prefix 'omamic-msi-prefetch'
+        $prefetched = Get-VerifiedMsiPayload -WorkDir $script:TempDir
+        $script:Cfg.LocalMsi = $prefetched.MsiPath
+        $script:Cfg.Sha256Sums = $prefetched.SumsPath
         $script:ExitCode = Invoke-SelfElevation -ActionLabel 'install omamic and set up VB-CABLE'
         exit $script:ExitCode
     }
@@ -1202,39 +1276,10 @@ try {
     $script:TempDir = New-SecureTempDirectory -Prefix 'omamic-install'
     $installLog = Join-Path $script:TempDir 'omamic-msi-install.log'
 
-    # Step 1: Fetch & strictly verify omamic-x64.msi BEFORE running msiexec
+    # Step 1: Re-verify the MSI (or prefetched local copy) BEFORE running msiexec
     Invoke-BridgePulse -PhaseText 'Step 1/4: Fetching & verifying omamic-x64.msi' -MicState 'IDLE' -SpkState 'IDLE' -StartFrame 0
-
-    $msiPath = ''
-    $sumsPath = ''
-    $expectedAssetName = $script:MsiFileName
-
-    if (-not [string]::IsNullOrWhiteSpace($script:Cfg.LocalMsi)) {
-        $msiPath = (Resolve-Path -LiteralPath $script:Cfg.LocalMsi).Path
-        $expectedAssetName = Split-Path -Path $msiPath -Leaf
-        if (-not [string]::IsNullOrWhiteSpace($script:Cfg.Sha256Sums)) {
-            $sumsPath = (Resolve-Path -LiteralPath $script:Cfg.Sha256Sums).Path
-        } else {
-            $adjacentSums = Join-Path (Split-Path -Parent $msiPath) 'SHA256SUMS'
-            if (Test-Path -LiteralPath $adjacentSums) {
-                $sumsPath = $adjacentSums
-            } else {
-                throw 'Passing -LocalMsi requires -Sha256Sums (or an adjacent SHA256SUMS file) for strict SHA-256 verification.'
-            }
-        }
-        Write-StatusLine -Kind 'info' -Message "Using local MSI: $msiPath"
-    } else {
-        $tag = Resolve-ReleaseTag -RequestedVersion $script:Cfg.Version
-        $baseUrl = "https://github.com/$($script:GitHubRepo)/releases/download/$tag"
-        $msiPath = Join-Path $script:TempDir $script:MsiFileName
-        $sumsPath = Join-Path $script:TempDir 'SHA256SUMS'
-        Write-StatusLine -Kind 'info' -Message "Downloading omamic $tag from GitHub Releases..."
-        Invoke-WebRequest -Uri "$baseUrl/$($script:MsiFileName)" -OutFile $msiPath -UseBasicParsing -TimeoutSec 120
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsPath -UseBasicParsing -TimeoutSec 30
-    }
-
-    $verifiedHash = Test-Sha256FromSumsFile -FilePath $msiPath -SumsPath $sumsPath -ExpectedFileName $expectedAssetName
-    Write-StatusLine -Kind 'ok' -Message "SHA-256 verified ($($verifiedHash.Substring(0, 12))...)"
+    $payload = Get-VerifiedMsiPayload -WorkDir $script:TempDir
+    $msiPath = $payload.MsiPath
 
     # Step 2: Install omamic-x64.msi silently (inherits single elevated token)
     Invoke-BridgePulse -PhaseText 'Step 2/4: Installing omamic-x64.msi' -MicState 'ACTIVE' -SpkState 'IDLE' -StartFrame 1

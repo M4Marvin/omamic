@@ -70,6 +70,8 @@ try {
 $script:FirewallRuleAudio = 'omamic Wireless Audio (UDP 47165)'
 $script:FirewallRuleMdns = 'omamic Local Discovery (mDNS UDP 5353)'
 $script:VbCablePageUrl = 'https://vb-audio.com/Cable/'
+$script:VbCableSignerSubjectMarkers = @('BUREL VINCENT', 'Entrepreneur individuel')
+$script:VbCableUninstallTimeoutMs = 90000
 $script:Esc = [char]27
 
 $script:ColorMode = 'plain'
@@ -77,6 +79,7 @@ $script:UseUnicode = $false
 $script:TempDir = ''
 $script:ElevationScriptDir = ''
 $script:RebootRequired = $false
+$script:RebootReasons = New-Object System.Collections.Generic.List[string]
 $script:ExitCode = 0
 
 function Initialize-UiMode {
@@ -527,6 +530,36 @@ function Get-UserDataDirectoryList {
     return @($roamingDir, $localDir) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 }
 
+function Add-RebootReason {
+    param([Parameter(Mandatory = $true)][string]$Reason)
+    if (-not $script:RebootReasons.Contains($Reason)) {
+        $script:RebootReasons.Add($Reason) | Out-Null
+    }
+    $script:RebootRequired = $true
+}
+
+function Test-VbCableUninstallerTrusted {
+    param([Parameter(Mandatory = $true)][string]$ExePath)
+    $resolved = (Resolve-Path -LiteralPath $ExePath).Path
+    if ([IO.Path]::GetExtension($resolved) -ne '.exe') {
+        throw "VB-CABLE uninstaller is not an executable file: $resolved"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $resolved
+    if ($signature.Status -ne 'Valid') {
+        throw "VB-CABLE uninstaller Authenticode status is '$($signature.Status)' (expected Valid): $resolved"
+    }
+    $subject = ''
+    if ($null -ne $signature.SignerCertificate) {
+        $subject = [string]$signature.SignerCertificate.Subject
+    }
+    foreach ($marker in $script:VbCableSignerSubjectMarkers) {
+        if ($subject.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            throw "VB-CABLE uninstaller signer '$subject' is not VB-Audio (expected BUREL VINCENT Entrepreneur individuel): $resolved"
+        }
+    }
+    return $resolved
+}
+
 function Uninstall-VbCableIfRequested {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
@@ -585,16 +618,27 @@ function Uninstall-VbCableIfRequested {
         Write-StatusLine -Kind 'warn' -Message "VB-CABLE uninstaller path '$exePath' was not found. Remove it via Windows Apps & Features."
         return
     }
+    try {
+        $exePath = Test-VbCableUninstallerTrusted -ExePath $exePath
+    } catch {
+        Write-StatusLine -Kind 'warn' -Message $_.Exception.Message
+        return
+    }
 
     $proc = $null
     if ([string]::IsNullOrWhiteSpace($exeArgs)) {
-        $proc = Start-Process -FilePath $exePath -PassThru -Wait
+        $proc = Start-Process -FilePath $exePath -PassThru
     } else {
-        $proc = Start-Process -FilePath $exePath -ArgumentList $exeArgs -PassThru -Wait
+        $proc = Start-Process -FilePath $exePath -ArgumentList $exeArgs -PassThru
     }
     try { $null = $proc.Handle } catch { $null = $_ }
+    if (-not $proc.WaitForExit($script:VbCableUninstallTimeoutMs)) {
+        try { $proc.Kill() } catch { $null = $_ }
+        Write-StatusLine -Kind 'warn' -Message 'VB-CABLE uninstaller timed out after 90 seconds; remove it via Windows Apps & Features.'
+        return
+    }
     if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {
-        $script:RebootRequired = $true
+        Add-RebootReason -Reason "VB-CABLE uninstaller exited with code $($proc.ExitCode); restart completes driver removal"
         Write-StatusLine -Kind 'ok' -Message 'VB-CABLE uninstaller finished (a Windows restart completes driver removal)'
     } else {
         Write-StatusLine -Kind 'warn' -Message "VB-CABLE uninstaller exited with code $($proc.ExitCode)"
@@ -605,9 +649,13 @@ function Invoke-RebootPrompt {
     if (-not $script:RebootRequired -or $script:Cfg.NoReboot) {
         return
     }
-    Write-StatusLine -Kind 'warn' -Message 'A Windows restart is required to finish removing the VB-CABLE driver.'
+    $reasonText = 'system requested restart'
+    if ($script:RebootReasons.Count -gt 0) {
+        $reasonText = $script:RebootReasons -join '; '
+    }
+    Write-StatusLine -Kind 'warn' -Message "A Windows restart is required: $reasonText"
     if ($script:Cfg.RebootNow) {
-        & shutdown.exe /r /t 5 /c 'omamic: completing VB-CABLE driver removal'
+        & shutdown.exe /r /t 5 /c "omamic: $reasonText"
         return
     }
     if ($script:Cfg.Yes -or $script:Cfg.Quiet) {
@@ -628,7 +676,7 @@ function Invoke-RebootPrompt {
     if ($answer -match '^[yY](es)?$') {
         & shutdown.exe /r /t 5 /c 'omamic: completing VB-CABLE driver removal'
     } else {
-        Write-StatusLine -Kind 'info' -Message 'Restart deferred. Please restart Windows to finish driver removal.'
+        Write-StatusLine -Kind 'info' -Message "Restart deferred: $reasonText"
     }
 }
 
@@ -684,7 +732,7 @@ try {
             throw "msiexec uninstall failed with exit code $($msiProc.ExitCode). Log saved to: $preservedLog"
         }
         if ($msiProc.ExitCode -eq 3010) {
-            $script:RebootRequired = $true
+            Add-RebootReason -Reason 'omamic MSI uninstall returned 3010'
         }
         Write-StatusLine -Kind 'ok' -Message "Removed omamic MSI ($productCode), PATH, shortcuts, and firewall rules"
     } else {

@@ -14,15 +14,15 @@ BOX_HEIGHT=9
 BOX_WIDTH=58
 
 # Options & runtime state
-MODE="system"; MODE_EXPLICIT=0; REQUESTED_VERSION=""; LOCAL_BIN=""
+MODE="user"; MODE_EXPLICIT=0; REQUESTED_VERSION=""; LOCAL_BIN=""
 LOCAL_TARBALL=""; LOCAL_SHA256SUMS=""; DO_FIREWALL=1; NO_ANIM=0
 QUIET=0; YES=0; DRY_RUN=0; DO_UNINSTALL=0; PURGE=0
 WORK_DIR=""; CURSOR_HIDDEN=0; ANIM_ENABLED=0; COLOR_ENABLED=0; COLOR_DEPTH=0
 UI_DRAWN=0; BG_PID=""; USED_SUDO=0; TOTAL_STEPS=5; ACTIVE_FRAME=0
 COMPLETED_STEPS=0; CURRENT_STEP_START_MS=0; LAST_PROGRESS_LABEL=""
 ARCH=""; DISTRO="Linux"; IS_NIXOS=0; PIPEWIRE_STATUS="unknown"
-RESOLVED_VERSION="$DEFAULT_VERSION"; TAG=""; SRC_BIN=""; SRC_UNIT=""
-RENDERED_UNIT=""; BIN_DIR=""; BIN_PATH=""; UNIT_DIR=""; UNIT_PATH=""
+RESOLVED_VERSION="$DEFAULT_VERSION"; TAG=""; SRC_BIN=""; SRC_UNIT=""; SRC_MODEL=""; SRC_LICENSES=""
+RENDERED_UNIT=""; BIN_DIR=""; BIN_PATH=""; UNIT_DIR=""; UNIT_PATH=""; DATA_DIR=""
 FW_KIND="none"; FW_STATUS="not checked"; SVC_STATUS="pending"
 DOCTOR_STATUS="skipped"; STEP_DETAIL=""
 C_RESET=""; C_BOLD=""; C_BG_CANVAS=""; C_EMERALD=""
@@ -49,8 +49,9 @@ Install the omamic local-only wireless microphone & PC audio bridge on Linux.
 Options:
   --user                   Install for current user only (zero sudo):
                              ~/.local/bin/omamic, ~/.config/systemd/user/omamic.service
-  --system                 Install system-wide (default, single sudo):
+  --system                 Install system-wide (single sudo):
                              /usr/local/bin/omamic, /usr/local/lib/systemd/user/omamic.service
+                             (default: --user, zero sudo, matching README)
   --version <tag>          Install a specific release tag (default: latest / 0.7.0)
   --local-bin <path>       Install a local omamic binary directly (offline/CI)
   --local-tarball <path>   Install from a local release tarball (requires --sha256sums)
@@ -86,6 +87,14 @@ info_msg() {
 }
 
 is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+validate_version() {
+  _nl=$(printf '\nx'); _nl=${_nl%x}
+  _cr=$(printf '\r')
+  case "$1" in *"$_nl"*|*"$_cr"*) die "Invalid --version value (must be a semantic version tag)" ;; esac
+  printf '%s' "$1" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' ||
+    die "Invalid --version value '$1' (expected semantic version like 0.7.0 or v0.7.0)"
+}
+
 shell_quote() { printf "'"; printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
 meta_set() { printf '%s=%s\n' "$2" "$(shell_quote "$3")" >> "$1"; }
 
@@ -348,6 +357,8 @@ extract_and_locate() {
   if [ -z "$SRC_BIN" ]; then SRC_BIN=$(find "$_edir" -maxdepth 3 -type f -name 'omamic' | head -n 1 || true); fi
   [ -n "$SRC_BIN" ] || { printf 'Could not locate omamic binary inside %s\n' "$1" >&2; return 1; }
   SRC_UNIT=$(find "$_edir" -maxdepth 5 -type f -path '*/systemd/user/omamic.service' | head -n 1 || true)
+  SRC_MODEL=$(find "$_edir" -maxdepth 5 -type f -path '*/share/omamic/DeepFilterNet3_onnx.tar.gz' | head -n 1 || true)
+  SRC_LICENSES=$(find "$_edir" -maxdepth 5 -type d -path '*/share/licenses/omamic' | head -n 1 || true)
 }
 
 resolve_release_tag() {
@@ -389,11 +400,21 @@ fetch_and_verify_step() {
   fi
   meta_set "$_meta" TAG "$_ltag"; meta_set "$_meta" RESOLVED_VERSION "$_lver"
   meta_set "$_meta" SRC_BIN "$_lbin"; meta_set "$_meta" SRC_UNIT "$_lunit"
+  meta_set "$_meta" SRC_MODEL "$SRC_MODEL"; meta_set "$_meta" SRC_LICENSES "$SRC_LICENSES"
   meta_set "$_meta" LAST_PROGRESS_LABEL "v${_lver} ready"; meta_set "$_meta" STEP_DETAIL "$_detail"
 }
 
+systemd_exec_start() {
+  _escaped=$(printf '%s' "$1" | sed -e 's/%/%%/g' -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+  printf '"%s" daemon' "$_escaped"
+}
+
 render_systemd_unit() {
-  if [ -n "$2" ] && [ -f "$2" ]; then sed "s|^ExecStart=.*|ExecStart=$1 daemon|" "$2" > "$3"; return 0; fi
+  _exec_line="ExecStart=$(systemd_exec_start "$1")"
+  if [ -n "$2" ] && [ -f "$2" ]; then
+    OMAMIC_EXEC_LINE="$_exec_line" awk '/^ExecStart=/{ print ENVIRON["OMAMIC_EXEC_LINE"]; next } { print }' "$2" > "$3"
+    return 0
+  fi
   cat > "$3" <<EOF
 [Unit]
 Description=omamic local-only wireless microphone & PC audio daemon
@@ -407,7 +428,7 @@ StartLimitBurst=5
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=$1 daemon
+${_exec_line}
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5
@@ -435,20 +456,48 @@ inspect_firewall_step() {
 
 install_user_step() {
   if has_user_bus; then systemctl --user stop "$SERVICE_NAME" 2>/dev/null || true; fi
-  mkdir -p "$BIN_DIR" "$UNIT_DIR"
+  mkdir -p "$BIN_DIR" "$UNIT_DIR" "$DATA_DIR/licenses"
   install -m 0755 "$SRC_BIN" "$BIN_PATH"
   install -m 0644 "$RENDERED_UNIT" "$UNIT_PATH"
+  if [ -n "$SRC_MODEL" ] && [ -f "$SRC_MODEL" ]; then
+    install -m 0644 "$SRC_MODEL" "$DATA_DIR/DeepFilterNet3_onnx.tar.gz"
+  fi
+  if [ -n "$SRC_LICENSES" ] && [ -d "$SRC_LICENSES" ]; then
+    for _lf in "$SRC_LICENSES"/*; do
+      [ -f "$_lf" ] || continue
+      install -m 0644 "$_lf" "$DATA_DIR/licenses/$(basename "$_lf")"
+    done
+  fi
   meta_set "$1" LAST_PROGRESS_LABEL "installed (user)"; meta_set "$1" STEP_DETAIL "$BIN_PATH"
 }
 
 run_priv_system() {
-  _act="$1"; _fw="$2"; _sb="${3:-}"; _su="${4:-}"
+  _act="$1"; _fw="$2"; _sb="${3:-}"; _su="${4:-}"; _sm="${5:-}"; _sl="${6:-}"
   _priv='
 set -eu
-act="$1"; bp="$2"; up="$3"; fw="$4"; qp="$5"; mp="$6"; sb="$7"; su="$8"
+act="$1"; bp="$2"; up="$3"; fw="$4"; qp="$5"; mp="$6"; sb="$7"; su="$8"; dd="$9"; shift 9; sm="$1"; sl="${2:-}"
+remove_payload() {
+  rm -f "$dd/DeepFilterNet3_onnx.tar.gz"
+  rm -rf "$dd/licenses"
+  rmdir "$dd" 2>/dev/null || true
+  rmdir "$(dirname "$dd")" 2>/dev/null || true
+}
+remove_omamic_ufw_rules() {
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status numbered 2>/dev/null | grep -E "#[[:space:]]+omamic([[:space:]]|$)" | sed -n "s/^\[[[:space:]]*\([0-9][0-9]*\)\].*/\1/p" | sort -rn | while read -r _n; do
+    [ -n "$_n" ] && ufw --force delete "$_n" >/dev/null 2>&1 || true
+  done
+}
 if [ "$act" = "install" ]; then
-  install -d -m 0755 "$(dirname "$bp")" "$(dirname "$up")"
+  install -d -m 0755 "$(dirname "$bp")" "$(dirname "$up")" "$dd" "$dd/licenses"
   install -m 0755 "$sb" "$bp"; install -m 0644 "$su" "$up"
+  if [ -n "$sm" ] && [ -f "$sm" ]; then install -m 0644 "$sm" "$dd/DeepFilterNet3_onnx.tar.gz"; fi
+  if [ -n "$sl" ] && [ -d "$sl" ]; then
+    for _lf in "$sl"/*; do
+      [ -f "$_lf" ] || continue
+      install -m 0644 "$_lf" "$dd/licenses/$(basename "$_lf")"
+    done
+  fi
   case "$fw" in
     ufw)
       if command -v ufw >/dev/null 2>&1; then
@@ -456,8 +505,7 @@ if [ "$act" = "install" ]; then
         if printf "%s\n" "$uo" | grep -qi "^Status: active"; then
           for p in "$qp" "$mp"; do
             if ! printf "%s\n" "$uo" | grep -qE "(^|[[:space:]])${p}/udp([[:space:]]|$)"; then
-              lbl="omamic QUIC"; if [ "$p" = "$mp" ]; then lbl="omamic mDNS"; fi
-              ufw allow "${p}/udp" comment "$lbl" >/dev/null
+              ufw allow "${p}/udp" comment "omamic" >/dev/null
             fi
           done
         fi
@@ -475,17 +523,9 @@ if [ "$act" = "install" ]; then
   esac
 else
   rm -f "$bp" "$up"
+  remove_payload
   [ "$fw" = "1" ] || exit 0
-  if command -v ufw >/dev/null 2>&1; then
-    uo=$(ufw status 2>/dev/null || true)
-    if printf "%s\n" "$uo" | grep -qi "^Status: active"; then
-      for p in "$qp" "$mp"; do
-        if printf "%s\n" "$uo" | grep -qE "(^|[[:space:]])${p}/udp([[:space:]]|$)"; then
-          ufw delete allow "${p}/udp" >/dev/null 2>&1 || true
-        fi
-      done
-    fi
-  fi
+  remove_omamic_ufw_rules
   if command -v firewall-cmd >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 &&
      systemctl is-active --quiet firewalld 2>/dev/null; then
     ch=0
@@ -499,16 +539,17 @@ else
 fi
 '
   if [ "$(id -u)" -eq 0 ]; then
-    sh -eu -c "$_priv" _ "$_act" "$BIN_PATH" "$UNIT_PATH" "$_fw" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT" "$_sb" "$_su"
+    sh -eu -c "$_priv" _ "$_act" "$BIN_PATH" "$UNIT_PATH" "$_fw" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT" "$_sb" "$_su" "$DATA_DIR" "$_sm" "$_sl"
   else
     pause_anim
     info_msg "Privileged ${_act} (single sudo session):"
     info_msg "  ${BIN_PATH} and ${UNIT_PATH}"
+    if [ "$_act" = "install" ]; then info_msg "  ${DATA_DIR} (DeepFilterNet model + licenses)"; fi
     if [ "$_act" = "install" ] && { [ "$_fw" = "ufw" ] || [ "$_fw" = "firewalld" ]; }; then
       info_msg "  allow UDP ${FIREWALL_QUIC_PORT} & ${FIREWALL_MDNS_PORT} via ${_fw}"
     fi
     sudo -v; USED_SUDO=1
-    sudo sh -eu -c "$_priv" _ "$_act" "$BIN_PATH" "$UNIT_PATH" "$_fw" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT" "$_sb" "$_su"
+    sudo sh -eu -c "$_priv" _ "$_act" "$BIN_PATH" "$UNIT_PATH" "$_fw" "$FIREWALL_QUIC_PORT" "$FIREWALL_MDNS_PORT" "$_sb" "$_su" "$DATA_DIR" "$_sm" "$_sl"
     sudo -k 2>/dev/null || true
   fi
 }
@@ -539,6 +580,7 @@ print_summary() {
   printf '  %sPlatform:%s %s (%s)\n' "$C_STEEL" "$C_RESET" "$DISTRO" "$ARCH"
   printf '  %sBinary:%s   %s\n' "$C_STEEL" "$C_RESET" "$BIN_PATH"
   printf '  %sUnit:%s     %s\n' "$C_STEEL" "$C_RESET" "$UNIT_PATH"
+  printf '  %sData:%s     %s\n' "$C_STEEL" "$C_RESET" "$DATA_DIR"
   printf '  %sService:%s  %s\n' "$C_STEEL" "$C_RESET" "$SVC_STATUS"
   printf '  %sFirewall:%s %s\n' "$C_STEEL" "$C_RESET" "$FW_STATUS"
   printf '  %sAudio:%s    %s\n' "$C_STEEL" "$C_RESET" "$PIPEWIRE_STATUS"
@@ -560,15 +602,16 @@ print_summary() {
 run_uninstall() {
   _umode="auto"; if [ "$MODE_EXPLICIT" -eq 1 ]; then _umode="$MODE"; fi
   _ubin="${HOME}/.local/bin/omamic"; _uunit="${HOME}/.config/systemd/user/${SERVICE_NAME}"
-  BIN_PATH="/usr/local/bin/omamic"; UNIT_PATH="/usr/local/lib/systemd/user/${SERVICE_NAME}"
+  _udata="${XDG_DATA_HOME:-${HOME}/.local/share}/omamic"
+  BIN_PATH="/usr/local/bin/omamic"; UNIT_PATH="/usr/local/lib/systemd/user/${SERVICE_NAME}"; DATA_DIR="/usr/local/share/omamic"
   _cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/omamic"; _state="${XDG_STATE_HOME:-${HOME}/.local/state}/omamic"
   _rm_u=0; _rm_s=0
   case "$_umode" in
     user) _rm_u=1 ;;
     system) _rm_s=1 ;;
     auto)
-      if [ -e "$_ubin" ] || [ -L "$_ubin" ] || [ -e "$_uunit" ] || [ -L "$_uunit" ]; then _rm_u=1; fi
-      if [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ] || [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ]; then _rm_s=1; fi ;;
+      if [ -e "$_ubin" ] || [ -L "$_ubin" ] || [ -e "$_uunit" ] || [ -L "$_uunit" ] || [ -e "$_udata" ]; then _rm_u=1; fi
+      if [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ] || [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ] || [ -e "$DATA_DIR" ]; then _rm_s=1; fi ;;
   esac
   if [ "$QUIET" -eq 0 ]; then
     _ds=""; if [ "$DRY_RUN" -eq 1 ]; then _ds=", dry-run"; fi
@@ -583,18 +626,26 @@ run_uninstall() {
         if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would remove ${_p}"; else rm -f "$_p"; info_msg "Removed ${_p}"; fi
       fi
     done
+    if [ -e "$_udata/DeepFilterNet3_onnx.tar.gz" ] || [ -e "$_udata/licenses" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would remove ${_udata}/DeepFilterNet3_onnx.tar.gz and ${_udata}/licenses"
+      else rm -f "$_udata/DeepFilterNet3_onnx.tar.gz"; rm -rf "$_udata/licenses"; rmdir "$_udata" 2>/dev/null || true; info_msg "Removed model and license payload from ${_udata}"; fi
+    fi
   fi
-  if [ "$_rm_s" -eq 1 ] && { [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ] || [ -e "$UNIT_PATH" ] || [ -L "$UNIT_PATH" ]; }; then
-    if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would remove ${BIN_PATH} and ${UNIT_PATH} (single sudo)"
-    else run_priv_system uninstall "$DO_FIREWALL"; info_msg "Removed ${BIN_PATH} and ${UNIT_PATH}"; fi
+  if [ "$_rm_s" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would remove ${BIN_PATH}, ${UNIT_PATH}, and ${DATA_DIR} payload (single sudo)"
+    else run_priv_system uninstall "$DO_FIREWALL" "" "" "" ""; info_msg "Removed ${BIN_PATH}, ${UNIT_PATH}, and ${DATA_DIR} payload"; fi
   fi
   if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ] && has_user_bus; then systemctl --user daemon-reload 2>/dev/null || true; fi
   if [ "$PURGE" -eq 1 ]; then
     _ok=1
-    if [ -t 0 ] && [ "$YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-      printf 'Delete %s and %s (including paired keys)? [y/N] ' "$_cfg" "$_state"
-      _reply=""; read -r _reply || true
-      case "$_reply" in y|Y|yes|YES) _ok=1 ;; *) _ok=0 ;; esac
+    if [ "$DRY_RUN" -eq 0 ] && [ "$YES" -eq 0 ]; then
+      if [ -t 0 ]; then
+        printf 'Delete %s and %s (including paired keys)? [y/N] ' "$_cfg" "$_state"
+        _reply=""; read -r _reply || true
+        case "$_reply" in y|Y|yes|YES) _ok=1 ;; *) _ok=0 ;; esac
+      else
+        die "Pass --yes with --purge in non-interactive mode"
+      fi
     fi
     if [ "$_ok" -eq 1 ]; then
       if [ "$DRY_RUN" -eq 1 ]; then info_msg "Would purge ${_cfg} and ${_state}"
@@ -638,11 +689,16 @@ main() {
   if [ "$DO_UNINSTALL" -eq 1 ]; then run_uninstall; exit 0; fi
   if [ -n "$LOCAL_BIN" ] && [ -n "$LOCAL_TARBALL" ]; then die "Cannot combine --local-bin and --local-tarball"; fi
   if [ -n "$LOCAL_TARBALL" ] && [ -z "$LOCAL_SHA256SUMS" ]; then die "--local-tarball requires --sha256sums <path> for strict SHA-256 verification"; fi
-  if [ -n "$REQUESTED_VERSION" ]; then RESOLVED_VERSION="${REQUESTED_VERSION#v}"; fi
+  if [ -n "$REQUESTED_VERSION" ]; then validate_version "$REQUESTED_VERSION"; RESOLVED_VERSION="${REQUESTED_VERSION#v}"; fi
 
   WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/omamic-install.XXXXXX")
-  if [ "$MODE" = "user" ]; then BIN_DIR="${HOME}/.local/bin"; UNIT_DIR="${HOME}/.config/systemd/user"
-  else BIN_DIR="/usr/local/bin"; UNIT_DIR="/usr/local/lib/systemd/user"; fi
+  if [ "$MODE" = "user" ]; then
+    BIN_DIR="${HOME}/.local/bin"; UNIT_DIR="${HOME}/.config/systemd/user"
+    DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/omamic"
+  else
+    BIN_DIR="/usr/local/bin"; UNIT_DIR="/usr/local/lib/systemd/user"
+    DATA_DIR="/usr/local/share/omamic"
+  fi
   BIN_PATH="${BIN_DIR}/omamic"; UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}"
   if [ "$ANIM_ENABLED" -eq 0 ] && [ "$QUIET" -eq 0 ]; then
     _ds=""; if [ "$DRY_RUN" -eq 1 ]; then _ds=", dry-run"; fi
@@ -670,7 +726,7 @@ main() {
     run_step_bg 4 "Install binary & user unit" install_user_step
   else
     if has_user_bus; then systemctl --user stop "$SERVICE_NAME" 2>/dev/null || true; fi
-    _t0=$(now_ms); run_priv_system install "$FW_KIND" "$SRC_BIN" "$RENDERED_UNIT"
+    _t0=$(now_ms); run_priv_system install "$FW_KIND" "$SRC_BIN" "$RENDERED_UNIT" "$SRC_MODEL" "$SRC_LICENSES"
     COMPLETED_STEPS=$(( COMPLETED_STEPS + 1 )); LAST_PROGRESS_LABEL="installed (system)"
     lock_step_line 1 4 "Install binary, unit & firewall" "$(( $(now_ms) - _t0 ))" "$BIN_PATH"
   fi

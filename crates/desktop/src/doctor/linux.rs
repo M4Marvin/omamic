@@ -31,7 +31,9 @@ fn rank(check: &Check) -> u8 {
 }
 
 pub(super) fn run(opts: DoctorOptions) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let _ = opts.fix;
+    if opts.fix {
+        eprintln!("--fix has no automated Linux actions yet; follow the Fix: commands above");
+    }
 
     let is_daemon_running = daemon_running();
     let daemon_info = if is_daemon_running {
@@ -605,12 +607,8 @@ fn expected_socket_path() -> PathBuf {
     if let Ok(path) = crate::devices::socket_path() {
         return path;
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("omamic")
-            .join("omamic.sock");
+    if let Ok(directory) = crate::identity::directory() {
+        return directory.join("omamic.sock");
     }
     std::env::temp_dir().join("omamic").join("omamic.sock")
 }

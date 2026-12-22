@@ -8,9 +8,12 @@ use crate::audio::wasapi::capture::{Capture, outputs as loopback_outputs};
 use crate::audio::{CAPACITY, Captured, wasapi_policy};
 use crate::devices::{DaemonInfoResponse, daemon_running, query_daemon_info};
 use crate::internal::{
-    DEFAULT_BACKUP_FILE_NAME, is_vbcable_capture_name, is_vbcable_render_name, read_snapshot_file,
+    DEFAULT_BACKUP_FILE_NAME, RestoreFlow, is_vbcable_capture_name, is_vbcable_render_name,
+    read_snapshot_file,
 };
-use crate::windows::audio_policy::{restore_defaults, vbcable_driver_registered};
+use crate::windows::audio_policy::{
+    apply_pending_vbcable_restore, restore_defaults, vbcable_driver_registered,
+};
 use omamic_core::protocol::{PORT, Route};
 use std::ffi::c_void;
 use std::process::{Command, ExitCode};
@@ -22,8 +25,8 @@ use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
 };
 use windows::Win32::NetworkManagement::WindowsFirewall::{
-    INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_IP_PROTOCOL_UDP, NET_FW_RULE_DIR_IN,
-    NetFwPolicy2,
+    INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_IP_PROTOCOL_UDP, NET_FW_PROFILE2_DOMAIN,
+    NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NetFwPolicy2,
 };
 use windows::Win32::Networking::NetworkListManager::{
     INetwork, INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PUBLIC,
@@ -139,6 +142,11 @@ pub fn readiness() -> Readiness {
 }
 
 pub fn run(opts: DoctorOptions) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    if opts.fix
+        && let Err(error) = apply_pending_vbcable_restore()
+    {
+        crate::log::warning!("pending VB-CABLE restore failed: {error}");
+    }
     let is_daemon_running = daemon_running();
     let daemon_info = if is_daemon_running {
         query_daemon_info()
@@ -404,7 +412,8 @@ fn try_restore_default_playback() -> Result<Vec<String>, String> {
     }
     let snapshot = read_snapshot_file(&backup_path)
         .map_err(|err| format!("failed to read {}: {err}", backup_path.display()))?;
-    restore_defaults(&snapshot).map_err(|err| format!("restore_defaults failed: {err}"))
+    restore_defaults(&snapshot, RestoreFlow::RenderOnly)
+        .map_err(|err| format!("restore_defaults failed: {err}"))
 }
 
 fn vbcable_health(fix: bool) -> Vec<Check> {
@@ -421,6 +430,7 @@ fn vbcable_health(fix: bool) -> Vec<Check> {
     let active_or_disabled = DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0);
 
     let mut cable_input_present = false;
+    let mut cable_input_enabled = false;
     let mut sample_rate_hz = None;
     for device in enumerate_devices(&enumerator, eRender, active_or_disabled) {
         let Some((id, friendly_name)) = read_device_id_and_name(&device) else {
@@ -432,6 +442,9 @@ fn vbcable_health(fix: bool) -> Vec<Check> {
                 || is_vbcable_render_name(&friendly_name);
         if is_cable_input {
             cable_input_present = true;
+            // SAFETY: queries current endpoint state (`DEVICE_STATE_ACTIVE` vs `DISABLED`).
+            cable_input_enabled =
+                unsafe { device.GetState() }.is_ok_and(|state| state == DEVICE_STATE_ACTIVE);
             sample_rate_hz = endpoint_mix_sample_rate(&device);
             break;
         }
@@ -441,6 +454,7 @@ fn vbcable_health(fix: bool) -> Vec<Check> {
     let mut cable_output_enabled = false;
     let mut cable_output_muted = false;
     let mut cable_output_volume = None;
+    let mut cable_output_sample_rate_hz = None;
     for device in enumerate_devices(&enumerator, eCapture, active_or_disabled) {
         let Some((id, friendly_name)) = read_device_id_and_name(&device) else {
             continue;
@@ -450,6 +464,7 @@ fn vbcable_health(fix: bool) -> Vec<Check> {
             || wasapi_policy::is_vbcable_service(service.as_deref());
         if is_cable_output {
             cable_output_present = true;
+            cable_output_sample_rate_hz = endpoint_mix_sample_rate(&device);
             // SAFETY: queries current endpoint state (`DEVICE_STATE_ACTIVE` vs `DISABLED`).
             cable_output_enabled =
                 unsafe { device.GetState() }.is_ok_and(|state| state == DEVICE_STATE_ACTIVE);
@@ -490,12 +505,14 @@ fn vbcable_health(fix: bool) -> Vec<Check> {
     let mut checks = evaluate_vbcable_health(
         driver_registered,
         cable_input_present,
+        cable_input_enabled,
         cable_output_present,
         cable_output_enabled,
         cable_output_muted,
         cable_output_volume,
         cable_input_is_default_playback,
         sample_rate_hz,
+        cable_output_sample_rate_hz,
     );
 
     if let Some(note) = restore_note {
@@ -694,10 +711,87 @@ fn extract_firewall_rule(variant: &VARIANT) -> Option<INetFwRule> {
     None
 }
 
-fn inspect_firewall_com(current_exe: &str) -> windows::core::Result<(bool, bool, bool)> {
+const FW_PROFILE_DOMAIN: u32 = NET_FW_PROFILE2_DOMAIN.0 as u32;
+const FW_PROFILE_PRIVATE: u32 = NET_FW_PROFILE2_PRIVATE.0 as u32;
+const FW_PROFILE_PUBLIC: u32 = NET_FW_PROFILE2_PUBLIC.0 as u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FirewallInspection {
+    udp_47165_ok: bool,
+    udp_5353_ok: bool,
+    exe_path_matches: bool,
+    profiles_covered: bool,
+    active_profiles: u32,
+}
+
+fn profile_mask_label(mask: u32) -> String {
+    let mut labels = Vec::new();
+    if mask & FW_PROFILE_DOMAIN != 0 {
+        labels.push("Domain");
+    }
+    if mask & FW_PROFILE_PRIVATE != 0 {
+        labels.push("Private");
+    }
+    if mask & FW_PROFILE_PUBLIC != 0 {
+        labels.push("Public");
+    }
+    if labels.is_empty() {
+        "unknown/current".to_owned()
+    } else {
+        labels.join(", ")
+    }
+}
+
+fn rule_profiles_cover(rule_profiles: u32, active_profiles: u32) -> bool {
+    let active = active_profiles & (FW_PROFILE_DOMAIN | FW_PROFILE_PRIVATE | FW_PROFILE_PUBLIC);
+    active == 0 || (rule_profiles & active) == active
+}
+
+fn parse_netsh_profiles(text: &str) -> u32 {
+    let mut mask = 0u32;
+    for token in text.split([',', ' ', ';', '|']) {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "domain" => mask |= FW_PROFILE_DOMAIN,
+            "private" => mask |= FW_PROFILE_PRIVATE,
+            "public" => mask |= FW_PROFILE_PUBLIC,
+            "all" | "any" | "allprofiles" => mask |= 0x7,
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn parse_netsh_active_profiles(output: &str) -> u32 {
+    let lower = output.to_ascii_lowercase();
+    let mut mask = 0u32;
+    if lower.contains("domain profile") {
+        mask |= FW_PROFILE_DOMAIN;
+    }
+    if lower.contains("private profile") {
+        mask |= FW_PROFILE_PRIVATE;
+    }
+    if lower.contains("public profile") {
+        mask |= FW_PROFILE_PUBLIC;
+    }
+    mask
+}
+
+fn netsh_active_profiles() -> u32 {
+    Command::new("netsh")
+        .args(["advfirewall", "show", "currentprofile"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_netsh_active_profiles(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(0)
+}
+
+fn inspect_firewall_com(current_exe: &str) -> windows::core::Result<FirewallInspection> {
     let _com = ComGuard::init();
     // SAFETY: standard COM instantiation of `NetFwPolicy2`.
     let policy: INetFwPolicy2 = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL) }?;
+    // SAFETY: queries active firewall profile bitmask.
+    let active_profiles = unsafe { policy.CurrentProfileTypes() }? as u32;
     // SAFETY: retrieves the Windows Firewall rules collection.
     let rules = unsafe { policy.Rules() }?;
     // SAFETY: retrieves the COM enumerator object for `INetFwRules`.
@@ -708,6 +802,8 @@ fn inspect_firewall_com(current_exe: &str) -> windows::core::Result<(bool, bool,
     let mut udp_5353_any = false;
     let mut udp_47165_exe = false;
     let mut udp_5353_exe = false;
+    let mut udp_47165_profile = false;
+    let mut udp_5353_profile = false;
 
     loop {
         let mut variants = [VARIANT::default()];
@@ -751,32 +847,53 @@ fn inspect_firewall_com(current_exe: &str) -> windows::core::Result<(bool, bool,
             .ok()
             .map(|b| b.to_string());
         let app_matches = exe_path_matches(app_name.as_deref(), current_exe);
+        // SAFETY: queries configured firewall profile bitmask.
+        let profiles = unsafe { rule.Profiles() }.map(|p| p as u32).unwrap_or(0);
+        let covers_profiles = rule_profiles_cover(profiles, active_profiles);
 
         if port_list_allows(&local_ports, PORT) {
             udp_47165_any = true;
             if app_matches {
                 udp_47165_exe = true;
+                if covers_profiles {
+                    udp_47165_profile = true;
+                }
             }
         }
         if port_list_allows(&local_ports, MDNS_PORT) {
             udp_5353_any = true;
             if app_matches {
                 udp_5353_exe = true;
+                if covers_profiles {
+                    udp_5353_profile = true;
+                }
             }
         }
-        if udp_47165_exe && udp_5353_exe {
+        if udp_47165_exe && udp_5353_exe && udp_47165_profile && udp_5353_profile {
             break;
         }
     }
 
-    Ok((udp_47165_any, udp_5353_any, udp_47165_exe && udp_5353_exe))
+    Ok(FirewallInspection {
+        udp_47165_ok: udp_47165_any,
+        udp_5353_ok: udp_5353_any,
+        exe_path_matches: udp_47165_exe && udp_5353_exe,
+        profiles_covered: udp_47165_profile && udp_5353_profile,
+        active_profiles,
+    })
 }
 
-fn parse_netsh_firewall_rules(output: &str, current_exe: &str) -> (bool, bool, bool) {
+fn parse_netsh_firewall_rules(
+    output: &str,
+    current_exe: &str,
+    active_profiles: u32,
+) -> FirewallInspection {
     let mut udp_47165_any = false;
     let mut udp_5353_any = false;
     let mut udp_47165_exe = false;
     let mut udp_5353_exe = false;
+    let mut udp_47165_profile = false;
+    let mut udp_5353_profile = false;
 
     for block in output.split("\r\n\r\n").flat_map(|b| b.split("\n\n")) {
         let mut enabled = false;
@@ -785,6 +902,7 @@ fn parse_netsh_firewall_rules(output: &str, current_exe: &str) -> (bool, bool, b
         let mut udp = false;
         let mut local_ports = String::new();
         let mut program: Option<String> = None;
+        let mut profiles = String::new();
 
         for line in block.lines() {
             let Some((key, val)) = line.split_once(':') else {
@@ -799,6 +917,7 @@ fn parse_netsh_firewall_rules(output: &str, current_exe: &str) -> (bool, bool, b
                 "protocol" => udp = val.eq_ignore_ascii_case("udp") || val == "17",
                 "localport" => local_ports = val.to_owned(),
                 "program" => program = Some(val.to_owned()),
+                "profiles" => profiles = val.to_owned(),
                 _ => {}
             }
         }
@@ -807,21 +926,34 @@ fn parse_netsh_firewall_rules(output: &str, current_exe: &str) -> (bool, bool, b
             continue;
         }
         let app_matches = exe_path_matches(program.as_deref(), current_exe);
+        let covers_profiles = rule_profiles_cover(parse_netsh_profiles(&profiles), active_profiles);
         if port_list_allows(&local_ports, PORT) {
             udp_47165_any = true;
             if app_matches {
                 udp_47165_exe = true;
+                if covers_profiles {
+                    udp_47165_profile = true;
+                }
             }
         }
         if port_list_allows(&local_ports, MDNS_PORT) {
             udp_5353_any = true;
             if app_matches {
                 udp_5353_exe = true;
+                if covers_profiles {
+                    udp_5353_profile = true;
+                }
             }
         }
     }
 
-    (udp_47165_any, udp_5353_any, udp_47165_exe && udp_5353_exe)
+    FirewallInspection {
+        udp_47165_ok: udp_47165_any,
+        udp_5353_ok: udp_5353_any,
+        exe_path_matches: udp_47165_exe && udp_5353_exe,
+        profiles_covered: udp_47165_profile && udp_5353_profile,
+        active_profiles,
+    }
 }
 
 fn firewall() -> Check {
@@ -829,25 +961,47 @@ fn firewall() -> Check {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| r"C:\Program Files\omamic\omamic.exe".into());
 
-    let (udp_47165_ok, udp_5353_ok, exe_match) = match inspect_firewall_com(&exe) {
+    let inspection = match inspect_firewall_com(&exe) {
         Ok(result) => result,
-        Err(_) => Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "show",
-                "rule",
-                "name=all",
-                "verbose",
-            ])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| parse_netsh_firewall_rules(&String::from_utf8_lossy(&out.stdout), &exe))
-            .unwrap_or((false, false, false)),
+        Err(_) => {
+            let active_profiles = netsh_active_profiles();
+            Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    "name=all",
+                    "verbose",
+                ])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| {
+                    parse_netsh_firewall_rules(
+                        &String::from_utf8_lossy(&out.stdout),
+                        &exe,
+                        active_profiles,
+                    )
+                })
+                .unwrap_or(FirewallInspection {
+                    udp_47165_ok: false,
+                    udp_5353_ok: false,
+                    exe_path_matches: false,
+                    profiles_covered: false,
+                    active_profiles,
+                })
+        }
     };
 
-    evaluate_firewall_state(udp_47165_ok, udp_5353_ok, exe_match, &exe)
+    evaluate_firewall_state(
+        inspection.udp_47165_ok,
+        inspection.udp_5353_ok,
+        inspection.exe_path_matches,
+        inspection.profiles_covered,
+        &profile_mask_label(inspection.active_profiles),
+        &exe,
+    )
 }
 
 fn network_profile() -> Check {
@@ -1029,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn netsh_parser_detects_matching_and_stale_rules() {
+    fn netsh_parser_detects_matching_stale_and_profile_mismatched_rules() {
         let exe = r"C:\Program Files\omamic\omamic.exe";
         let ok = "\
 Rule Name: omamic UDP\r\n\
@@ -1038,6 +1192,7 @@ Direction: In\r\n\
 Action: Allow\r\n\
 Protocol: UDP\r\n\
 LocalPort: 47165\r\n\
+Profiles: Private,Domain\r\n\
 Program: c:\\program files\\omamic\\omamic.exe\r\n\
 \r\n\
 Rule Name: omamic mDNS\r\n\
@@ -1046,8 +1201,21 @@ Direction: In\r\n\
 Action: Allow\r\n\
 Protocol: UDP\r\n\
 LocalPort: 5353\r\n\
+Profiles: Private,Domain\r\n\
 Program: C:\\Program Files\\omamic\\omamic.exe\r\n";
-        assert_eq!(parse_netsh_firewall_rules(ok, exe), (true, true, true));
+        let parsed = parse_netsh_firewall_rules(ok, exe, FW_PROFILE_PRIVATE | FW_PROFILE_DOMAIN);
+        assert_eq!(
+            parsed,
+            FirewallInspection {
+                udp_47165_ok: true,
+                udp_5353_ok: true,
+                exe_path_matches: true,
+                profiles_covered: true,
+                active_profiles: FW_PROFILE_PRIVATE | FW_PROFILE_DOMAIN,
+            }
+        );
+        let public = parse_netsh_firewall_rules(ok, exe, FW_PROFILE_PUBLIC);
+        assert!(!public.profiles_covered);
 
         let stale = "\
 Rule Name: omamic Old\n\
@@ -1056,7 +1224,30 @@ Direction: In\n\
 Action: Allow\n\
 Protocol: UDP\n\
 LocalPort: 47165,5353\n\
+Profiles: Private\n\
 Program: C:\\Temp\\omamic.exe\n";
-        assert_eq!(parse_netsh_firewall_rules(stale, exe), (true, true, false));
+        let parsed = parse_netsh_firewall_rules(stale, exe, FW_PROFILE_PRIVATE);
+        assert!(parsed.udp_47165_ok);
+        assert!(parsed.udp_5353_ok);
+        assert!(!parsed.exe_path_matches);
+    }
+
+    #[test]
+    fn firewall_profile_matcher_requires_active_profiles() {
+        assert!(rule_profiles_cover(
+            FW_PROFILE_PRIVATE | FW_PROFILE_DOMAIN,
+            FW_PROFILE_PRIVATE
+        ));
+        assert!(rule_profiles_cover(
+            FW_PROFILE_PRIVATE | FW_PROFILE_DOMAIN,
+            FW_PROFILE_PRIVATE | FW_PROFILE_DOMAIN
+        ));
+        assert!(!rule_profiles_cover(FW_PROFILE_PRIVATE, FW_PROFILE_PUBLIC));
+        assert!(!rule_profiles_cover(FW_PROFILE_PRIVATE, FW_PROFILE_DOMAIN));
+        assert!(rule_profiles_cover(0x7, FW_PROFILE_PUBLIC));
+        assert_eq!(parse_netsh_profiles("Domain, Private"), 3);
+        assert_eq!(parse_netsh_profiles("Any"), 7);
+        assert_eq!(profile_mask_label(3), "Domain, Private");
+        assert_eq!(parse_netsh_active_profiles("Private Profile Settings:"), 2);
     }
 }

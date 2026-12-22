@@ -6,7 +6,7 @@
 
 use crate::internal::{
     AudioDefaultsSnapshot, AudioEndpointRecord, DEFAULT_BACKUP_FILE_NAME, EndpointRole,
-    PENDING_RESTORE_FILE_NAME, VBCABLE_DEFAULT_ZIP_URL, VBCABLE_OFFICIAL_PAGE_URL,
+    PENDING_RESTORE_FILE_NAME, RestoreFlow, VBCABLE_DEFAULT_ZIP_URL, VBCABLE_OFFICIAL_PAGE_URL,
     VBCABLE_PACK_SHA256, VBCABLE_REBOOT_MARKER, VBCABLE_SIGNER_SUBJECT_MARKERS,
     is_vbcable_capture_name, is_vbcable_render_name, parse_https_url, parse_vbcable_zip_url,
     path_is_within_root, plan_default_restores, read_snapshot_file, should_write_defaults_backup,
@@ -297,7 +297,7 @@ pub fn apply_pending_vbcable_restore() -> Result<bool> {
             .as_ref()
             .is_some_and(is_render_vbcable);
     if playback_hijacked {
-        let restored = restore_defaults(&render_only_snapshot(&snapshot))?;
+        let restored = restore_defaults(&render_only_snapshot(&snapshot), RestoreFlow::RenderOnly)?;
         info!(
             "applied pending VB-CABLE playback restore ({}) and clearing marker",
             restored.len()
@@ -309,7 +309,10 @@ pub fn apply_pending_vbcable_restore() -> Result<bool> {
 
 /// Restores saved default endpoints when VB-CABLE replaced the user's prior default speaker or
 /// capture endpoint. Missing saved endpoints emit warnings and never fail installation.
-pub fn restore_defaults(snapshot: &AudioDefaultsSnapshot) -> Result<Vec<String>> {
+pub fn restore_defaults(
+    snapshot: &AudioDefaultsSnapshot,
+    flow: RestoreFlow,
+) -> Result<Vec<String>> {
     let _com = ComGuard::init();
     let enumerator = create_enumerator()?;
     let current = AudioDefaultsSnapshot {
@@ -331,6 +334,7 @@ pub fn restore_defaults(snapshot: &AudioDefaultsSnapshot) -> Result<Vec<String>>
     let (actions, warnings) = plan_default_restores(
         snapshot,
         &current,
+        flow,
         &is_render_vbcable,
         &is_capture_vbcable,
         &|id| active_ids.contains(id),
@@ -939,7 +943,7 @@ pub fn setup_vbcable(snapshot_restore: bool) -> Result<ExitCode> {
     }
 
     if let Some(snapshot) = saved_snapshot.as_ref()
-        && let Err(err) = restore_defaults(&render_only_snapshot(snapshot))
+        && let Err(err) = restore_defaults(&render_only_snapshot(snapshot), RestoreFlow::RenderOnly)
     {
         warning!("could not restore prior playback audio endpoints after VB-CABLE install: {err}");
     }

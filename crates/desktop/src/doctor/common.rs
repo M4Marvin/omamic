@@ -447,9 +447,10 @@ fn run_mdns_multicast_selftest() -> Check {
             "mDNS multicast loopback (224.0.0.251:5353) probe sent and received",
         )
     } else {
-        Check::pass(
+        Check::warn(
             label,
-            "mDNS multicast group (224.0.0.251:5353) joined and probe sent",
+            "mDNS multicast probe timed out; no loopback reply on 224.0.0.251:5353",
+            guidance,
         )
     }
 }
@@ -510,12 +511,14 @@ pub fn evaluate_mic_privacy_full(
 pub fn evaluate_vbcable_health(
     driver_registered: bool,
     cable_input_present: bool,
+    cable_input_enabled: bool,
     cable_output_present: bool,
     cable_output_enabled: bool,
     cable_output_muted: bool,
     cable_output_volume: Option<f32>,
     cable_input_is_default_playback: bool,
     sample_rate_hz: Option<u32>,
+    cable_output_sample_rate_hz: Option<u32>,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     if !cable_input_present || !cable_output_present {
@@ -540,6 +543,14 @@ pub fn evaluate_vbcable_health(
         "VB-CABLE active (CABLE Input & CABLE Output endpoints present)",
     ));
 
+    if !cable_input_enabled {
+        checks.push(Check::fail(
+            "VB-CABLE input endpoint",
+            "CABLE Input playback device is disabled",
+            "enable CABLE Input in Windows Sound settings (run: mmsys.cpl)",
+        ));
+    }
+
     if cable_input_is_default_playback {
         checks.push(Check::warn(
             "VB-CABLE default playback",
@@ -552,13 +563,13 @@ pub fn evaluate_vbcable_health(
         checks.push(Check::fail(
             "VB-CABLE output endpoint",
             "CABLE Output recording device is disabled",
-            "run `omamic doctor --fix` or enable CABLE Output in Windows Sound settings",
+            "enable CABLE Output in Windows Sound settings (run: mmsys.cpl)",
         ));
     } else if cable_output_muted {
         checks.push(Check::warn(
             "VB-CABLE output endpoint",
             "CABLE Output is muted; calling apps will hear silence",
-            "run `omamic doctor --fix` or unmute CABLE Output in Windows Sound settings",
+            "unmute CABLE Output in Windows Sound settings (run: mmsys.cpl)",
         ));
     } else if let Some(volume) = cable_output_volume
         && volume < 0.5
@@ -566,7 +577,7 @@ pub fn evaluate_vbcable_health(
         checks.push(Check::warn(
             "VB-CABLE output endpoint",
             format!("CABLE Output volume is low ({:.0}%)", volume * 100.0),
-            "run `omamic doctor --fix` or raise CABLE Output level to 100% in Windows Sound settings",
+            "raise CABLE Output level to 100% in Windows Sound settings (run: mmsys.cpl)",
         ));
     }
 
@@ -576,9 +587,20 @@ pub fn evaluate_vbcable_health(
         checks.push(Check::warn(
             "VB-CABLE sample rate",
             format!(
-                "VB-CABLE is running at {rate} Hz instead of 48000 Hz (works via AUTOCONVERTPCM; 48 kHz recommended for lowest latency)"
+                "CABLE Input is running at {rate} Hz instead of 48000 Hz (works via AUTOCONVERTPCM; 48 kHz recommended for lowest latency)"
             ),
-            "set CABLE Input and CABLE Output default format to 48000 Hz in Windows Sound settings",
+            "set CABLE Input default format to 48000 Hz in Windows Sound settings (run: mmsys.cpl)",
+        ));
+    }
+    if let Some(rate) = cable_output_sample_rate_hz
+        && rate != 48_000
+    {
+        checks.push(Check::warn(
+            "VB-CABLE capture rate",
+            format!(
+                "CABLE Output capture format is {rate} Hz instead of 48000 Hz"
+            ),
+            "set CABLE Output default format to 48000 Hz in Windows Sound settings (run: mmsys.cpl)",
         ));
     }
 
@@ -590,13 +612,17 @@ pub fn evaluate_firewall_state(
     udp_47165_ok: bool,
     udp_5353_ok: bool,
     exe_path_matches: bool,
+    profiles_covered: bool,
+    active_profiles: &str,
     exe_path: &str,
 ) -> Check {
     let label = "firewall";
-    if udp_47165_ok && udp_5353_ok && exe_path_matches {
+    if udp_47165_ok && udp_5353_ok && exe_path_matches && profiles_covered {
         return Check::pass(
             label,
-            format!("Windows Firewall rules allow UDP {PORT} and UDP 5353 for {exe_path}"),
+            format!(
+                "Windows Firewall rules allow UDP {PORT} and UDP 5353 for {exe_path} (active profiles: {active_profiles})"
+            ),
         );
     }
 
@@ -611,17 +637,33 @@ pub fn evaluate_firewall_state(
         return Check::warn(
             label,
             format!(
-                "Windows Firewall rule missing for {} ({exe_path})",
+                "Windows Firewall rule missing for {} ({exe_path}; active profiles: {active_profiles})",
                 missing.join(" & ")
             ),
-            "run `omamic doctor --fix` to allow UDP 47165 and UDP 5353 in Windows Firewall",
+            format!(
+                "run: netsh advfirewall firewall add rule name=\"omamic (UDP 47165)\" dir=in action=allow program=\"{exe_path}\" protocol=UDP localport=47165 profile=private,domain && netsh advfirewall firewall add rule name=\"omamic mDNS (UDP 5353)\" dir=in action=allow program=\"{exe_path}\" protocol=UDP localport=5353 profile=private,domain"
+            ),
+        );
+    }
+
+    if !exe_path_matches {
+        return Check::warn(
+            label,
+            format!(
+                "Windows Firewall rules do not match current executable ({exe_path}; active profiles: {active_profiles})"
+            ),
+            format!(
+                "run: netsh advfirewall firewall set rule name=\"omamic (UDP 47165)\" new program=\"{exe_path}\""
+            ),
         );
     }
 
     Check::warn(
         label,
-        format!("Windows Firewall rules do not match current executable ({exe_path})"),
-        format!("run `omamic doctor --fix` to update Windows Firewall rules for {exe_path}"),
+        format!(
+            "Windows Firewall rules do not cover active profile(s): {active_profiles} (rules must include the active Private/Domain/Public profile)"
+        ),
+        "run: powershell -NoProfile -Command \"Set-NetFirewallRule -DisplayName 'omamic*' -Profile Any\"".to_owned(),
     )
 }
 
@@ -805,12 +847,16 @@ mod tests {
 
     #[test]
     fn windows_vbcable_health_covers_reboot_missing_default_muted_and_rate() {
-        let reboot = evaluate_vbcable_health(true, false, false, false, false, None, false, None);
+        let reboot = evaluate_vbcable_health(
+            true, false, true, false, false, false, None, false, None, None,
+        );
         assert_eq!(reboot.len(), 1);
         assert_eq!(reboot[0].verdict, Verdict::Fail);
         assert!(reboot[0].detail.contains("Reboot required"));
 
-        let missing = evaluate_vbcable_health(false, false, false, false, false, None, false, None);
+        let missing = evaluate_vbcable_health(
+            false, false, true, false, false, false, None, false, None, None,
+        );
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].verdict, Verdict::Fail);
         assert!(missing[0].fix.as_deref().unwrap().contains("vb-audio.com"));
@@ -820,16 +866,28 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
             Some(1.0),
             false,
+            Some(48_000),
             Some(48_000),
         );
         assert_eq!(healthy.len(), 1);
         assert_eq!(healthy[0].verdict, Verdict::Pass);
 
-        let degraded =
-            evaluate_vbcable_health(true, true, true, true, true, Some(0.2), true, Some(44_100));
+        let degraded = evaluate_vbcable_health(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            Some(0.2),
+            true,
+            Some(44_100),
+            Some(96_000),
+        );
         assert!(
             degraded
                 .iter()
@@ -850,10 +908,12 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
             false,
             Some(1.0),
             false,
+            Some(48_000),
             Some(48_000),
         );
         assert!(
@@ -861,27 +921,82 @@ mod tests {
                 .iter()
                 .any(|c| { c.label == "VB-CABLE output endpoint" && c.verdict == Verdict::Fail })
         );
+        let input_disabled = evaluate_vbcable_health(
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+            Some(1.0),
+            false,
+            Some(48_000),
+            Some(48_000),
+        );
+        assert!(
+            input_disabled
+                .iter()
+                .any(|c| c.label == "VB-CABLE input endpoint" && c.verdict == Verdict::Fail)
+        );
     }
 
     #[test]
     fn windows_firewall_evaluator_checks_both_ports_and_exe_match() {
-        let pass = evaluate_firewall_state(true, true, true, r"C:\Program Files\omamic\omamic.exe");
+        let pass = evaluate_firewall_state(
+            true,
+            true,
+            true,
+            true,
+            "Private",
+            r"C:\Program Files\omamic\omamic.exe",
+        );
         assert_eq!(pass.verdict, Verdict::Pass);
 
-        let missing_mdns =
-            evaluate_firewall_state(true, false, true, r"C:\Program Files\omamic\omamic.exe");
+        let missing_mdns = evaluate_firewall_state(
+            true,
+            false,
+            true,
+            true,
+            "Private",
+            r"C:\Program Files\omamic\omamic.exe",
+        );
         assert_eq!(missing_mdns.verdict, Verdict::Warn);
         assert!(missing_mdns.detail.contains("5353"));
 
-        let stale_exe =
-            evaluate_firewall_state(true, true, false, r"C:\Program Files\omamic\omamic.exe");
+        let stale_exe = evaluate_firewall_state(
+            true,
+            true,
+            false,
+            true,
+            "Private",
+            r"C:\Program Files\omamic\omamic.exe",
+        );
         assert_eq!(stale_exe.verdict, Verdict::Warn);
         assert!(
-            stale_exe
+            !stale_exe
                 .fix
                 .as_deref()
                 .unwrap()
                 .contains("omamic doctor --fix")
+        );
+        assert!(stale_exe.fix.as_deref().unwrap().contains("netsh"));
+
+        let wrong_profile = evaluate_firewall_state(
+            true,
+            true,
+            true,
+            false,
+            "Domain",
+            r"C:\Program Files\omamic\omamic.exe",
+        );
+        assert_eq!(wrong_profile.verdict, Verdict::Warn);
+        assert!(wrong_profile.detail.contains("Domain"));
+        assert!(
+            wrong_profile
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("Set-NetFirewallRule")
         );
     }
 }

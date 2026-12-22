@@ -1533,9 +1533,7 @@ impl DesktopCore {
                                 .unwrap_or_else(DisplayName::phone_fallback)
                         });
                     self.bump_generation();
-                    if let LeaseState::Owned(mut departing_session) =
-                        std::mem::replace(&mut self.lease, LeaseState::Free)
-                    {
+                    if let LeaseState::Owned(departing_session) = &mut self.lease {
                         departing_session.teardown_all(fx, None);
                     }
                     self.reset_voice_runtime_and_push(fx);
@@ -1571,19 +1569,23 @@ impl DesktopCore {
     }
 
     fn release(&mut self, now: MonoMs, conn: ConnId, req: ReqId, fx: &mut Vec<DesktopEffect>) {
-        let is_owner = matches!(&self.lease, LeaseState::Owned(session) if session.conn == conn);
-        if is_owner
-            && let LeaseState::Owned(mut session) =
-                std::mem::replace(&mut self.lease, LeaseState::Free)
-        {
+        let handover = match &mut self.lease {
+            LeaseState::Owned(session) if session.conn == conn => {
+                let op = session.session_op;
+                let name = session.name.clone();
+                session.teardown_all(fx, Some(Code::Busy));
+                Some((op, name))
+            }
+            _ => None,
+        };
+        let is_owner = handover.is_some();
+        if let Some((op, name)) = handover {
             self.bump_generation();
-            let op = session.session_op;
-            session.teardown_all(fx, Some(Code::Busy));
             self.reset_voice_runtime_and_push(fx);
             self.lease = LeaseState::HandingOver {
                 departing: conn,
                 departing_op: op,
-                departing_name: Some(session.name),
+                departing_name: Some(name),
                 pending_grant: None,
                 deadline: MonoMs(now.0.saturating_add(HANDOVER_TIMEOUT_MS)),
             };

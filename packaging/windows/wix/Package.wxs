@@ -1,0 +1,283 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  omamic Windows Installer (WiX Toolset v5)
+
+  PERMANENTLY LOCKED UpgradeCode — DO NOT CHANGE across releases:
+    6F7B8F2C-9E3A-4B54-A82E-2D9D61E5F1A3
+
+  Legal compliance:
+    VB-CABLE is VB-Audio Donationware and is NEVER vendored, committed, mirrored,
+    or embedded inside this MSI. When explicitly enabled (interactive UI default
+    or INSTALL_VBCABLE=1 on the command line) and VB-CABLE is not already
+    registered, the deferred elevated custom action runs:
+      omamic.exe internal setup-vbcable (with snapshot-restore flag)
+    which downloads VB-CABLE at install time from VB-Audio's official URL.
+
+  Model placement:
+    audio::voice::suppression::model_file searches %OMAMIC_DATA_DIR%,
+    <exe_dir>\..\share\omamic, and <exe_dir> (ProgramFiles64Folder\omamic).
+    DeepFilterNet3_onnx.tar.gz is installed directly in INSTALLFOLDER.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package
+      Name="omamic"
+      Manufacturer="omamic contributors"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="6F7B8F2C-9E3A-4B54-A82E-2D9D61E5F1A3"
+      Scope="perMachine"
+      InstallerVersion="500"
+      Language="1033">
+
+    <SummaryInformation
+        Description="omamic — Use your phone as a wireless microphone and PC audio monitor"
+        Manufacturer="omamic contributors" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+        AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Product icon and Add/Remove Programs metadata -->
+    <Icon Id="OmamicIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="OmamicIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/M4Marvin/omamic/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://omamic.m4marvin.com/" />
+
+    <!-- Optional autostart on sign-in (enabled by default; override with AUTOSTART=0) -->
+    <Property Id="AUTOSTART" Value="1" Secure="yes" />
+
+    <!--
+      Opt-in VB-CABLE install property:
+      - Unset by default so silent /qn installs skip VB-CABLE unless the caller
+        explicitly passes INSTALL_VBCABLE=1.
+      - Defaulted to 1 in the interactive UI sequence.
+    -->
+    <Property Id="INSTALL_VBCABLE" Secure="yes" />
+    <SetProperty
+        Id="INSTALL_VBCABLE"
+        Value="1"
+        Before="CostInitialize"
+        Sequence="ui"
+        Condition="NOT INSTALL_VBCABLE" />
+
+    <!-- Detect existing VB-CABLE kernel audio drivers -->
+    <Property Id="VBCABLE_INSTALLED_MME" Secure="yes">
+      <RegistrySearch
+          Id="SearchVBCableMME"
+          Root="HKLM"
+          Key="SYSTEM\CurrentControlSet\Services\VBAudioVACMME"
+          Name="ImagePath"
+          Type="raw"
+          Bitness="always64" />
+    </Property>
+    <Property Id="VBCABLE_INSTALLED_WDM" Secure="yes">
+      <RegistrySearch
+          Id="SearchVBCableWDM"
+          Root="HKLM"
+          Key="SYSTEM\CurrentControlSet\Services\VBAudioVACWDM"
+          Name="ImagePath"
+          Type="raw"
+          Bitness="always64" />
+    </Property>
+
+    <!-- Gracefully stop running omamic processes during upgrade/uninstall -->
+    <util:CloseApplication
+        Id="CloseOmamicExe"
+        Target="omamic.exe"
+        CloseMessage="yes"
+        RebootPrompt="no" />
+    <util:CloseApplication
+        Id="CloseOmamicWExe"
+        Target="omamicw.exe"
+        CloseMessage="yes"
+        RebootPrompt="no" />
+
+    <!-- Deferred elevated VB-CABLE setup helper (no bundled VB-CABLE binaries) -->
+    <CustomAction
+        Id="SetupVBCable"
+        FileRef="OmamicExe"
+        ExeCommand="internal setup-vbcable --snapshot-restore"
+        Execute="deferred"
+        Impersonate="no"
+ />
+
+    <InstallExecuteSequence>
+      <Custom
+          Action="SetupVBCable"
+          Before="InstallFinalize"
+          Condition="NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;" />
+      <ScheduleReboot
+          After="InstallFinalize"
+          Condition="NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;" />
+    </InstallExecuteSequence>
+
+    <!-- Standard WiX v5 install-directory wizard using GPL-3.0-or-later License.rtf -->
+    <?ifndef LicenseRtfPath?>
+      <?define LicenseRtfPath = "License.rtf" ?>
+    <?endif?>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="omamic" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="ProductFeature" Title="omamic" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="AutostartEntry" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <!-- Core CLI/daemon binary + scoped firewall rules (removed automatically on uninstall) -->
+      <Component Id="OmamicExeComponent" Guid="1A5C29E0-7D4F-4E93-9B62-4C8F1E3A7D10">
+        <File Id="OmamicExe" Source="$(var.BinDir)\omamic.exe" KeyPath="yes" />
+        <!-- WiX v5 FirewallException Profile accepts one enum value per rule;
+             use paired Private + Domain rules per port for Private/Domain coverage. -->
+        <fw:FirewallException
+            Id="OmamicAudioUdp47165"
+            Name="omamic Wireless Audio (UDP 47165)"
+            Description="Allows local-subnet wireless audio streaming between omamic phone app and desktop."
+            Program="[#OmamicExe]"
+            Protocol="udp"
+            Port="47165"
+            Profile="private"
+            Scope="localSubnet"
+            Action="allow"
+            Enabled="yes"
+            IgnoreFailure="yes" />
+        <fw:FirewallException
+            Id="OmamicAudioDomainUdp47165"
+            Name="omamic Wireless Audio Domain (UDP 47165)"
+            Description="Allows local-subnet wireless audio streaming for omamic on Domain networks."
+            Program="[#OmamicExe]"
+            Protocol="udp"
+            Port="47165"
+            Profile="domain"
+            Scope="localSubnet"
+            Action="allow"
+            Enabled="yes"
+            IgnoreFailure="yes" />
+        <fw:FirewallException
+            Id="OmamicMdnsUdp5353"
+            Name="omamic Local Discovery (mDNS UDP 5353)"
+            Description="Allows local-subnet mDNS discovery for omamic devices."
+            Program="[#OmamicExe]"
+            Protocol="udp"
+            Port="5353"
+            Profile="private"
+            Scope="localSubnet"
+            Action="allow"
+            Enabled="yes"
+            IgnoreFailure="yes" />
+        <fw:FirewallException
+            Id="OmamicMdnsDomainUdp5353"
+            Name="omamic Local Discovery Domain (mDNS UDP 5353)"
+            Description="Allows local-subnet mDNS discovery for omamic devices on Domain networks."
+            Program="[#OmamicExe]"
+            Protocol="udp"
+            Port="5353"
+            Profile="domain"
+            Scope="localSubnet"
+            Action="allow"
+            Enabled="yes"
+            IgnoreFailure="yes" />
+      </Component>
+
+      <!-- Windowless GUI/tray launcher -->
+      <Component Id="OmamicWExeComponent" Guid="7E2B41C8-3A65-4D12-8F94-2B6E9A0C5F31">
+        <File Id="OmamicWExe" Source="$(var.BinDir)\omamicw.exe" KeyPath="yes" />
+      </Component>
+
+      <!-- Application icon -->
+      <Component Id="OmamicIconComponent" Guid="3D8F62A4-5C19-4B78-A4E1-9F3C7B2D8E42">
+        <File Id="OmamicIconFile" Source="$(var.IconPath)" Name="omamic.ico" KeyPath="yes" />
+      </Component>
+
+      <?ifdef IconPngPath?>
+      <!-- PNG icon used for Windows toast notification IconUri -->
+      <Component Id="OmamicIconPngComponent" Guid="5F1E93B6-8D24-4C07-B2A5-7E4D1C8F6A53">
+        <File Id="OmamicIconPngFile" Source="$(var.IconPngPath)" Name="omamic.png" KeyPath="yes" />
+      </Component>
+      <?endif?>
+
+      <!-- License and third-party attribution files -->
+      <Component Id="LicenseComponent" Guid="9B4A17D2-6E38-4F51-9C73-3A8E2D5F1B64">
+        <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" Name="LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="ThirdPartyNoticesComponent" Guid="C27D58F4-1B92-4A63-8E15-6D9A3F4B2C75">
+        <File Id="ThirdPartyNoticesFile" Source="$(var.RepoRoot)\THIRD_PARTY_NOTICES" Name="THIRD_PARTY_NOTICES" KeyPath="yes" />
+      </Component>
+
+      <?ifdef ThirdPartyLicensesPath?>
+      <Component Id="ThirdPartyLicensesComponent" Guid="E49B31A6-2C75-4D89-A6F2-8B1E4C7D9A86">
+        <File Id="ThirdPartyLicensesFile" Source="$(var.ThirdPartyLicensesPath)" Name="THIRD_PARTY_LICENSES.txt" KeyPath="yes" />
+      </Component>
+      <?endif?>
+
+      <?ifdef ModelPath?>
+      <!-- DeepFilterNet3 model placed directly alongside omamic.exe (matches audio::voice::model_file) -->
+      <Component Id="DeepFilterNetModelComponent" Guid="6A8E42F1-9D37-4B26-8C54-1F7B9E3A5D97">
+        <File Id="DeepFilterNetModel" Source="$(var.ModelPath)" Name="DeepFilterNet3_onnx.tar.gz" KeyPath="yes" />
+      </Component>
+      <?endif?>
+
+      <!-- Machine PATH entry (removed automatically on uninstall) -->
+      <Component Id="OmamicPathComponent" Guid="D36F84B2-4E19-4C52-9A87-5E2C1B6F8A08">
+        <Environment
+            Id="OmamicPath"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="yes" />
+        <RegistryValue
+            Root="HKLM"
+            Key="Software\omamic"
+            Name="PathInstalled"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Start Menu shortcut with HKCU KeyPath for clean ICE38/ICE43/ICE57 validation -->
+    <Component Id="ApplicationShortcut" Directory="ProgramMenuFolder" Guid="4B9C73E5-8F21-4D64-A1E8-2C5F9B7D3E19">
+      <Shortcut
+          Id="OmamicStartMenuShortcut"
+          Name="omamic"
+          Description="Use your phone as a wireless microphone and PC audio monitor"
+          Target="[#OmamicWExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="OmamicIcon.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="omamic" />
+      </Shortcut>
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\omamic"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <!-- Optional Run-at-Sign-in entry (HKCU KeyPath for clean ICE38/ICE43/ICE57 validation) -->
+    <Component Id="AutostartEntry" Directory="INSTALLFOLDER" Guid="8F2A61D9-5C48-4E73-9B16-7D3E8A4C2F20" Condition="AUTOSTART = 1">
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Microsoft\Windows\CurrentVersion\Run"
+          Name="omamic"
+          Type="string"
+          Value="&quot;[INSTALLFOLDER]omamicw.exe&quot;"
+          KeyPath="yes" />
+    </Component>
+
+  </Package>
+</Wix>

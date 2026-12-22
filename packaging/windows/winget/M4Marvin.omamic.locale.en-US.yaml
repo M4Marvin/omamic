@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: M4Marvin.omamic
+PackageVersion: 0.7.0
+PackageLocale: en-US
+Publisher: omamic contributors
+PublisherUrl: https://github.com/M4Marvin/omamic
+PublisherSupportUrl: https://github.com/M4Marvin/omamic/issues
+PackageName: omamic
+PackageUrl: https://omamic.m4marvin.com/
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/M4Marvin/omamic/blob/main/LICENSE
+Copyright: Copyright (c) omamic contributors
+ShortDescription: Use your phone as a wireless microphone and PC audio monitor.
+Description: |-
+  omamic streams low-latency wireless audio between your phone and desktop over
+  your local network, with optional on-device noise suppression.
+
+  To use your phone as a microphone inside Windows calling apps, install the
+  free VB-CABLE virtual audio device directly from VB-Audio (offered as an
+  opt-in download during interactive installation; never bundled).
+Moniker: omamic
+Tags:
+  - audio
+  - microphone
+  - streaming
+  - wireless
+  - noise-suppression
+ReleaseNotesUrl: https://github.com/M4Marvin/omamic/releases/tag/v0.7.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

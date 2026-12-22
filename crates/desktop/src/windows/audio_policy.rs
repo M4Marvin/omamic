@@ -6,9 +6,11 @@
 
 use crate::internal::{
     AudioDefaultsSnapshot, AudioEndpointRecord, DEFAULT_BACKUP_FILE_NAME, EndpointRole,
-    VBCABLE_DEFAULT_ZIP_URL, VBCABLE_OFFICIAL_PAGE_URL, VBCABLE_REBOOT_MARKER,
+    PENDING_RESTORE_FILE_NAME, VBCABLE_DEFAULT_ZIP_URL, VBCABLE_OFFICIAL_PAGE_URL,
+    VBCABLE_PACK_SHA256, VBCABLE_REBOOT_MARKER, VBCABLE_SIGNER_SUBJECT_MARKERS,
     is_vbcable_capture_name, is_vbcable_render_name, parse_https_url, parse_vbcable_zip_url,
-    plan_default_restores, write_snapshot_file,
+    path_is_within_root, plan_default_restores, read_snapshot_file, should_write_defaults_backup,
+    verify_pinned_sha256, write_snapshot_file,
 };
 use crate::log::{info, warning};
 use std::collections::HashSet;
@@ -38,6 +40,11 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
+};
+use windows_sys::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+    WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+    WTD_UI_NONE, WinVerifyTrust,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
@@ -246,14 +253,58 @@ pub fn snapshot_defaults() -> Result<AudioDefaultsSnapshot> {
     })
 }
 
-/// Snapshots current defaults and persists them atomically to
-/// `<state_dir>/audio-defaults-backup.json`.
-pub fn backup_defaults_to_state_dir() -> Result<PathBuf> {
-    let snapshot = snapshot_defaults()?;
-    let path = crate::platform::directory()?.join(DEFAULT_BACKUP_FILE_NAME);
-    write_snapshot_file(&path, &snapshot)?;
-    info!("backed up Windows audio defaults to {}", path.display());
-    Ok(path)
+fn render_only_snapshot(snapshot: &AudioDefaultsSnapshot) -> AudioDefaultsSnapshot {
+    AudioDefaultsSnapshot {
+        captured_at_unix: snapshot.captured_at_unix,
+        render_console: snapshot.render_console.clone(),
+        render_communications: snapshot.render_communications.clone(),
+        capture_console: None,
+        capture_communications: None,
+    }
+}
+
+fn ensure_valid_defaults_backup() -> Result<()> {
+    let directory = crate::platform::directory()?;
+    let path = directory.join(DEFAULT_BACKUP_FILE_NAME);
+    let existing = read_snapshot_file(&path).ok();
+    let current = snapshot_defaults()?;
+    if should_write_defaults_backup(
+        existing.as_ref(),
+        &current,
+        &is_render_vbcable,
+        &is_capture_vbcable,
+    ) {
+        write_snapshot_file(&path, &current)?;
+        info!("backed up Windows audio defaults to {}", path.display());
+    }
+    Ok(())
+}
+
+/// Restores the saved pre-install playback defaults after a VB-CABLE reboot if needed.
+pub fn apply_pending_vbcable_restore() -> Result<bool> {
+    let pending_path = crate::platform::directory()?.join(PENDING_RESTORE_FILE_NAME);
+    if !pending_path.is_file() {
+        return Ok(false);
+    }
+    let snapshot = read_snapshot_file(&pending_path)?;
+    let current = snapshot_defaults()?;
+    let playback_hijacked = current
+        .render_console
+        .as_ref()
+        .is_some_and(is_render_vbcable)
+        || current
+            .render_communications
+            .as_ref()
+            .is_some_and(is_render_vbcable);
+    if playback_hijacked {
+        let restored = restore_defaults(&render_only_snapshot(&snapshot))?;
+        info!(
+            "applied pending VB-CABLE playback restore ({}) and clearing marker",
+            restored.len()
+        );
+    }
+    fs::remove_file(&pending_path)?;
+    Ok(true)
 }
 
 /// Restores saved default endpoints when VB-CABLE replaced the user's prior default speaker or
@@ -334,10 +385,6 @@ pub fn restore_defaults(snapshot: &AudioDefaultsSnapshot) -> Result<Vec<String>>
 /// Backs up prior default endpoints to `<state_dir>/audio-defaults-backup.json` and sets
 /// VB-CABLE's `CABLE Output` capture endpoint as the default Windows microphone for all roles.
 pub fn set_default_omamic_mic() -> bool {
-    if let Err(err) = backup_defaults_to_state_dir() {
-        warning!("could not back up prior audio defaults before changing default mic: {err}");
-    }
-
     let _com = ComGuard::init();
     let Ok(enumerator) = create_enumerator() else {
         return false;
@@ -346,6 +393,9 @@ pub fn set_default_omamic_mic() -> bool {
     let Some(target) = capture_devices.into_iter().find(is_capture_vbcable) else {
         return false;
     };
+    if let Err(err) = ensure_valid_defaults_backup() {
+        warning!("could not back up prior audio defaults before changing default mic: {err}");
+    }
 
     // SAFETY: instantiates `CPolicyConfigClient` COM object for setting default capture endpoint.
     let Ok(policy): windows::core::Result<IPolicyConfig> =
@@ -444,25 +494,39 @@ fn download_https_winhttp(url: &str, max_bytes: usize, timeout_ms: i32) -> Resul
     let secure_protocols: u32 =
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     // SAFETY: restricts TLS protocol versions on the session handle to TLS 1.2/1.3.
-    let _ = unsafe {
+    if unsafe {
         WinHttpSetOption(
             session.0,
             WINHTTP_OPTION_SECURE_PROTOCOLS,
             std::ptr::from_ref(&secure_protocols).cast::<c_void>(),
             std::mem::size_of::<u32>() as u32,
         )
-    };
+    } == 0
+    {
+        return Err(format!(
+            "WinHttpSetOption(SECURE_PROTOCOLS) failed: {}",
+            std::io::Error::last_os_error()
+        )
+        .into());
+    }
 
     let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     // SAFETY: prevents HTTPS-to-HTTP redirect downgrades on the session handle.
-    let _ = unsafe {
+    if unsafe {
         WinHttpSetOption(
             session.0,
             WINHTTP_OPTION_REDIRECT_POLICY,
             std::ptr::from_ref(&redirect_policy).cast::<c_void>(),
             std::mem::size_of::<u32>() as u32,
         )
-    };
+    } == 0
+    {
+        return Err(format!(
+            "WinHttpSetOption(REDIRECT_POLICY) failed: {}",
+            std::io::Error::last_os_error()
+        )
+        .into());
+    }
 
     // SAFETY: connects to the target HTTPS host and port.
     let connect = WinHttpHandle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
@@ -585,35 +649,77 @@ fn create_secure_temp_dir() -> Result<TempDirGuard> {
     Ok(TempDirGuard(path))
 }
 
+fn system32_path(relative: &str) -> Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or("SystemRoot is unavailable")?;
+    let path = PathBuf::from(root).join("System32").join(relative);
+    if !path.is_file() {
+        return Err(format!("required system tool not found: {}", path.display()).into());
+    }
+    Ok(path)
+}
+
+fn validate_extracted_tree(root: &Path) -> Result<()> {
+    fn walk(dir: &Path, root: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "VB-CABLE archive contains a symlink; refusing to use {}",
+                    path.display()
+                )
+                .into());
+            }
+            if meta.is_dir() {
+                walk(&path, root)?;
+            } else if !path_is_within_root(root, &path) {
+                return Err(format!(
+                    "VB-CABLE archive extracted outside target directory: {}",
+                    path.display()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    walk(root, root)
+}
+
 fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     fs::create_dir_all(dest_dir)?;
-    let tar_ok = Command::new("tar.exe")
-        .arg("-xf")
-        .arg(zip_path)
-        .arg("-C")
-        .arg(dest_dir)
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if tar_ok {
-        return Ok(());
+    let tar_ok = system32_path("tar.exe").is_ok_and(|tar| {
+        Command::new(tar)
+            .arg("-xf")
+            .arg(zip_path)
+            .arg("-C")
+            .arg(dest_dir)
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    if !tar_ok {
+        let ps_status = system32_path(r"WindowsPowerShell\v1.0\powershell.exe").and_then(|powershell| {
+            Command::new(powershell)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -LiteralPath $env:OMAMIC_ZIP_PATH -DestinationPath $env:OMAMIC_EXTRACT_DIR -Force",
+                ])
+                .env("OMAMIC_ZIP_PATH", zip_path)
+                .env("OMAMIC_EXTRACT_DIR", dest_dir)
+                .stdin(Stdio::null())
+                .status()
+                .map_err(Into::into)
+        })?;
+        if !ps_status.success() {
+            return Err(format!("failed to extract VB-CABLE archive (status: {ps_status})").into());
+        }
     }
-
-    let ps_status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Expand-Archive -LiteralPath $env:OMAMIC_ZIP_PATH -DestinationPath $env:OMAMIC_EXTRACT_DIR -Force",
-        ])
-        .env("OMAMIC_ZIP_PATH", zip_path)
-        .env("OMAMIC_EXTRACT_DIR", dest_dir)
-        .stdin(Stdio::null())
-        .status()?;
-    if !ps_status.success() {
-        return Err(format!("failed to extract VB-CABLE archive (status: {ps_status})").into());
-    }
-    Ok(())
+    validate_extracted_tree(dest_dir)
 }
 
 fn find_vbcable_setup_exe(root: &Path) -> Option<PathBuf> {
@@ -629,6 +735,76 @@ fn find_vbcable_setup_exe(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn verify_vbcable_signature(setup_exe: &Path) -> Result<()> {
+    let path_w = wide(&setup_exe.to_string_lossy());
+    // SAFETY: all-zero WINTRUST_FILE_INFO is a valid empty struct before fields are set below.
+    let mut file_info: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
+    file_info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+    file_info.pcwszFilePath = path_w.as_ptr();
+    // SAFETY: all-zero WINTRUST_DATA is a valid empty struct before fields are set below.
+    let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.Anonymous.pFile = &mut file_info;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    data.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `file_info` and `data` are valid, properly sized and live for the call.
+    let status = unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast::<c_void>(),
+        )
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closes the WinVerifyTrust state opened by the verify call above.
+    let _ = unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast::<c_void>(),
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "VBCABLE_Setup_x64.exe failed Authenticode WinVerifyTrust (0x{:08x}); refusing to execute. Download manually from {VBCABLE_OFFICIAL_PAGE_URL}",
+            status as u32
+        )
+        .into());
+    }
+
+    let powershell = system32_path(r"WindowsPowerShell\v1.0\powershell.exe")?;
+    let script = "$sig = Get-AuthenticodeSignature -LiteralPath $env:OMAMIC_VBCABLE_EXE; if ($sig.Status -ne 'Valid') { Write-Error ('signature status: ' + $sig.Status); exit 2 }; $sig.SignerCertificate.Subject";
+    let output = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("OMAMIC_VBCABLE_EXE", setup_exe)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "Authenticode signer inspection failed for VBCABLE_Setup_x64.exe ({}); refusing to execute. Download manually from {VBCABLE_OFFICIAL_PAGE_URL}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let subject = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let lower = subject.to_ascii_lowercase();
+    if !VBCABLE_SIGNER_SUBJECT_MARKERS
+        .iter()
+        .all(|marker| lower.contains(marker))
+    {
+        return Err(format!(
+            "VBCABLE_Setup_x64.exe signer certificate '{subject}' is not VB-Audio (expected BUREL VINCENT Entrepreneur individuel); refusing to execute. Download manually from {VBCABLE_OFFICIAL_PAGE_URL}"
+        )
+        .into());
+    }
+    info!("verified VBCABLE_Setup_x64.exe Authenticode signer: {subject}");
+    Ok(())
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::ExitStatus> {
@@ -669,28 +845,6 @@ pub fn setup_vbcable(snapshot_restore: bool) -> Result<ExitCode> {
     );
 
     let temp = create_secure_temp_dir()?;
-    let saved_snapshot = if snapshot_restore {
-        match snapshot_defaults() {
-            Ok(snap) => {
-                let snap_path = temp.0.join("audio-defaults-before-vbcable.json");
-                if let Err(err) = write_snapshot_file(&snap_path, &snap) {
-                    warning!("failed to persist pre-install audio snapshot: {err}");
-                } else {
-                    info!(
-                        "saved pre-install audio defaults to {}",
-                        snap_path.display()
-                    );
-                }
-                Some(snap)
-            }
-            Err(err) => {
-                warning!("could not capture pre-install audio defaults: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     let zip_bytes = match download_https_winhttp(
         VBCABLE_DEFAULT_ZIP_URL,
@@ -725,6 +879,13 @@ pub fn setup_vbcable(snapshot_restore: bool) -> Result<ExitCode> {
         }
     };
 
+    if !verify_pinned_sha256(&zip_bytes, VBCABLE_PACK_SHA256) {
+        return Err(format!(
+            "downloaded VB-CABLE archive SHA-256 does not match pinned Pack46 digest; refusing to extract or execute. Download manually from {VBCABLE_OFFICIAL_PAGE_URL}"
+        )
+        .into());
+    }
+
     let zip_path = temp.0.join("VBCABLE_Driver_Pack.zip");
     let mut zip_file = fs::File::create(&zip_path)?;
     zip_file.write_all(&zip_bytes)?;
@@ -736,6 +897,35 @@ pub fn setup_vbcable(snapshot_restore: bool) -> Result<ExitCode> {
 
     let setup_exe = find_vbcable_setup_exe(&extract_dir)
         .ok_or("VBCABLE_Setup_x64.exe not found inside extracted VB-CABLE archive")?;
+    verify_vbcable_signature(&setup_exe)?;
+
+    let saved_snapshot = if snapshot_restore {
+        match snapshot_defaults() {
+            Ok(snap) => {
+                match crate::platform::directory().map(|dir| dir.join(PENDING_RESTORE_FILE_NAME)) {
+                    Ok(snap_path) => {
+                        if let Err(err) = write_snapshot_file(&snap_path, &snap) {
+                            warning!("failed to persist durable pre-install audio snapshot: {err}");
+                        } else {
+                            info!(
+                                "saved durable pre-install audio defaults to {}",
+                                snap_path.display()
+                            );
+                        }
+                    }
+                    Err(err) => warning!("could not resolve state dir for pending restore: {err}"),
+                }
+                Some(snap)
+            }
+            Err(err) => {
+                warning!("could not capture pre-install audio defaults: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut cmd = Command::new(&setup_exe);
     cmd.args(["-i", "-h"]).stdin(Stdio::null());
     if let Some(parent) = setup_exe.parent() {
@@ -744,14 +934,14 @@ pub fn setup_vbcable(snapshot_restore: bool) -> Result<ExitCode> {
     let status = run_with_timeout(&mut cmd, VBCABLE_SETUP_TIMEOUT)?;
     info!("VBCABLE_Setup_x64.exe exited with status: {status}");
 
-    if let Some(snapshot) = saved_snapshot.as_ref()
-        && let Err(err) = restore_defaults(snapshot)
-    {
-        warning!("could not restore prior default audio endpoints after VB-CABLE install: {err}");
-    }
-
     if !status.success() && status.code() != Some(3010) {
         return Err(format!("VB-CABLE installer failed with status: {status}").into());
+    }
+
+    if let Some(snapshot) = saved_snapshot.as_ref()
+        && let Err(err) = restore_defaults(&render_only_snapshot(snapshot))
+    {
+        warning!("could not restore prior playback audio endpoints after VB-CABLE install: {err}");
     }
 
     println!("{VBCABLE_REBOOT_MARKER}");

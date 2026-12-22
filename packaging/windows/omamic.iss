@@ -22,6 +22,7 @@ Source: "{#BinDir}\omamic.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\omamicw.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\model\DeepFilterNet3_onnx.tar.gz"; DestDir: "{app}"
 Source: "..\..\fastlane\metadata\android\en-US\images\icon.png"; DestDir: "{app}"; DestName: "omamic.png"
+Source: "omamic.ico"; DestDir: "{app}"; DestName: "omamic.ico"
 Source: "..\..\LICENSE"; DestDir: "{app}"
 Source: "..\..\THIRD_PARTY_NOTICES"; DestDir: "{app}"
 Source: "..\..\licenses\desktop.txt"; DestDir: "{app}"; DestName: "THIRD_PARTY_LICENSES.txt"

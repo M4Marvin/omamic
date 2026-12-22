@@ -29,8 +29,7 @@ use std::{
 use wasapi::{DeviceEnumerator, DeviceEventCallbacks, Direction, Role, SampleType, WaveFormat};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_RATEADJUST,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClockAdjustment,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
     IAudioRenderClient,
 };
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -352,7 +351,6 @@ struct Render {
     // Keep COM interfaces before `event` so they stop and drop before CloseHandle.
     client: IAudioClient,
     render: IAudioRenderClient,
-    clock_adjust: Option<IAudioClockAdjustment>,
     event: Signal,
     buffer_frames: u32,
     bytes_per_frame: usize,
@@ -361,17 +359,12 @@ impl Render {
     fn try_init(
         device: &wasapi::Device,
         format: &WaveFormat,
-        with_rate_adjust: bool,
-    ) -> std::result::Result<(IAudioClient, Option<IAudioClockAdjustment>), wasapi::WasapiError>
-    {
+    ) -> std::result::Result<IAudioClient, wasapi::WasapiError> {
         let wrapper = device.get_iaudioclient()?;
         let client = wrapper.as_iaudioclient().clone();
-        let mut stream_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        let stream_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
             | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-        if with_rate_adjust {
-            stream_flags |= AUDCLNT_STREAMFLAGS_RATEADJUST;
-        }
         // SAFETY: `client` is a fresh uninitialized shared-mode IAudioClient and
         // `format` stays alive for the duration of the call.
         unsafe {
@@ -384,13 +377,7 @@ impl Render {
                 None,
             )?;
         }
-        let clock_adjust = if with_rate_adjust {
-            // SAFETY: `client` was initialized with AUDCLNT_STREAMFLAGS_RATEADJUST.
-            unsafe { client.GetService::<IAudioClockAdjustment>() }.ok()
-        } else {
-            None
-        };
-        Ok((client, clock_adjust))
+        Ok(client)
     }
 
     fn open() -> Result<Self> {
@@ -406,41 +393,8 @@ impl Render {
             .ok_or("VB-CABLE is not installed; install VB-CABLE and select CABLE Output in calling apps (listen-back remains available)")?;
         let format = WaveFormat::new(32, 32, SampleType::Float, pcm::RATE as usize, 2, None);
         let bytes_per_frame = format.get_blockalign() as usize;
-        let (client, clock_adjust) = match Self::try_init(&device, &format, true) {
-            Ok((client, clock_adjust)) => {
-                if clock_adjust.is_none() {
-                    warning!(
-                        "VB-CABLE IAudioClockAdjustment unavailable; using software clock skew controller"
-                    );
-                }
-                (client, clock_adjust)
-            }
-            Err(rate_err) => {
-                let kind = match &rate_err {
-                    wasapi::WasapiError::Windows(win_err) => {
-                        wasapi_policy::classify_wasapi_hresult(win_err.code().0)
-                    }
-                    _ => WasapiErrorKind::Other,
-                };
-                if matches!(
-                    kind,
-                    WasapiErrorKind::DeviceInUse
-                        | WasapiErrorKind::DeviceInvalidated
-                        | WasapiErrorKind::ServiceNotRunning
-                ) {
-                    return Err(wrap_wasapi_error(
-                        "VB-CABLE render initialization failed",
-                        rate_err,
-                    ));
-                }
-                warning!(
-                    "VB-CABLE RATEADJUST unavailable ({rate_err}); falling back to shared autoconvert render"
-                );
-                Self::try_init(&device, &format, false).map_err(|err| {
-                    wrap_wasapi_error("VB-CABLE render initialization failed", err)
-                })?
-            }
-        };
+        let client = Self::try_init(&device, &format)
+            .map_err(|err| wrap_wasapi_error("VB-CABLE render initialization failed", err))?;
         let event = Signal::new()?;
         let raw_event = windows::Win32::Foundation::HANDLE(event.0);
         // SAFETY: `event` is stored after `client` and stays valid until after `client` drops.
@@ -454,7 +408,6 @@ impl Render {
         Ok(Self {
             client,
             render,
-            clock_adjust,
             event,
             buffer_frames,
             bytes_per_frame,
@@ -484,19 +437,6 @@ impl Render {
         // SAFETY: releases the exact frame count acquired above.
         unsafe { self.render.ReleaseBuffer(frames_u32, 0)? };
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn set_sample_rate(&self, rate: f32) -> Result<bool> {
-        let Some(clock_adjust) = self.clock_adjust.as_ref() else {
-            return Ok(false);
-        };
-        if !rate.is_finite() || rate <= 0.0 {
-            return Err("invalid sample rate for IAudioClockAdjustment".into());
-        }
-        // SAFETY: `clock_adjust` comes from this RATEADJUST stream and `rate` is finite and positive.
-        unsafe { clock_adjust.SetSampleRate(rate)? };
-        Ok(true)
     }
 }
 impl Drop for Render {
@@ -1163,25 +1103,6 @@ fn serve(
                                 generation,
                                 route: current_route.clone(),
                             });
-                        } else if matches!(
-                            supervisor.state(),
-                            SupervisorState::Rebinding { reason, .. } if reason == "power_resume"
-                        ) {
-                            if let Some(cap) = capture.as_ref() {
-                                dispatch_supervisor(
-                                    supervisor,
-                                    Some(&ui),
-                                    SupervisorEvent::Running {
-                                        endpoint_id: Some(cap.id.clone()),
-                                    },
-                                );
-                            } else if render.is_some() {
-                                dispatch_supervisor(
-                                    supervisor,
-                                    Some(&ui),
-                                    SupervisorEvent::Running { endpoint_id: None },
-                                );
-                            }
                         }
                     }
                     Ready::CaptureOpened {

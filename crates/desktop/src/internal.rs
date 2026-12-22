@@ -21,7 +21,14 @@ pub const VBCABLE_DEFAULT_ZIP_URL: &str =
 #[cfg(windows)]
 pub const VBCABLE_REBOOT_MARKER: &str = "VBCABLE_REBOOT_REQUIRED=1";
 #[cfg(windows)]
+pub const VBCABLE_PACK_SHA256: &str =
+    "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90";
+#[cfg(windows)]
+pub const VBCABLE_SIGNER_SUBJECT_MARKERS: &[&str] = &["burel vincent", "entrepreneur individuel"];
+#[cfg(windows)]
 pub const DEFAULT_BACKUP_FILE_NAME: &str = "audio-defaults-backup.json";
+#[cfg(windows)]
+pub const PENDING_RESTORE_FILE_NAME: &str = "pending-vbcable-restore.json";
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +145,9 @@ fn plan_flow_restores(
         && is_vbcable(current)
         && saved.id != current.id
     {
-        let comm_matches_console = pair.saved_comm.is_none_or(|comm| comm.id == saved.id);
+        let current_comm_replaced = pair.current_comm.is_none_or(is_vbcable);
+        let comm_matches_console =
+            current_comm_replaced && pair.saved_comm.is_none_or(|comm| comm.id == saved.id);
         if is_available(&saved.id) {
             let roles = if comm_matches_console {
                 handled_comm = true;
@@ -183,6 +192,64 @@ fn plan_flow_restores(
             ));
         }
     }
+}
+
+/// Returns true when a snapshot contains at least one non-VB-CABLE endpoint worth preserving.
+#[cfg(any(windows, test))]
+pub fn snapshot_has_non_vbcable_endpoint(
+    snapshot: &AudioDefaultsSnapshot,
+    is_render_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool,
+    is_capture_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool,
+) -> bool {
+    let keep = |record: &Option<AudioEndpointRecord>,
+                is_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool| {
+        record
+            .as_ref()
+            .is_some_and(|endpoint| !is_vbcable(endpoint))
+    };
+    keep(&snapshot.render_console, is_render_vbcable)
+        || keep(&snapshot.render_communications, is_render_vbcable)
+        || keep(&snapshot.capture_console, is_capture_vbcable)
+        || keep(&snapshot.capture_communications, is_capture_vbcable)
+}
+
+/// Preserves the first good original defaults snapshot instead of overwriting it later.
+#[cfg(any(windows, test))]
+pub fn should_write_defaults_backup(
+    existing: Option<&AudioDefaultsSnapshot>,
+    current: &AudioDefaultsSnapshot,
+    is_render_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool,
+    is_capture_vbcable: &dyn Fn(&AudioEndpointRecord) -> bool,
+) -> bool {
+    if existing.is_some_and(|snapshot| {
+        snapshot_has_non_vbcable_endpoint(snapshot, is_render_vbcable, is_capture_vbcable)
+    }) {
+        return false;
+    }
+    snapshot_has_non_vbcable_endpoint(current, is_render_vbcable, is_capture_vbcable)
+}
+
+/// Returns true when `candidate` canonicalizes strictly inside `root`.
+#[cfg(any(windows, test))]
+pub fn path_is_within_root(root: &Path, candidate: &Path) -> bool {
+    let (Ok(root), Ok(candidate)) = (root.canonicalize(), candidate.canonicalize()) else {
+        return false;
+    };
+    candidate.starts_with(root)
+}
+
+/// Computes SHA-256 hex digest used to pin downloaded installer archives.
+#[cfg(any(windows, test))]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Verifies a downloaded payload against a pinned lowercase SHA-256 digest.
+#[cfg(any(windows, test))]
+pub fn verify_pinned_sha256(bytes: &[u8], expected_hex: &str) -> bool {
+    sha256_hex(bytes).eq_ignore_ascii_case(expected_hex.trim())
 }
 
 /// Computes which default audio endpoints should be restored after VB-CABLE installation.
@@ -578,6 +645,112 @@ mod tests {
         assert_eq!(actions[1].flow, EndpointFlow::Capture);
         assert_eq!(actions[1].target.id, "{mic-b}");
         assert_eq!(actions[1].roles, ROLES_COMMUNICATIONS);
+    }
+
+    #[test]
+    fn restore_plan_does_not_add_communications_when_saved_comm_absent_and_current_comm_physical() {
+        let saved = AudioDefaultsSnapshot {
+            captured_at_unix: 1_700_000_000,
+            render_console: rec("{spk}", "Speakers (Realtek)"),
+            render_communications: None,
+            capture_console: rec("{mic}", "Desk Mic"),
+            capture_communications: None,
+        };
+        let current = AudioDefaultsSnapshot {
+            captured_at_unix: 1_700_000_010,
+            render_console: rec("{vbc-r}", "CABLE Input (VB-Audio Virtual Cable)"),
+            render_communications: rec("{headset}", "Physical Headset"),
+            capture_console: rec("{vbc-c}", "CABLE Output (VB-Audio Virtual Cable)"),
+            capture_communications: rec("{webcam}", "Physical Webcam Mic"),
+        };
+
+        let (actions, warnings) = plan_default_restores(
+            &saved,
+            &current,
+            &|r| is_vbcable_render_name(&r.friendly_name),
+            &|r| is_vbcable_capture_name(&r.friendly_name),
+            &|_| true,
+        );
+        assert!(warnings.is_empty());
+        let render_action = actions
+            .iter()
+            .find(|action| action.flow == EndpointFlow::Render)
+            .expect("render console restore planned");
+        assert_eq!(render_action.roles, ROLES_CONSOLE_MULTIMEDIA);
+        assert_eq!(render_action.target.id, "{spk}");
+        assert!(
+            !actions
+                .iter()
+                .any(|action| action.roles.contains(&EndpointRole::Communications)),
+            "physical communications endpoints must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn defaults_backup_is_preserved_and_never_saved_as_all_vbcable() {
+        let physical = AudioDefaultsSnapshot {
+            captured_at_unix: 1,
+            render_console: rec("{spk}", "Speakers"),
+            render_communications: rec("{spk}", "Speakers"),
+            capture_console: rec("{mic}", "Desk Mic"),
+            capture_communications: rec("{mic}", "Desk Mic"),
+        };
+        let vbcable = AudioDefaultsSnapshot {
+            captured_at_unix: 2,
+            render_console: rec("{vbc-r}", "CABLE Input"),
+            render_communications: rec("{vbc-r}", "CABLE Input"),
+            capture_console: rec("{vbc-c}", "CABLE Output"),
+            capture_communications: rec("{vbc-c}", "CABLE Output"),
+        };
+        let render = |r: &AudioEndpointRecord| is_vbcable_render_name(&r.friendly_name);
+        let capture = |r: &AudioEndpointRecord| is_vbcable_capture_name(&r.friendly_name);
+        assert!(!should_write_defaults_backup(
+            Some(&physical),
+            &vbcable,
+            &render,
+            &capture
+        ));
+        assert!(!should_write_defaults_backup(
+            None, &vbcable, &render, &capture
+        ));
+        assert!(should_write_defaults_backup(
+            None, &physical, &render, &capture
+        ));
+        assert!(should_write_defaults_backup(
+            Some(&vbcable),
+            &physical,
+            &render,
+            &capture
+        ));
+    }
+
+    #[test]
+    fn pinned_sha256_and_path_containment_helpers_work() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(verify_pinned_sha256(
+            b"abc",
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        ));
+        assert!(!verify_pinned_sha256(
+            b"abd",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+
+        let root = temp_dir("path-root");
+        let inside = root.join("nested").join("file.bin");
+        fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        fs::write(&inside, b"ok").unwrap();
+        let outside = temp_dir("path-outside").join("escape.bin");
+        fs::write(&outside, b"no").unwrap();
+        assert!(path_is_within_root(&root, &inside));
+        assert!(!path_is_within_root(&root, &outside));
+        let _ = fs::remove_dir_all(&root);
+        if let Some(parent) = outside.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
     }
 
     #[test]

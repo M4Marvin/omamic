@@ -101,17 +101,6 @@ fn apply_filter_plan(
 }
 
 impl Publisher {
-    /// Starts an mDNS publisher restricted to `ranked_ipv4s` with `excluded_ifaces` disabled.
-    pub fn try_new_with_interfaces(
-        name: &str,
-        id: &str,
-        port: u16,
-        ranked_ipv4s: &[Ipv4Addr],
-        excluded_ifaces: &[String],
-    ) -> omamic_core::transport::Result<Self> {
-        Self::try_new_with_bind(name, id, port, ranked_ipv4s, excluded_ifaces, None)
-    }
-
     pub fn try_new_with_bind(
         name: &str,
         id: &str,
@@ -140,22 +129,6 @@ impl Publisher {
         Ok(Self(Some(daemon)))
     }
 
-    /// Async wrapper around [`Self::try_new_with_interfaces`].
-    pub async fn start_with_interfaces(
-        name: &str,
-        id: &str,
-        port: u16,
-        ranked_ipv4s: Vec<Ipv4Addr>,
-        excluded_ifaces: Vec<String>,
-    ) -> omamic_core::transport::Result<Self> {
-        let name = name.to_owned();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            Self::try_new_with_interfaces(&name, &id, port, &ranked_ipv4s, &excluded_ifaces)
-        })
-        .await?
-    }
-
     pub async fn start_with_bind(
         name: &str,
         id: &str,
@@ -180,10 +153,6 @@ impl Publisher {
             )
         })
         .await?
-    }
-
-    pub async fn start(name: &str, id: &str, port: u16) -> omamic_core::transport::Result<Self> {
-        Self::start_with_bind(name, id, port, None).await
     }
 }
 impl Drop for Publisher {

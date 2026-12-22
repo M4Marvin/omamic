@@ -512,15 +512,6 @@ pub fn best_lan_ipv4(bind_override: Option<IpAddr>) -> Ipv4Addr {
     select_best_lan_ipv4(&enumerate_system_interfaces(), bind_override)
 }
 
-/// Returns all ranked non-excluded IPv4 addresses on the current host in priority order.
-pub fn ranked_ipv4s() -> Vec<Ipv4Addr> {
-    system_interface_report()
-        .ranked
-        .into_iter()
-        .map(|entry| entry.info.ipv4)
-        .collect()
-}
-
 /// Returns the names of hard-excluded interfaces, excluding any NIC that also has a ranked address.
 pub fn excluded_interface_names_from_report(report: &InterfaceReport) -> Vec<String> {
     let mut names = Vec::new();
@@ -534,11 +525,6 @@ pub fn excluded_interface_names_from_report(report: &InterfaceReport) -> Vec<Str
         }
     }
     names
-}
-
-/// Returns the names of all hard-excluded interfaces on the current host.
-pub fn excluded_interface_names() -> Vec<String> {
-    excluded_interface_names_from_report(&system_interface_report())
 }
 
 /// Returns the mDNS publication inputs for an optional explicit bind address.

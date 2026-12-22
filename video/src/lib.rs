@@ -920,7 +920,7 @@ impl Scene for PosterWave {
 
         fframes::svgr!(
             <g opacity={title_o} transform={Transform::translate(0.0, title_ty)}>
-                <text x="300" y="214" font-family={SANS} font-size="92" font-weight="700" fill={POSTER_TITLE}>"omamic 0.7.0"</text>
+                <text x="300" y="214" font-family={SANS} font-size="92" font-weight="700" fill={POSTER_TITLE}>"omamic 0.9.0"</text>
             </g>
             <g opacity={sub_o} transform={Transform::translate(0.0, sub_ty)}>
                 <text x="305" y="290" font-family={SANS} font-size="40" fill={POSTER_SUB}>"Your phone is now a broadcast mic"</text>

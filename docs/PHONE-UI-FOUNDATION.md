@@ -131,7 +131,7 @@ Additional mapping facts: `Failure.Display` prints `detail` for `Internal` and `
 
 ### 2.1 Build, flavors, and platform constraints
 
-- Application ID `audio.omamic`; compileSdk 37; targetSdk 37; buildTools 36.0.0; NDK 28.2.13676358 (overridable via `OMAMIC_ANDROID_NDK_VERSION`); JDK 17; CMake 3.22.1; versionCode 7; versionName `0.7.0` (`android/app/build.gradle.kts:23-35,95-98`).
+- Application ID `audio.omamic`; compileSdk 37; targetSdk 37; buildTools 36.0.0; NDK 28.2.13676358 (overridable via `OMAMIC_ANDROID_NDK_VERSION`); JDK 17; CMake 3.22.1; versionCode 8; versionName `0.9.0` (`android/app/build.gradle.kts:23-35,95-98`).
 - `minSdk` defaults to 23, overridable via `OMAMIC_ANDROID_MIN_API`; `foss` flavor uses that value; `play` flavor uses `maxOf(minSdk, 24)` (`android/app/build.gradle.kts:12,57-67`).
 - Native ABIs default to `arm64-v8a` (`aarch64-linux-android`) and `x86_64` (`x86_64-linux-android`), overridable via `OMAMIC_ANDROID_TARGETS` (`android/app/build.gradle.kts:13-14,37`).
 - `play` flavor adds Google Mobile Ads and Google User Messaging Platform dependencies and AdMob metadata; release Play builds require valid `OMAMIC_ADMOB_APP_ID` and `OMAMIC_ADMOB_BANNER_ID` via `checkAdMobIds` (`android/app/build.gradle.kts:18-21,61-66,112-113,348-375`; `android/app/src/play/AndroidManifest.xml:3-8`). `foss` has no ads dependencies (`android/app/src/foss/java/audio/omamic/Ads.kt:6-12`).

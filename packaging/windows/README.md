@@ -51,14 +51,14 @@ Prerequisites on Windows (or the `windows` Forgejo Actions runner used by `.forg
 ```powershell
 # Release build (requires DeepFilterNet3_onnx.tar.gz)
 pwsh -File packaging\windows\wix\build-msi.ps1 `
-  -Version 0.7.0 `
+  -Version 0.9.0 `
   -BinDir target\x86_64-pc-windows-msvc\dist `
   -ModelPath target\model\DeepFilterNet3_onnx.tar.gz `
   -OutDir dist
 
 # Smoke build without the model archive
 pwsh -File packaging\windows\wix\build-msi.ps1 `
-  -Version 0.7.0 `
+  -Version 0.9.0 `
   -BinDir target\x86_64-pc-windows-msvc\dist `
   -OutDir dist `
   -AllowMissingModel

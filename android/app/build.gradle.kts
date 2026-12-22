@@ -32,7 +32,7 @@ android {
         minSdk = minimumAndroidApi
         targetSdk = 37
         // Play never allows a versionCode to be reused; bump it on every release.
-        versionCode = 7
+        versionCode = 8
         versionName = workspaceVersion.get()
 
 

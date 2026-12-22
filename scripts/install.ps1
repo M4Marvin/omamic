@@ -662,7 +662,7 @@ function Resolve-ReleaseTag {
     if ($RequestedVersion -ne 'latest' -and -not [string]::IsNullOrWhiteSpace($RequestedVersion)) {
         $normalized = $RequestedVersion.Trim()
         if ($normalized -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.\-]+)?$') {
-            throw "Invalid -Version value '$RequestedVersion'. Expected 'latest' or semantic version such as '0.7.0' or 'v0.7.0'."
+            throw "Invalid -Version value '$RequestedVersion'. Expected 'latest' or semantic version such as '0.9.0' or 'v0.9.0'."
         }
         if ($normalized -notlike 'v*') {
             $normalized = "v$normalized"

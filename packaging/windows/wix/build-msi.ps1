@@ -68,7 +68,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = $VersionLine.Matches[0].Groups[1].Value
 }
 
-# Normalize leading 'v' prefix (e.g. v0.7.0 -> 0.7.0)
+# Normalize leading 'v' prefix (e.g. v0.9.0 -> 0.9.0)
 $ProductVersion = $Version.TrimStart('v', 'V')
 if ($ProductVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
     throw "Invalid numeric WiX ProductVersion '$ProductVersion' (expected M.m.p or M.m.p.b)."

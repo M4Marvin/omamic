@@ -6,7 +6,7 @@ set -eu
 # before extraction or sudo, single-sudo system installs, and self-contained --uninstall.
 
 REPO="M4Marvin/omamic"
-DEFAULT_VERSION="0.7.0"
+DEFAULT_VERSION="0.9.0"
 SERVICE_NAME="omamic.service"
 FIREWALL_QUIC_PORT="47165"
 FIREWALL_MDNS_PORT="5353"
@@ -52,7 +52,7 @@ Options:
   --system                 Install system-wide (single sudo):
                              /usr/local/bin/omamic, /usr/local/lib/systemd/user/omamic.service
                              (default: --user, zero sudo, matching README)
-  --version <tag>          Install a specific release tag (default: latest / 0.7.0)
+  --version <tag>          Install a specific release tag (default: latest / 0.9.0)
   --local-bin <path>       Install a local omamic binary directly (offline/CI)
   --local-tarball <path>   Install from a local release tarball (requires --sha256sums)
   --sha256sums <path>      SHA256SUMS file used to verify --local-tarball
@@ -92,7 +92,7 @@ validate_version() {
   _cr=$(printf '\r')
   case "$1" in *"$_nl"*|*"$_cr"*) die "Invalid --version value (must be a semantic version tag)" ;; esac
   printf '%s' "$1" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' ||
-    die "Invalid --version value '$1' (expected semantic version like 0.7.0 or v0.7.0)"
+    die "Invalid --version value '$1' (expected semantic version like 0.9.0 or v0.9.0)"
 }
 
 shell_quote() { printf "'"; printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf "'"; }

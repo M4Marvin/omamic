@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: M4Marvin.omamic
-PackageVersion: 0.7.0
+PackageVersion: 0.9.0
 MinimumOSVersion: "10.0.19041.0"
 Platform:
   - Windows.Desktop
@@ -16,7 +16,7 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerType: wix
-    InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.7.0/omamic-x64.msi
+    InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.9.0/omamic-x64.msi
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
     ProductCode: "{REPLACE_WITH_RELEASE_PRODUCT_CODE}"
     InstallerSwitches:
@@ -30,7 +30,7 @@ Installers:
         InstallerType: wix
   - Architecture: x64
     InstallerType: burn
-    InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.7.0/omamic-setup-x64.exe
+    InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.9.0/omamic-setup-x64.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
     InstallerSwitches:
       Silent: /quiet InstallVBCable=0 /norestart

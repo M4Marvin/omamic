@@ -6,7 +6,7 @@ This reference specifies the behavior implemented by the current Rust workspace.
 
 ### 1.1 Workspace and toolchain
 
-- Workspace version: `0.7.0` (`Cargo.toml:7`).
+- Workspace version: `0.9.0` (`Cargo.toml:7`).
 - Rust edition: `2024`; minimum/toolchain Rust version: `1.99` (`Cargo.toml:8-9`, `rust-toolchain.toml:2`).
 - License metadata: `GPL-3.0-or-later` (`Cargo.toml:10`).
 - Workspace resolver: 3; default members are `crates/core`, `crates/desktop`, `crates/state` (`Cargo.toml:2-4`).

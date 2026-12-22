@@ -5,9 +5,9 @@
 | Phase | Scope | Branch | Status |
 | --- | --- | --- | --- |
 | **Phase 0** | Audit, Baseline & Inventory | `dev` (`9b72289`) | **Complete** — [desktop-hardening-audit.md](file:///home/marvin/codes/omamic/docs/reports/desktop-hardening-audit.md) |
-| **Phase 1** | Desktop Core (`AudioSupervisor`, `ClockSkewController`, `NetworkInterfaceRanker`, IPC/CLI, `agent.lock`) | `feat/desktop-hardening-core` | **Complete** |
-| **Phase 2** | Linux Audio (PipeWire metadata/mic recovery, power resume, `doctor`, `sd_notify` / `Type=notify`) | `feat/desktop-hardening-linux` *(planned stack)* | Ready (Phase 1 complete) |
-| **Phase 3** | Windows Audio (WASAPI silent keepalive, `RATEADJUST`, hot-plug/MMCSS, `IPolicyConfig` snapshot/restore) | `feat/desktop-hardening-wasapi` *(planned stack)* | Pending Phase 2 |
+| **Phase 1** | Desktop Core (`AudioSupervisor`, `ClockSkewController`, `NetworkInterfaceRanker`, IPC/CLI, `agent.lock`) | `feat/desktop-hardening-core` | ✅ Committed |
+| **Phase 2** | Linux Audio (PipeWire metadata/mic recovery, power resume, `doctor`, `sd_notify` / `Type=notify`) | `feat/linux-pipewire-systemd` | ✅ Committed |
+| **Phase 3** | Windows Audio & Tray (WASAPI silent keepalive, `RATEADJUST`, hot-plug/MMCSS, `IPolicyConfig`, tray) | `feat/windows-wasapi-tray` | 🔄 Next |
 | **Phase 4** | Windows Doctor, Tray & Pairing Window (`.ico`, DPI awareness, autostart toggle, ducking/firewall checks) | `feat/desktop-hardening-win-ui` *(planned stack)* | Pending Phase 3 |
 | **Phase 5** | Windows Packaging & CI (WiX v5 MSI + Burn VB-CABLE bundle, `windows-latest` CI workflow) | `feat/desktop-hardening-win-pkg` *(planned stack)* | Pending Phase 4 |
 | **Phase 6** | Linux Packaging & Omarchy Integration (`PKGBUILD`, `.SRCINFO`, Omarchy bar/Quickshell/UFW) | `feat/desktop-hardening-linux-pkg` *(planned stack)* | Pending Phase 5 |
@@ -36,3 +36,4 @@ Pre-existing uncommitted `dev` WIP (`.forgejo/workflows/ci.yml`, `.forgejo/workf
 
 - **2026-12-19 22:51 +05:30** — Phase 0 complete: baseline checks verified (`cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny check`, `cargo test` 405 passed / 0 failed / 14 ignored), audit written to `docs/reports/desktop-hardening-audit.md`, and `progress_and_blockers.md` initialized on `feat/desktop-hardening-core`.
 - **2026-12-19 23:05 +05:30** — Phase 1 complete on `feat/desktop-hardening-core`: Wave 1C clippy/dead-code lints resolved without dead-code suppression attributes; verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny check`, and `cargo test --workspace --all-features --locked` (438 passed, 0 failed, 14 ignored across 13 suites).
+- **2026-12-19 23:14 +05:30** — Phase 2 complete on `feat/linux-pipewire-systemd`: hardened PipeWire virtual mic `StreamState::Paused | StreamState::Streaming` availability, metadata rebind, `sd_notify` / `Type=notify`, `omamic.service`, Arch/AUR PKGBUILDs, and `docs/integrations/omarchy.md`; verified `cargo fmt --all`, `RUSTC_WRAPPER='' fleet-gate`, and `cargo test --workspace --all-features --locked` (446 passed, 0 failed, 14 ignored across 13 suites); next branch `feat/windows-wasapi-tray`.

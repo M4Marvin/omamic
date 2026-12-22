@@ -5,14 +5,14 @@ mod mic;
 pub mod pipewire;
 #[cfg(target_os = "linux")]
 mod pulse;
-mod supervisor;
+pub mod supervisor;
 pub mod voice;
 #[cfg(windows)]
 pub mod wasapi;
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub enum CommandSender {
-    PipeWire(::pipewire::channel::Sender<crate::server::CaptureCommand>),
+    PipeWire(pipewire::CommandSender),
     Pulse(pulse::CommandSender),
 }
 #[cfg(target_os = "linux")]
@@ -24,6 +24,13 @@ impl CommandSender {
         match self {
             Self::PipeWire(sender) => sender.send(command),
             Self::Pulse(sender) => sender.send(command),
+        }
+    }
+
+    pub fn notify_power_resume(&self) {
+        match self {
+            Self::PipeWire(sender) => sender.notify_power_resume(),
+            Self::Pulse(sender) => sender.notify_power_resume(),
         }
     }
 }

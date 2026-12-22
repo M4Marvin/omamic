@@ -1,15 +1,22 @@
 [Unit]
-Description=omamic microphone
-After=pipewire.service pulseaudio.service
-StartLimitIntervalSec=60
+Description=omamic local-only wireless microphone & PC audio daemon
+Documentation=https://github.com/M4Marvin/omamic
+After=pipewire.service pipewire-pulse.service wireplumber.service network-online.target
+Wants=pipewire.service wireplumber.service
+PartOf=graphical-session.target
+StartLimitIntervalSec=30
 StartLimitBurst=5
 
 [Service]
-ExecStart=@BINDIR@/omamic
+Type=notify
+NotifyAccess=main
+ExecStart=@BINDIR@/omamic daemon
 Restart=on-failure
-RestartSec=3
+RestartSec=2
 TimeoutStopSec=5
+Environment=RUST_LOG=info
 NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target default.target

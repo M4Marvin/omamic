@@ -1,5 +1,9 @@
 :80 {
 	root /srv
+	handle /privacy {
+		rewrite * /privacy.html
+		file_server
+	}
 	file_server
 
 	header / {

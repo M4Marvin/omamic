@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Install omamic — agent-friendly</title>
-<meta name="description" content="Install omamic in one command, or hand the agent playbook to your AI assistant and let it do the work. Linux and Android.">
+<meta name="description" content="Install omamic on Linux, Windows, and Android in one command, or hand the agent playbook to your AI assistant.">
 <link rel="icon" type="image/svg+xml" href="https://omamic.m4marvin.com/favicon.svg">
 <meta property="og:title" content="Install omamic">
 <meta property="og:url" content="https://omamic.m4marvin.com/install.html">
@@ -356,7 +356,7 @@
       <nav class="topnav">
         <a href="https://omamic.m4marvin.com/">Home</a>
         <a href="https://github.com/M4Marvin/omamic/releases">Releases</a>
-        <a href="https://github.com/M4Marvin/omamic#usage">Troubleshooting</a>
+        <a href="https://github.com/M4Marvin/omamic#quick-answers">Troubleshooting</a>
         <a class="pill" href="https://git.m4marvin.com/m4marvin/omamic">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
           Source
@@ -408,11 +408,16 @@
         <section class="card" id="android">
           <h2>Android</h2>
           <p><a class="btn btn-primary" href="https://github.com/M4Marvin/omamic/releases/download/v@VERSION@/omamic-@VERSION@.apk">Get the Android app</a></p>
-          <p class="note">Android 6 or later. Then open omamic on the phone and tap your computer.</p>
+          <p class="note">Android 6 or later. Download the APK on your phone, tap it, and allow installs from your browser or file app if Android asks.</p>
+          <ul class="checklist">
+            <li>Connect your phone and computer to the same Wi-Fi, or turn on USB tethering.</li>
+            <li>Open omamic and tap your computer when it appears.</li>
+            <li>Confirm the 6-digit code on both screens once. The phone reconnects automatically after that.</li>
+          </ul>
         </section>
         <section class="card" id="windows">
           <h2>Windows</h2>
-          <p>Run the installer from the <a href="https://github.com/M4Marvin/omamic/releases">releases page</a>. To use the phone as a microphone you also need <a href="https://vb-audio.com/Cable/">VB-CABLE</a>.</p>
+          <p>Download the installer (<code>omamic-setup-x64.exe</code> or MSI) from the <a href="https://github.com/M4Marvin/omamic/releases">releases page</a>. To use the phone as a microphone you also need <a href="https://vb-audio.com/Cable/">VB-CABLE</a>.</p>
         </section>
       </div>
 
@@ -421,7 +426,7 @@
         <ul class="checklist">
           <li>Linux: <code>systemctl --user is-active omamic.service</code> says <code>active</code>.</li>
           <li><code>omamic devices</code> lists your phone once paired.</li>
-          <li>Problems? See the <a href="https://github.com/M4Marvin/omamic#usage">troubleshooting section in the README</a> or run <code>omamic doctor</code>.</li>
+          <li>Problems? See the <a href="https://github.com/M4Marvin/omamic#quick-answers">troubleshooting section in the README</a> or run <code>omamic doctor</code>.</li>
         </ul>
       </section>
     </div>
@@ -435,6 +440,7 @@
         <a href="https://git.m4marvin.com/m4marvin/omamic">Source</a>
         <a href="https://github.com/M4Marvin/omamic">GitHub</a>
         <a href="https://omamic.m4marvin.com/install.html">Agent playbook</a>
+        <a href="https://omamic.m4marvin.com/privacy">Privacy</a>
       </nav>
     </div>
   </footer>

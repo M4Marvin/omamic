@@ -30,11 +30,12 @@ impl CommandSender {
 #[cfg(windows)]
 pub type CommandSender = wasapi::CommandSender;
 
-pub fn run(
-    route: Option<omamic_core::protocol::Route>,
-    trusted: Option<bool>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let claim = crate::server::claim()?;
+pub fn run(opts: crate::cli::RunOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let claim = crate::server::claim()?
+        .with_bind_override(opts.bind)
+        .with_default_priority(opts.default_priority);
+    let route = opts.route;
+    let trusted = opts.trusted;
     #[cfg(target_os = "linux")]
     {
         if pulse::serves_audio() {

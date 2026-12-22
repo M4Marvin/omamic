@@ -2,19 +2,123 @@ use crate::coordinator::CoordinatorHandle;
 use crate::identity;
 use crate::log::warning;
 use crate::persistence::DesktopStore;
+use crate::ui_state::UiState;
 use omamic_state::trust::{SavedPeer as StateSavedPeer, TrustStore};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub const STATUS_PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DaemonStatus {
+    pub v: u32,
+    pub running: bool,
+    pub state: String,
+    pub mic_live: bool,
+    pub mic_muted: bool,
+    pub pc_listening: bool,
+    pub rtt_ms: Option<u32>,
+    pub drops: u64,
+    pub overruns: u64,
+    pub underruns: u64,
+    pub peer: Option<String>,
+    pub endpoint: Option<String>,
+    pub audio_state: String,
+    pub skew_ppm: f64,
+    pub version: String,
+}
+
+impl DaemonStatus {
+    pub fn offline() -> Self {
+        Self {
+            v: STATUS_PROTOCOL_VERSION,
+            running: false,
+            state: "offline".to_owned(),
+            mic_live: false,
+            mic_muted: false,
+            pc_listening: false,
+            rtt_ms: None,
+            drops: 0,
+            overruns: 0,
+            underruns: 0,
+            peer: None,
+            endpoint: None,
+            audio_state: "offline".to_owned(),
+            skew_ppm: 0.0,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    pub fn from_ui(ui: &UiState) -> Self {
+        let t = ui.status_telemetry();
+        let mic_active = ui.mic_active();
+        let state = if t.mic_live && t.pc_listening {
+            "duplex"
+        } else if mic_active && t.muted {
+            "mic_muted"
+        } else if t.mic_live {
+            "mic_live"
+        } else if t.pc_listening {
+            "pc_listening"
+        } else {
+            "idle"
+        };
+        Self {
+            v: STATUS_PROTOCOL_VERSION,
+            running: true,
+            state: state.to_owned(),
+            mic_live: t.mic_live,
+            mic_muted: t.muted,
+            pc_listening: t.pc_listening,
+            rtt_ms: t.rtt_ms,
+            drops: t.drops,
+            overruns: t.overruns,
+            underruns: t.underruns,
+            peer: t.connected_phone,
+            endpoint: t.active_endpoint,
+            audio_state: t.audio_state,
+            skew_ppm: t.skew_ppm,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonInfoResponse {
+    pub version: String,
+    pub audio_state: String,
+    pub ranked_ips: Vec<String>,
+    pub excluded_ifaces: Vec<String>,
+    pub mic_available: bool,
+    pub active_endpoint: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ControlSignals {
+    pub ui: Arc<UiState>,
+    pub stop_tx: watch::Sender<bool>,
+    pub reload_tx: watch::Sender<u64>,
+}
 
 #[derive(Serialize, Deserialize)]
 enum Request {
     Devices,
     Forget(String),
     ForgetAll,
+    Status,
+    Watch,
+    PairStart,
+    PairStop,
+    Stop,
+    Reload,
+    DaemonInfo,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +126,22 @@ enum Response {
     Devices(Vec<Device>),
     Forgot(String),
     ForgotAll(Vec<String>),
+    Status(DaemonStatus),
+    PairInfo {
+        uri: Option<String>,
+        endpoint: Option<String>,
+        verification_code: Option<String>,
+        connected_phone: Option<String>,
+    },
+    DaemonInfo {
+        version: String,
+        audio_state: String,
+        ranked_ips: Vec<String>,
+        excluded_ifaces: Vec<String>,
+        mic_available: bool,
+        active_endpoint: Option<String>,
+    },
+    Ok,
     Error(String),
 }
 
@@ -124,6 +244,300 @@ pub fn forget_all() -> Result<()> {
     Ok(())
 }
 
+fn print_status_human(status: &DaemonStatus) {
+    if !status.running {
+        println!("omamic is offline (v{})", status.version);
+        return;
+    }
+    let peer = status.peer.as_deref().unwrap_or("none");
+    let endpoint = status.endpoint.as_deref().unwrap_or("none");
+    let rtt = status
+        .rtt_ms
+        .map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+    println!(
+        "state={} running={} peer={} endpoint={} rtt={} audio={} drops={} overruns={} underruns={} skew_ppm={:.1} v={}",
+        status.state,
+        status.running,
+        peer,
+        endpoint,
+        rtt,
+        status.audio_state,
+        status.drops,
+        status.overruns,
+        status.underruns,
+        status.skew_ppm,
+        status.version
+    );
+}
+
+fn emit_watch_status(status: &DaemonStatus, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "{}", serde_json::to_string(status)?)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn status(json: bool, watch: bool) -> Result<()> {
+    if watch {
+        let mut stdout = io::stdout();
+        let Some(stream) = connect_with_timeout(None)? else {
+            let offline = DaemonStatus::offline();
+            emit_watch_status(&offline, &mut stdout)?;
+            return Ok(());
+        };
+        let mut writer = &stream;
+        writer.write_all(&serde_json::to_vec(&Request::Watch)?)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        let reader = io::BufReader::new(&stream);
+        for line in reader.lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error.into()),
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: DaemonStatus = serde_json::from_str(&line)?;
+            emit_watch_status(&parsed, &mut stdout)?;
+        }
+        return Ok(());
+    }
+
+    let status = match ask(&Request::Status)? {
+        Some(Response::Status(status)) => status,
+        Some(Response::Error(error)) => return Err(error.into()),
+        Some(_) => return Err("unexpected reply from omamic".into()),
+        None => DaemonStatus::offline(),
+    };
+    if json {
+        println!("{}", serde_json::to_string(&status)?);
+    } else {
+        print_status_human(&status);
+    }
+    Ok(())
+}
+
+pub fn stop() -> Result<()> {
+    match ask(&Request::Stop)? {
+        Some(Response::Ok) => {
+            println!("Requested graceful stop.");
+            Ok(())
+        }
+        Some(Response::Error(error)) => Err(error.into()),
+        Some(_) => Err("unexpected reply from omamic".into()),
+        None => {
+            println!("omamic is not running.");
+            Ok(())
+        }
+    }
+}
+
+pub fn reload() -> Result<()> {
+    match ask(&Request::Reload)? {
+        Some(Response::Ok) => {
+            println!("Requested reload of network, mDNS, and audio state.");
+            Ok(())
+        }
+        Some(Response::Error(error)) => Err(error.into()),
+        Some(_) => Err("unexpected reply from omamic".into()),
+        None => Err("omamic is not running".into()),
+    }
+}
+
+#[allow(dead_code)]
+pub fn query_daemon_info() -> Option<DaemonInfoResponse> {
+    match ask(&Request::DaemonInfo).ok()?? {
+        Response::DaemonInfo {
+            version,
+            audio_state,
+            ranked_ips,
+            excluded_ifaces,
+            mic_available,
+            active_endpoint,
+        } => Some(DaemonInfoResponse {
+            version,
+            audio_state,
+            ranked_ips,
+            excluded_ifaces,
+            mic_available,
+            active_endpoint,
+        }),
+        _ => None,
+    }
+}
+
+/// Renders a QR code as UTF-8 Unicode half-blocks (`▀`, `▄`, `█`, ` `) with a quiet zone.
+pub fn render_qr_utf8(payload: &str) -> Result<String> {
+    let code =
+        qrcode::QrCode::new(payload.as_bytes()).map_err(|e| format!("QR encode failed: {e}"))?;
+    let width = code.width();
+    let quiet = 2usize;
+    let total = width + quiet * 2;
+    let is_dark = |x: usize, y: usize| -> bool {
+        if x < quiet || y < quiet || x >= width + quiet || y >= width + quiet {
+            return false;
+        }
+        code[(x - quiet, y - quiet)] == qrcode::Color::Dark
+    };
+    let mut out = String::new();
+    let mut y = 0usize;
+    while y < total {
+        for x in 0..total {
+            let top = is_dark(x, y);
+            let bottom = y + 1 < total && is_dark(x, y + 1);
+            // Invert so light modules/quiet zone render bright on dark terminals.
+            let ch = match (top, bottom) {
+                (true, true) => ' ',
+                (true, false) => '▄',
+                (false, true) => '▀',
+                (false, false) => '█',
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+        y += 2;
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+mod sigint {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handler(_sig: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::Release);
+    }
+
+    pub struct Guard {
+        previous: libc::sighandler_t,
+    }
+
+    impl Guard {
+        pub fn install() -> Self {
+            INTERRUPTED.store(false, Ordering::Release);
+            // SAFETY: `handler` is async-signal-safe (single atomic store) and `SIGINT` is a valid signal number.
+            let previous = unsafe { libc::signal(libc::SIGINT, handler as *const () as usize) };
+            Self { previous }
+        }
+
+        pub fn interrupted(&self) -> bool {
+            INTERRUPTED.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the signal disposition previously returned by `libc::signal`.
+            unsafe { libc::signal(libc::SIGINT, self.previous) };
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod sigint {
+    pub struct Guard;
+
+    impl Guard {
+        pub fn install() -> Self {
+            Self
+        }
+
+        pub fn interrupted(&self) -> bool {
+            false
+        }
+    }
+}
+
+struct PairStopGuard {
+    active: bool,
+}
+
+impl Drop for PairStopGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = ask(&Request::PairStop);
+        }
+    }
+}
+
+pub fn pair(timeout_secs: u64) -> Result<()> {
+    let initial_ids: BTreeSet<String> = match ask(&Request::Devices)? {
+        Some(Response::Devices(devices)) => devices.into_iter().map(|d| d.id).collect(),
+        Some(Response::Error(error)) => return Err(error.into()),
+        Some(_) => return Err("unexpected reply from omamic".into()),
+        None => return Err("omamic is not running; start it first".into()),
+    };
+
+    let (uri, endpoint, verification_code, initial_phone) = match ask(&Request::PairStart)? {
+        Some(Response::PairInfo {
+            uri,
+            endpoint,
+            verification_code,
+            connected_phone,
+        }) => (uri, endpoint, verification_code, connected_phone),
+        Some(Response::Error(error)) => return Err(error.into()),
+        Some(_) => return Err("unexpected reply from omamic".into()),
+        None => return Err("omamic is not running; start it first".into()),
+    };
+    let mut guard = PairStopGuard { active: true };
+
+    if let Some(uri_text) = uri.as_deref() {
+        let rendered = render_qr_utf8(uri_text)?;
+        print!("{rendered}");
+        println!("Pairing URI: {uri_text}");
+    } else {
+        println!("Pairing mode active (no IPv4 pairing URI available).");
+    }
+    if let Some(ep) = endpoint.as_deref() {
+        println!("Endpoint: {ep}");
+    }
+    if let Some(code) = verification_code.as_deref() {
+        println!("Verification code: {code}");
+    } else {
+        println!("Verification code: shown on approval prompt once phone connects");
+    }
+    println!("Waiting up to {timeout_secs}s for a phone to pair (Ctrl+C to cancel)...");
+    let _ = io::stdout().flush();
+
+    let sigint = sigint::Guard::install();
+    let deadline = pair_deadline(Instant::now(), timeout_secs)?;
+    while Instant::now() < deadline {
+        if sigint.interrupted() {
+            println!("Pairing cancelled.");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if let Ok(Some(Response::Devices(devices))) = ask(&Request::Devices)
+            && let Some(new_phone) = devices.iter().find(|d| !initial_ids.contains(&d.id))
+        {
+            println!(
+                "Paired \u{201c}{}\u{201d} ({}).",
+                new_phone.name, new_phone.id
+            );
+            guard.active = true;
+            return Ok(());
+        }
+        if let Ok(Some(Response::Status(st))) = ask(&Request::Status)
+            && st.peer.is_some()
+            && st.peer != initial_phone
+            && let Some(name) = st.peer
+        {
+            println!("Connected to \u{201c}{name}\u{201d}.");
+            return Ok(());
+        }
+    }
+
+    Err("timed out waiting for a phone to pair".into())
+}
+
+fn pair_deadline(now: Instant, timeout_secs: u64) -> Result<Instant> {
+    now.checked_add(Duration::from_secs(timeout_secs))
+        .ok_or_else(|| "pairing timeout is too large".into())
+}
+
 #[cfg(any(target_os = "linux", windows))]
 pub fn daemon_running() -> bool {
     connect().is_ok_and(|stream| stream.is_some())
@@ -198,47 +612,155 @@ fn ask(request: &Request) -> Result<Option<Response>> {
     Ok(Some(serde_json::from_str(&line)?))
 }
 
+async fn stream_watch<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    signals: &ControlSignals,
+) -> io::Result<()> {
+    let mut changes = signals.ui.subscribe_changes();
+    let mut shutdown = signals.stop_tx.subscribe();
+
+    let write_status = |status: &DaemonStatus| -> io::Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(status).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    };
+
+    let initial = write_status(&DaemonStatus::from_ui(&signals.ui))?;
+    writer.write_all(&initial).await?;
+    writer.flush().await?;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let frame = write_status(&DaemonStatus::from_ui(&signals.ui))?;
+                if writer.write_all(&frame).await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn daemon_info_response(ui: &UiState) -> Response {
+    let report = crate::network_ranker::system_interface_report();
+    let telemetry = ui.status_telemetry();
+    Response::DaemonInfo {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        audio_state: telemetry.audio_state,
+        ranked_ips: report
+            .ranked
+            .into_iter()
+            .map(|entry| entry.info.ipv4.to_string())
+            .collect(),
+        excluded_ifaces: report
+            .excluded
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect(),
+        mic_available: telemetry.mic_available,
+        active_endpoint: telemetry.active_endpoint,
+    }
+}
+
 async fn handle_coordinator<S: AsyncRead + AsyncWrite>(
     stream: S,
     coordinator: &CoordinatorHandle,
+    signals: &ControlSignals,
 ) -> io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut line = String::new();
-    tokio::io::BufReader::new(reader.take(4096))
-        .read_line(&mut line)
-        .await?;
-    let response = match serde_json::from_str(&line) {
-        Ok(Request::Devices) => match coordinator.list_trusted().await {
-            Ok(peers) => Response::Devices(peers.iter().map(Device::from).collect()),
-            Err(error) => Response::Error(error),
-        },
-        Ok(Request::Forget(query)) => match coordinator.forget_peer(&query).await {
-            Ok(name) => Response::Forgot(name),
-            Err(error) => Response::Error(error),
-        },
-        Ok(Request::ForgetAll) => match coordinator.forget_all().await {
-            Ok(names) => Response::ForgotAll(names),
-            Err(error) => Response::Error(error),
-        },
-        Err(_) => Response::Error("invalid request".into()),
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::io::BufReader::new(reader.take(4096)).read_line(&mut line),
+    )
+    .await;
+    match read_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Ok(()),
+    }
+    let request: std::result::Result<Request, _> = serde_json::from_str(&line);
+    if matches!(request, Ok(Request::Watch)) {
+        return stream_watch(writer, signals).await;
+    }
+    let handle_future = async {
+        let response = match request {
+            Ok(Request::Devices) => match coordinator.list_trusted().await {
+                Ok(peers) => Response::Devices(peers.iter().map(Device::from).collect()),
+                Err(error) => Response::Error(error),
+            },
+            Ok(Request::Forget(query)) => match coordinator.forget_peer(&query).await {
+                Ok(name) => Response::Forgot(name),
+                Err(error) => Response::Error(error),
+            },
+            Ok(Request::ForgetAll) => match coordinator.forget_all().await {
+                Ok(names) => Response::ForgotAll(names),
+                Err(error) => Response::Error(error),
+            },
+            Ok(Request::Status) => Response::Status(DaemonStatus::from_ui(&signals.ui)),
+            Ok(Request::Watch) => unreachable!("Watch handled above"),
+            Ok(Request::PairStart) => match coordinator.pair_start().await {
+                Ok(info) => Response::PairInfo {
+                    uri: info.uri,
+                    endpoint: info.endpoint,
+                    verification_code: info.verification_code,
+                    connected_phone: info.connected_phone,
+                },
+                Err(error) => Response::Error(error),
+            },
+            Ok(Request::PairStop) => {
+                let _ = coordinator.pair_stop();
+                Response::Ok
+            }
+            Ok(Request::Stop) => {
+                signals.ui.request_stop();
+                let _ = signals.stop_tx.send(true);
+                Response::Ok
+            }
+            Ok(Request::Reload) => {
+                signals.ui.request_reload();
+                signals
+                    .reload_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
+                Response::Ok
+            }
+            Ok(Request::DaemonInfo) => daemon_info_response(&signals.ui),
+            Err(_) => Response::Error("invalid request".into()),
+        };
+        let mut bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await?;
+        writer.shutdown().await
     };
-    let mut bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.shutdown().await
+    tokio::time::timeout(Duration::from_secs(5), handle_future)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control IPC request timed out"))?
 }
 
 fn spawn_handler_coordinator<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     coordinator: &CoordinatorHandle,
+    signals: &ControlSignals,
 ) {
     let coordinator = coordinator.clone();
+    let signals = signals.clone();
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            handle_coordinator(stream, &coordinator),
-        )
-        .await;
+        let _ = handle_coordinator(stream, &coordinator, &signals).await;
     });
 }
 
@@ -254,9 +776,16 @@ fn socket_path() -> Result<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn connect() -> Result<Option<std::os::unix::net::UnixStream>> {
+    connect_with_timeout(Some(Duration::from_secs(10)))
+}
+
+#[cfg(target_os = "linux")]
+fn connect_with_timeout(
+    read_timeout: Option<Duration>,
+) -> Result<Option<std::os::unix::net::UnixStream>> {
     match std::os::unix::net::UnixStream::connect(socket_path()?) {
         Ok(stream) => {
-            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_read_timeout(read_timeout)?;
             Ok(Some(stream))
         }
         Err(e)
@@ -272,15 +801,16 @@ fn connect() -> Result<Option<std::os::unix::net::UnixStream>> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn serve(coordinator: CoordinatorHandle) -> Result<()> {
+pub async fn serve(coordinator: CoordinatorHandle, signals: ControlSignals) -> Result<()> {
     let path = socket_path()?;
-    serve_coordinator_at(path, coordinator).await
+    serve_coordinator_at(path, coordinator, signals).await
 }
 
 #[cfg(target_os = "linux")]
 async fn serve_coordinator_at(
     path: std::path::PathBuf,
     coordinator: CoordinatorHandle,
+    signals: ControlSignals,
 ) -> Result<()> {
     crate::platform::create_directory(path.parent().ok_or("socket directory")?)?;
     let _ = std::fs::remove_file(&path);
@@ -297,7 +827,7 @@ async fn serve_coordinator_at(
             }
         };
         if stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
-            spawn_handler_coordinator(stream, &coordinator);
+            spawn_handler_coordinator(stream, &coordinator, &signals);
         }
     }
 }
@@ -406,6 +936,11 @@ impl User {
 }
 
 #[cfg(windows)]
+fn connect_with_timeout(_read_timeout: Option<Duration>) -> Result<Option<std::fs::File>> {
+    connect()
+}
+
+#[cfg(windows)]
 fn connect() -> Result<Option<std::fs::File>> {
     use std::os::windows::io::AsRawHandle;
     let user = User::current()?;
@@ -490,7 +1025,7 @@ impl Drop for Descriptor {
 }
 
 #[cfg(windows)]
-pub async fn serve(coordinator: CoordinatorHandle) -> Result<()> {
+pub async fn serve(coordinator: CoordinatorHandle, signals: ControlSignals) -> Result<()> {
     let user = User::current()?;
     let descriptor = Descriptor::private_to(&user)?;
     let name = user.pipe();
@@ -500,7 +1035,7 @@ pub async fn serve(coordinator: CoordinatorHandle) -> Result<()> {
         let next = descriptor.create(&name, false)?;
         let client = std::mem::replace(&mut server, next);
         match connected {
-            Ok(()) => spawn_handler_coordinator(client, &coordinator),
+            Ok(()) => spawn_handler_coordinator(client, &coordinator, &signals),
             Err(error) => {
                 warning!("devices pipe: {error}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -584,7 +1119,7 @@ mod tests {
     fn test_coordinator(
         dir: &std::path::Path,
         phones: Vec<StateSavedPeer>,
-    ) -> (CoordinatorHandle, tokio::task::JoinHandle<()>) {
+    ) -> (CoordinatorHandle, tokio::task::JoinHandle<()>, Arc<UiState>) {
         let (cert, _key) = identity();
         let config = DesktopConfig {
             desktop_cert: CertDer::new(cert).expect("desktop cert"),
@@ -600,12 +1135,30 @@ mod tests {
         };
         let trust = TrustStore::from_persisted(phones).expect("trust store");
         let runtime: Arc<dyn CoordinatorRuntime> = FakeRuntime::new(true, true);
-        spawn_coordinator(
+        let ui = UiState::new(true);
+        let (handle, task) = spawn_coordinator(
             config,
             trust,
-            UiState::new(true),
+            ui.clone(),
             |tx| PersistenceHandle::spawn(DesktopStore::open(dir.to_path_buf()), tx),
             runtime,
+        );
+        (handle, task, ui)
+    }
+
+    fn test_signals(
+        ui: Arc<UiState>,
+    ) -> (ControlSignals, watch::Receiver<bool>, watch::Receiver<u64>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (reload_tx, reload_rx) = watch::channel(0u64);
+        (
+            ControlSignals {
+                ui,
+                stop_tx,
+                reload_tx,
+            },
+            stop_rx,
+            reload_rx,
         )
     }
 
@@ -637,13 +1190,14 @@ mod tests {
         let tablet = peer("Tablet");
         let phone_a_id = Device::from(&phone_a).id;
         let phone_b_id = Device::from(&phone_b).id;
-        let (handle, task) = test_coordinator(&dir, vec![phone_a, phone_b, tablet]);
+        let (handle, task, ui) = test_coordinator(&dir, vec![phone_a, phone_b, tablet]);
+        let (signals, _stop_rx, _reload_rx) = test_signals(ui);
         let socket = dir.join("omamic.sock");
         let serve_task = tokio::spawn({
             let socket = socket.clone();
             let handle = handle.clone();
             async move {
-                let _ = serve_coordinator_at(socket, handle).await;
+                let _ = serve_coordinator_at(socket, handle, signals).await;
             }
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -781,5 +1335,199 @@ mod tests {
         assert_eq!(trust.phones()[0].certificate(), desk.certificate());
         assert_eq!(trust.phones()[0].name().as_str(), "Desk");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_ipc_status_watch_reload_and_stop_signals() {
+        let dir = scratch("control-plane");
+        let (handle, task, ui) = test_coordinator(&dir, vec![]);
+        let (signals, mut stop_rx, mut reload_rx) = test_signals(ui.clone());
+        let socket = dir.join("omamic.sock");
+        let serve_task = tokio::spawn({
+            let socket = socket.clone();
+            let handle = handle.clone();
+            async move {
+                let _ = serve_coordinator_at(socket, handle, signals).await;
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Initial Status is idle and running.
+        match ask_at(&socket, &Request::Status).await {
+            Response::Status(status) => {
+                assert!(status.running);
+                assert_eq!(status.state, "idle");
+                assert_eq!(status.v, STATUS_PROTOCOL_VERSION);
+                assert!(!status.mic_live);
+            }
+            _ => panic!("expected Status reply"),
+        }
+
+        // DaemonInfo returns version and interface ranking fields.
+        match ask_at(&socket, &Request::DaemonInfo).await {
+            Response::DaemonInfo {
+                version,
+                mic_available,
+                ..
+            } => {
+                assert_eq!(version, env!("CARGO_PKG_VERSION"));
+                assert!(mic_available);
+            }
+            _ => panic!("expected DaemonInfo reply"),
+        }
+
+        // Watch emits initial idle NDJSON frame and subsequent mic_live transition frame.
+        let mut watch_stream = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("watch connect");
+        watch_stream
+            .write_all(&serde_json::to_vec(&Request::Watch).expect("watch req"))
+            .await
+            .expect("write watch");
+        watch_stream.write_all(b"\n").await.expect("write newline");
+        let mut reader = tokio::io::BufReader::new(watch_stream);
+
+        let mut first_line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut first_line))
+            .await
+            .expect("initial watch timeout")
+            .expect("initial watch read");
+        let first: DaemonStatus = serde_json::from_str(&first_line).expect("first watch json");
+        assert!(first.running);
+        assert_eq!(first.state, "idle");
+
+        ui.set_mic_live(true);
+        let mut second_line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut second_line))
+            .await
+            .expect("transition watch timeout")
+            .expect("transition watch read");
+        let second: DaemonStatus = serde_json::from_str(&second_line).expect("second watch json");
+        assert!(second.mic_live);
+        assert_eq!(second.state, "mic_live");
+
+        // Reload triggers reload_tx bump and UiState flag.
+        match ask_at(&socket, &Request::Reload).await {
+            Response::Ok => {}
+            _ => panic!("expected Ok for Reload"),
+        }
+        assert!(ui.take_reload_requested());
+        assert_eq!(*reload_rx.borrow_and_update(), 1);
+
+        // Stop triggers stop_tx and UiState flag, and closes Watch cleanly.
+        match ask_at(&socket, &Request::Stop).await {
+            Response::Ok => {}
+            _ => panic!("expected Ok for Stop"),
+        }
+        assert!(ui.take_stop_requested());
+        assert!(*stop_rx.borrow_and_update());
+
+        // After stop signal, Watch stream should reach EOF cleanly.
+        let mut eof_buf = String::new();
+        loop {
+            eof_buf.clear();
+            let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut eof_buf))
+                .await
+                .expect("watch eof timeout")
+                .expect("watch eof read");
+            if n == 0 {
+                break;
+            }
+        }
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        serve_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qr_utf8_renderer_produces_half_block_matrix() {
+        let rendered = render_qr_utf8("https://omamic.m4marvin.com/pair#v=3").expect("render qr");
+        assert!(rendered.lines().count() >= 10);
+        assert!(
+            rendered
+                .chars()
+                .all(|ch| matches!(ch, '█' | '▀' | '▄' | ' ' | '\n'))
+        );
+    }
+
+    #[test]
+    fn offline_status_reports_not_running() {
+        let offline = DaemonStatus::offline();
+        assert_eq!(offline.v, 1);
+        assert!(!offline.running);
+        assert_eq!(offline.state, "offline");
+        assert_eq!(offline.audio_state, "offline");
+        assert_eq!(offline.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn from_ui_derives_mic_muted_when_active_mic_is_muted() {
+        let ui = UiState::new(true);
+        ui.set_mic_live(true);
+        let live = DaemonStatus::from_ui(&ui);
+        assert_eq!(live.state, "mic_live");
+        assert!(live.mic_live);
+        assert!(!live.mic_muted);
+
+        ui.set_muted(true);
+        let muted = DaemonStatus::from_ui(&ui);
+        assert_eq!(muted.state, "mic_muted");
+        assert!(!muted.mic_live);
+        assert!(muted.mic_muted);
+
+        ui.set_muted(false);
+        let unmuted = DaemonStatus::from_ui(&ui);
+        assert_eq!(unmuted.state, "mic_live");
+        assert!(unmuted.mic_live);
+        assert!(!unmuted.mic_muted);
+
+        ui.set_mic_live(false);
+        ui.set_muted(true);
+        let idle_muted = DaemonStatus::from_ui(&ui);
+        assert_eq!(idle_muted.state, "idle");
+        assert!(!idle_muted.mic_live);
+        assert!(idle_muted.mic_muted);
+    }
+
+    #[test]
+    fn watch_output_emits_valid_ndjson_matching_daemon_status() {
+        let ui = UiState::new(true);
+        ui.set_mic_live(true);
+        ui.set_pc_listening(true);
+        ui.set_active_endpoint(Some("alsa_output.test".into()));
+        let expected = DaemonStatus::from_ui(&ui);
+
+        let mut buf = Vec::new();
+        emit_watch_status(&expected, &mut buf).expect("emit watch status");
+        let text = String::from_utf8(buf).expect("utf8 ndjson");
+        assert!(text.ends_with('\n'), "NDJSON line must end with newline");
+        assert_eq!(text.lines().count(), 1, "must emit exactly one JSON line");
+        let decoded: DaemonStatus = serde_json::from_str(text.trim()).expect("valid status JSON");
+        assert_eq!(decoded, expected);
+
+        let offline = DaemonStatus::offline();
+        let mut offline_buf = Vec::new();
+        emit_watch_status(&offline, &mut offline_buf).expect("emit offline watch status");
+        let offline_text = String::from_utf8(offline_buf).expect("utf8 offline ndjson");
+        assert!(offline_text.ends_with('\n'));
+        let decoded_offline: DaemonStatus =
+            serde_json::from_str(offline_text.trim()).expect("valid offline JSON");
+        assert_eq!(decoded_offline, offline);
+    }
+
+    #[test]
+    fn pair_deadline_rejects_overflowing_timeout_without_panicking() {
+        let now = Instant::now();
+        assert!(pair_deadline(now, u64::MAX).is_err());
+        assert!(pair_deadline(now, 5).is_ok());
     }
 }

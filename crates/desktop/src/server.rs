@@ -37,17 +37,6 @@ fn computer_name() -> String {
         .unwrap_or_else(|| "omamic computer".into())
 }
 
-fn detect_lan_ipv4() -> std::net::Ipv4Addr {
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("1.1.1.1:80").is_ok()
-        && let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr()
-        && !addr.ip().is_unspecified()
-    {
-        return *addr.ip();
-    }
-    std::net::Ipv4Addr::LOCALHOST
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -155,8 +144,10 @@ pub struct AudioHardware {
 }
 
 pub struct Claim {
-    _lock: fs::File,
+    _lock: crate::identity::AgentLock,
     dir: PathBuf,
+    bind_override: Option<std::net::IpAddr>,
+    default_priority: Option<i32>,
 }
 
 impl Claim {
@@ -167,15 +158,45 @@ impl Claim {
     pub fn store(&self) -> DesktopStore {
         DesktopStore::open(self.dir.clone())
     }
+
+    pub fn with_bind_override(mut self, bind: Option<std::net::IpAddr>) -> Self {
+        self.bind_override = bind;
+        self
+    }
+
+    pub fn with_default_priority(mut self, priority: Option<i32>) -> Self {
+        self.default_priority = priority;
+        self
+    }
+
+    pub fn bind_override(&self) -> Option<std::net::IpAddr> {
+        self.bind_override
+    }
+
+    #[allow(dead_code)]
+    pub fn default_priority(&self) -> Option<i32> {
+        self.default_priority
+    }
 }
 
 pub fn claim() -> Result<Claim> {
     let directory = crate::identity::directory()?;
     fs::create_dir_all(&directory)?;
-    let lock = crate::identity::agent_lock(&directory)?.ok_or("omamic is already running")?;
+    let lock = match crate::identity::agent_lock(&directory)? {
+        Some(lock) => lock,
+        None => {
+            let message = match crate::identity::read_lock_holder(&directory) {
+                Some(holder) => format!("omamic is already running ({holder})"),
+                None => "omamic is already running".to_owned(),
+            };
+            return Err(message.into());
+        }
+    };
     Ok(Claim {
         _lock: lock,
         dir: directory,
+        bind_override: None,
+        default_priority: None,
     })
 }
 
@@ -971,6 +992,12 @@ impl LiveCoordinatorRuntime {
         pump_cmd_tx(&self.pump)
     }
 
+    fn on_reload(&self) {
+        refresh_for_reload(&self.discovery_tx, &self.resume_tx);
+        #[cfg(windows)]
+        self.commands.notify_power_resume();
+    }
+
     fn active_control(&self) -> ActiveControl {
         ActiveControl {
             gate: self.gate.clone(),
@@ -1657,12 +1684,18 @@ impl CoordinatorRuntime for LiveCoordinatorRuntime {
     }
 }
 
+fn refresh_for_reload(discovery_tx: &watch::Sender<u64>, _resume_tx: &watch::Sender<u64>) {
+    let next = discovery_tx.borrow().saturating_add(1);
+    let _ = discovery_tx.send(next);
+}
+
 pub fn start(
     claim: &Claim,
     hardware: AudioHardware,
     failed: impl FnOnce(String) + Send + 'static,
 ) -> Result<Network> {
     let store = claim.store();
+    let bind_override = claim.bind_override();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1674,7 +1707,13 @@ pub fn start(
         .name("omamic-engine".into())
         .spawn(move || {
             let mut failure = FailureCallback::new(failed);
-            let result = runtime.block_on(listen(store, hardware, stopped, listen_shutdown));
+            let result = runtime.block_on(listen(
+                store,
+                hardware,
+                bind_override,
+                stopped,
+                listen_shutdown,
+            ));
             runtime.shutdown_timeout(Duration::from_secs(5));
             match &result {
                 Ok(()) => failure.disarm(),
@@ -1696,8 +1735,9 @@ fn project_pairing_uri(
     name: &DisplayName,
     port: u16,
     preserve_token_from: Option<&str>,
+    bind_override: Option<std::net::IpAddr>,
 ) {
-    let ip = detect_lan_ipv4();
+    let ip = crate::network_ranker::best_lan_ipv4(bind_override);
     let token = preserve_token_from
         .and_then(|uri| omamic_state::pairing_uri::parse(uri).ok())
         .and_then(|uri| uri.token());
@@ -1730,8 +1770,13 @@ fn peer_source(conn: &quinn::Connection) -> PeerSourceId {
     }
 }
 
-async fn start_publisher(name: &str, id: &str, port: u16) -> Option<crate::discovery::Publisher> {
-    match crate::discovery::Publisher::start(name, id, port).await {
+async fn start_publisher(
+    name: &str,
+    id: &str,
+    port: u16,
+    bind_override: Option<std::net::IpAddr>,
+) -> Option<crate::discovery::Publisher> {
+    match crate::discovery::Publisher::start_with_bind(name, id, port, bind_override).await {
         Ok(publisher) => Some(publisher),
         Err(error) => {
             warning!("mDNS discovery unavailable: {error}");
@@ -1769,13 +1814,23 @@ async fn resolved_changed(
 async fn listen(
     store: DesktopStore,
     hardware: AudioHardware,
+    bind_override: Option<std::net::IpAddr>,
     mut stop: oneshot::Receiver<()>,
     shutting_down: Arc<AtomicBool>,
 ) -> transport::Result<()> {
     crate::platform::raise_thread_priority().await;
+    if let Some(std::net::IpAddr::V6(ip)) = bind_override {
+        return Err(format!(
+            "--bind {ip} is not supported: omamic pairing and QUIC transport use IPv4 addresses only"
+        )
+        .into());
+    }
     let identity: Identity = store
         .load_or_create_identity()
         .map_err(|error| error.to_string())?;
+    let bind_addr = bind_override.map_or(identity.bind, |ip| {
+        std::net::SocketAddr::new(ip, identity.bind.port())
+    });
     let LoadedSettings {
         settings,
         trust,
@@ -1792,20 +1847,30 @@ async fn listen(
     let device_id = omamic_core::session::fingerprint(&identity.certificate).to_string();
     let server_config =
         transport::server_v3(identity.certificate.clone(), identity.private_key.clone())?;
-    let mut endpoint = transport::server_endpoint_v3(server_config.clone(), identity.bind)
-        .map_err(|error| format!("cannot listen on {}: {error}", identity.bind))?;
+    let mut endpoint = transport::server_endpoint_v3(server_config.clone(), bind_addr)
+        .map_err(|error| format!("cannot listen on {bind_addr}: {error}"))?;
     info!(
         "version {} listening on {} (UDP)",
         env!("CARGO_PKG_VERSION"),
-        identity.bind
+        bind_addr
     );
     let ui = hardware.ui.clone();
     ui.set_paired_empty(trust.is_empty());
     let initial_port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
-    project_pairing_uri(&ui, fingerprint, &desktop_name, initial_port, None);
-    let mut publisher = start_publisher(&service_name, &device_id, initial_port).await;
+    project_pairing_uri(
+        &ui,
+        fingerprint,
+        &desktop_name,
+        initial_port,
+        None,
+        bind_override,
+    );
+    let mut publisher =
+        start_publisher(&service_name, &device_id, initial_port, bind_override).await;
 
     let (resume_tx, mut resume_rx) = watch::channel(0u64);
+    let (reload_ipc_tx, mut reload_ipc_rx) = watch::channel(0u64);
+    let (stop_ipc_tx, mut stop_ipc_rx) = watch::channel(false);
     let (discovery_tx, mut discovery_rx) = watch::channel(0u64);
     let (fatal_tx, mut fatal_rx) = watch::channel(0u64);
     let (resolved_tx, _resolved_rx) = watch::channel(0u64);
@@ -1872,8 +1937,13 @@ async fn listen(
     );
     let devices_task = tokio::spawn({
         let handle = coordinator_handle.clone();
+        let signals = crate::devices::ControlSignals {
+            ui: ui.clone(),
+            stop_tx: stop_ipc_tx,
+            reload_tx: reload_ipc_tx,
+        };
         async move {
-            if let Err(error) = crate::devices::serve(handle).await {
+            if let Err(error) = crate::devices::serve(handle, signals).await {
                 crate::log::error!("omamic devices/forget unavailable: {error}");
             }
         }
@@ -1987,6 +2057,18 @@ async fn listen(
         tokio::select! {
             biased;
             _ = &mut stop => break Ok(()),
+            changed = stop_ipc_rx.changed() => {
+                if changed.is_ok() && *stop_ipc_rx.borrow() {
+                    info!("graceful stop requested via control IPC");
+                    break Ok(());
+                }
+            }
+            changed = reload_ipc_rx.changed() => {
+                if changed.is_ok() {
+                    info!("reload requested via control IPC");
+                    runtime.on_reload();
+                }
+            }
             changed = resume_rx.changed() => {
                 if changed.is_err() {
                     break Err("power-resume watcher closed".into());
@@ -1995,7 +2077,7 @@ async fn listen(
                 let current_port = endpoint
                     .local_addr()
                     .map_err(|e| e.to_string())
-                    .unwrap_or(identity.bind)
+                    .unwrap_or(bind_addr)
                     .port();
                 project_pairing_uri(
                     &ui,
@@ -2003,8 +2085,9 @@ async fn listen(
                     &desktop_name,
                     current_port,
                     preserved.as_deref(),
+                    bind_override,
                 );
-                match transport::server_endpoint_v3(server_config.clone(), identity.bind) {
+                match transport::server_endpoint_v3(server_config.clone(), bind_addr) {
                     Ok(fresh) => {
                         let old = std::mem::replace(&mut endpoint, fresh);
                         old.close(close::ENDED, b"rebind");
@@ -2021,7 +2104,7 @@ async fn listen(
                             endpoint.wait_idle(),
                         )
                         .await;
-                        match transport::server_endpoint_v3(server_config.clone(), identity.bind)
+                        match transport::server_endpoint_v3(server_config.clone(), bind_addr)
                         {
                             Ok(fresh) => endpoint = fresh,
                             Err(error) => {
@@ -2033,7 +2116,7 @@ async fn listen(
                 let port = endpoint
                     .local_addr()
                     .map_err(|e| e.to_string())
-                    .unwrap_or(identity.bind)
+                    .unwrap_or(bind_addr)
                     .port();
                 project_pairing_uri(
                     &ui,
@@ -2041,9 +2124,10 @@ async fn listen(
                     &desktop_name,
                     port,
                     preserved.as_deref(),
+                    bind_override,
                 );
                 if let Some(fresh_publisher) =
-                    start_publisher(&service_name, &device_id, port).await
+                    start_publisher(&service_name, &device_id, port, bind_override).await
                 {
                     publisher = Some(fresh_publisher);
                 }
@@ -2055,10 +2139,10 @@ async fn listen(
                 let port = endpoint
                     .local_addr()
                     .map_err(|e| e.to_string())
-                    .unwrap_or(identity.bind)
+                    .unwrap_or(bind_addr)
                     .port();
                 if let Some(fresh_publisher) =
-                    start_publisher(&service_name, &device_id, port).await
+                    start_publisher(&service_name, &device_id, port, bind_override).await
                 {
                     publisher = Some(fresh_publisher);
                 }
@@ -2224,7 +2308,7 @@ mod tests {
         demand_tx: rtrb::Producer<Demand>,
         wake: Wake,
         mic_consumer: PcmConsumer,
-        _lock: fs::File,
+        _lock: crate::identity::AgentLock,
         _outputs_tx: watch::Sender<()>,
     }
 
@@ -2242,6 +2326,8 @@ mod tests {
                 .expect("claim lock")
                 .expect("claim lock free"),
             dir: dir.clone(),
+            bind_override: None,
+            default_priority: None,
         };
         let (mic_producer, mic_consumer) = pcm::channel();
         let (demand_tx, demand_rx) = rtrb::RingBuffer::new(64);
@@ -2513,6 +2599,19 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn reload_refreshes_discovery_without_triggering_endpoint_rebind() {
+        let (discovery_tx, discovery_rx) = watch::channel(0u64);
+        let (resume_tx, resume_rx) = watch::channel(0u64);
+        refresh_for_reload(&discovery_tx, &resume_tx);
+        assert_eq!(*discovery_rx.borrow(), 1);
+        assert_eq!(
+            *resume_rx.borrow(),
+            0,
+            "reload must not trigger QUIC endpoint rebind that closes active phones"
+        );
     }
 
     #[tokio::test]

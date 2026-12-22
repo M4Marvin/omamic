@@ -6,8 +6,10 @@ mod devices;
 mod discovery;
 mod doctor;
 mod identity;
+mod internal;
 mod log;
 mod media_pump;
+mod network_ranker;
 #[cfg(target_os = "linux")]
 mod notification;
 mod persistence;
@@ -53,8 +55,19 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         cli::Command::Version => {
             println!("omamic {}", env!("CARGO_PKG_VERSION"));
         }
-        cli::Command::Doctor => return doctor::run(),
-        cli::Command::Run { route, trusted } => audio::run(route, trusted)?,
+        cli::Command::Doctor(opts) => return doctor::run(opts),
+        cli::Command::Status { json, watch } => devices::status(json, watch)?,
+        cli::Command::Pair { timeout_secs } => devices::pair(timeout_secs)?,
+        cli::Command::Stop => devices::stop()?,
+        cli::Command::Reload => devices::reload()?,
+        cli::Command::Internal(internal_cmd) => match internal_cmd {
+            cli::InternalCommand::AudioSnapshot { out } => internal::audio_snapshot(&out)?,
+            cli::InternalCommand::AudioRestore { input } => internal::audio_restore(&input)?,
+            cli::InternalCommand::SetupVbcable { snapshot_restore } => {
+                return internal::setup_vbcable(snapshot_restore);
+            }
+        },
+        cli::Command::Run(opts) => audio::run(opts)?,
     }
     Ok(std::process::ExitCode::SUCCESS)
 }

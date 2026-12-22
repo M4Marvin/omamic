@@ -9,7 +9,7 @@ depends=('pipewire' 'libpulse' 'glibc' 'gcc-libs')
 provides=('omamic')
 conflicts=('omamic')
 source_x86_64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-x86_64.tar.gz")
-sha256sums_x86_64=('cab4322b90a5c656a3a65aa8092645853583ab10291562717f2c383cf2bc4016')
+sha256sums_x86_64=('cf06b4e86cb130ccc502a32ebf3392713d7ef4c039d774ac66eaca65aef61359')
 
 package() {
   cd "omamic-$pkgver-linux-$CARCH"

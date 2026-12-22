@@ -7,10 +7,10 @@
 
   Legal compliance:
     VB-CABLE is NEVER vendored, committed, mirrored, or embedded inside this
-    bundle. This bootstrapper provides a single UAC elevation, chains
-    omamic-x64.msi, and passes INSTALL_VBCABLE=1 so the MSI triggers
-    `omamic.exe internal setup-vbcable` (with snapshot-restore flag) when VB-CABLE is
-    not already present on the machine.
+    bundle. This bootstrapper provides a single UAC elevation and chains
+    omamic-x64.msi. VB-CABLE installation is opt-in via InstallVBCable=1
+    (default 0, including silent /quiet installs) and skipped when either
+    VB-CABLE driver is already registered.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
@@ -22,6 +22,8 @@
       Manufacturer="omamic contributors"
       UpgradeCode="B2A4E891-3C17-4D62-9F05-8A1C7E4D3B20"
       IconSourceFile="$(var.IconPath)">
+
+    <Variable Name="InstallVBCable" Value="0" Persisted="no" />
 
     <BootstrapperApplication>
       <bal:WixStandardBootstrapperApplication
@@ -53,7 +55,7 @@
           Id="OmamicMsi"
           SourceFile="$(var.MsiPath)"
           Vital="yes">
-        <MsiProperty Name="INSTALL_VBCABLE" Value="1" />
+        <MsiProperty Name="INSTALL_VBCABLE" Value="[InstallVBCable]" Condition="NOT VBCableInstalledMME AND NOT VBCableInstalledWDM" />
       </MsiPackage>
     </Chain>
 

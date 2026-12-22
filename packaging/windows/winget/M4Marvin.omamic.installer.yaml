@@ -33,7 +33,7 @@ Installers:
     InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.7.0/omamic-setup-x64.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
     InstallerSwitches:
-      Silent: /quiet /norestart
-      SilentWithProgress: /passive /norestart
+      Silent: /quiet InstallVBCable=0 /norestart
+      SilentWithProgress: /passive InstallVBCable=0 /norestart
 ManifestType: installer
 ManifestVersion: 1.6.0

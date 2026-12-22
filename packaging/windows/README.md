@@ -22,7 +22,8 @@ WiX Toolset v5 produces both the enterprise/silent MSI (`omamic-x64.msi`) and th
   ```
   which downloads VB-CABLE at install time directly from VB-Audio's official URL.
 - **Silent `/qn` behavior:** `INSTALL_VBCABLE` is unset by default so unattended `/qn` installs skip VB-CABLE unless the caller explicitly passes `INSTALL_VBCABLE=1`.
-- **Interactive UI / Burn bundle behavior:** The interactive MSI UI defaults `INSTALL_VBCABLE=1`, and `Bundle.wxs` passes `INSTALL_VBCABLE=1` into the chained MSI so users get a single UAC elevation prompt.
+- **Burn bundle behavior:** `Bundle.wxs` defaults its overridable `InstallVBCable` variable to `0` (including silent `/quiet`), passes it to the MSI as `INSTALL_VBCABLE`, and suppresses it when either VB-CABLE driver registry key already exists. Opt in explicitly with `InstallVBCable=1` (Burn) or `INSTALL_VBCABLE=1` (MSI); WinGet silent switches pass `InstallVBCable=0` / `INSTALL_VBCABLE=0`.
+- **Trust boundary:** `omamic.exe internal setup-vbcable` pins the official Pack46 archive SHA-256 and verifies the installer Authenticode signature and VB-Audio signer subject before executing it. On mismatch it aborts with the manual download URL.
 
 ## Installed Layout & Model Placement
 
@@ -35,12 +36,13 @@ WiX Toolset v5 produces both the enterprise/silent MSI (`omamic-x64.msi`) and th
 
 ## Firewall Rules & ICE Validation
 
-- Two declarative `WixToolset.Firewall.wixext` rules scoped to `omamic.exe`, `Profile="private"`, `Scope="localSubnet"`, `Action="allow"`, auto-removed on uninstall:
-  - `omamic Wireless Audio (UDP 47165)`
-  - `omamic Local Discovery (mDNS UDP 5353)`
+- Four declarative `WixToolset.Firewall.wixext` rules scoped to `omamic.exe`, `Scope="localSubnet"`, `Action="allow"`, auto-removed on uninstall (WiX v5 accepts one profile per rule, so each port has a paired Private + Domain rule; Public is intentionally not opened):
+  - `omamic Wireless Audio (UDP 47165)` (`Profile="private"`) and `omamic Wireless Audio Domain (UDP 47165)` (`Profile="domain"`)
+  - `omamic Local Discovery (mDNS UDP 5353)` (`Profile="private"`) and `omamic Local Discovery Domain (mDNS UDP 5353)` (`Profile="domain"`)
 - Per-user entries (Start Menu shortcut with `System.AppUserModel.ID = omamic` and optional `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` autostart) live in dedicated components with HKCU `RegistryValue` KeyPaths to pass `ICE38`, `ICE43`, and `ICE57` with zero ICE errors.
-- `WixUI_InstallDir` uses WiX v5's built-in default license RTF unless a custom `WixUILicenseRtf` variable is added in the future.
-- Running processes (`omamic.exe`, `omamicw.exe`) are closed gracefully via `util:CloseApplication` (Restart Manager).
+- `WixUI_InstallDir` uses the custom GPL-3.0-or-later `License.rtf` in this directory via the `WixUILicenseRtf` variable.
+- `wix msi validate` is run explicitly after `wix build` in `build-msi.ps1`; non-zero exit or ICE errors fail the build. The build script supports `-MsiOnly` and `-BundleOnly -MsiPath <signed-msi>` so release CI can sign the MSI before creating the Burn bundle.
+- Running processes (`omamic.exe`, `omamicw.exe`) are asked to close via `util:CloseApplication`. This is NOT Restart Manager: it sends a close request to matching windows/processes; a headless console daemon may still be in use, so reboot prompts can appear during upgrades. Use the tray/menu stop action before an interactive upgrade if necessary.
 
 ## Local & CI Builds
 

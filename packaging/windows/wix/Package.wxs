@@ -64,7 +64,6 @@
         Before="CostInitialize"
         Sequence="ui"
         Condition="NOT INSTALL_VBCABLE" />
-    <Property Id="VBCABLE_JUST_INSTALLED" Secure="yes" />
 
     <!-- Detect existing VB-CABLE kernel audio drivers -->
     <Property Id="VBCABLE_INSTALLED_MME" Secure="yes">
@@ -105,7 +104,7 @@
         ExeCommand="internal setup-vbcable --snapshot-restore"
         Execute="deferred"
         Impersonate="no"
-        Return="ignore" />
+ />
 
     <InstallExecuteSequence>
       <Custom
@@ -114,7 +113,7 @@
           Condition="NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;" />
       <ScheduleReboot
           After="InstallFinalize"
-          Condition="VBCABLE_JUST_INSTALLED = &quot;1&quot; OR (NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;)" />
+          Condition="NOT Installed AND NOT VBCABLE_INSTALLED_MME AND NOT VBCABLE_INSTALLED_WDM AND INSTALL_VBCABLE = &quot;1&quot;" />
     </InstallExecuteSequence>
 
     <!-- Standard WiX v5 install-directory wizard using GPL-3.0-or-later License.rtf -->
@@ -139,6 +138,8 @@
       <!-- Core CLI/daemon binary + scoped firewall rules (removed automatically on uninstall) -->
       <Component Id="OmamicExeComponent" Guid="1A5C29E0-7D4F-4E93-9B62-4C8F1E3A7D10">
         <File Id="OmamicExe" Source="$(var.BinDir)\omamic.exe" KeyPath="yes" />
+        <!-- WiX v5 FirewallException Profile accepts one enum value per rule;
+             use paired Private + Domain rules per port for Private/Domain coverage. -->
         <fw:FirewallException
             Id="OmamicAudioUdp47165"
             Name="omamic Wireless Audio (UDP 47165)"
@@ -152,6 +153,18 @@
             Enabled="yes"
             IgnoreFailure="yes" />
         <fw:FirewallException
+            Id="OmamicAudioDomainUdp47165"
+            Name="omamic Wireless Audio Domain (UDP 47165)"
+            Description="Allows local-subnet wireless audio streaming for omamic on Domain networks."
+            Program="[#OmamicExe]"
+            Protocol="udp"
+            Port="47165"
+            Profile="domain"
+            Scope="localSubnet"
+            Action="allow"
+            Enabled="yes"
+            IgnoreFailure="yes" />
+        <fw:FirewallException
             Id="OmamicMdnsUdp5353"
             Name="omamic Local Discovery (mDNS UDP 5353)"
             Description="Allows local-subnet mDNS discovery for omamic devices."
@@ -159,6 +172,18 @@
             Protocol="udp"
             Port="5353"
             Profile="private"
+            Scope="localSubnet"
+            Action="allow"
+            Enabled="yes"
+            IgnoreFailure="yes" />
+        <fw:FirewallException
+            Id="OmamicMdnsDomainUdp5353"
+            Name="omamic Local Discovery Domain (mDNS UDP 5353)"
+            Description="Allows local-subnet mDNS discovery for omamic devices on Domain networks."
+            Program="[#OmamicExe]"
+            Protocol="udp"
+            Port="5353"
+            Profile="domain"
             Scope="localSubnet"
             Action="allow"
             Enabled="yes"

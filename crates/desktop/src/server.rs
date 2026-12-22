@@ -2192,7 +2192,9 @@ async fn listen(
                 preserved.as_deref(),
                 bind_override,
             );
-            if let Some(fresh_publisher) = start_publisher(&service_name, &device_id, port).await {
+            if let Some(fresh_publisher) =
+                start_publisher(&service_name, &device_id, port, bind_override).await
+            {
                 publisher = Some(fresh_publisher);
             }
         }

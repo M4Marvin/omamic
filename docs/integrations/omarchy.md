@@ -36,7 +36,7 @@ Add `custom/omamic` to `~/.config/waybar/config.jsonc` (`omamic status --json --
   "exec": "omamic status --json --watch | jq --unbuffered -c '{text: (if .state == \"duplex\" then \"󰍬 󰓃\" elif .state == \"mic_live\" then \"󰍬\" elif .state == \"mic_muted\" then \"󰍭\" elif .state == \"pc_listening\" then \"󰓃\" else \"\" end), class: .state, tooltip: (\"omamic: \" + .state + (if .peer then \" (\" + .peer + \")\" else \"\" end))}'",
   "return-type": "json",
   "restart-interval": 5,
-  "on-click": "omamic mute --toggle"
+  "on-click": "omamic reload"
 }
 ```
 

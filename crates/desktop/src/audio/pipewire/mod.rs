@@ -474,20 +474,29 @@ fn serve(
             }
             dispatch_supervisor(&supervisor, Some(&ui), SupervisorEvent::PowerResume);
             let followed = graph.followed();
-            if *last_followed.borrow() != followed {
+            let default_changed = *last_followed.borrow() != followed;
+            if default_changed {
                 *last_followed.borrow_mut() = followed.clone();
                 dispatch_supervisor(
                     &supervisor,
                     Some(&ui),
                     SupervisorEvent::DefaultDeviceChanged {
-                        endpoint_id: followed,
+                        endpoint_id: followed.clone(),
                     },
                 );
             }
-            if let Some(capture) = capture_slot.borrow_mut().as_mut()
-                && let Err(error) = capture.revalidate_follow(&graph, capture_active.get())
-            {
-                warning!("capture follow revalidate after wake failed: {error}");
+            let mut healthy = true;
+            if let Some(capture) = capture_slot.borrow_mut().as_mut() {
+                match capture.revalidate_follow(&graph, capture_active.get()) {
+                    Ok(is_healthy) => healthy = is_healthy,
+                    Err(error) => {
+                        healthy = false;
+                        warning!("capture follow revalidate after wake failed: {error}");
+                    }
+                }
+            }
+            if let Some(event) = wake_recovery_event(healthy, default_changed, followed) {
+                dispatch_supervisor(&supervisor, Some(&ui), event);
             }
         }
     });
@@ -971,6 +980,14 @@ fn stream_state_is_available(state: &pw::stream::StreamState) -> bool {
     )
 }
 
+fn wake_recovery_event(
+    healthy: bool,
+    default_changed: bool,
+    endpoint_id: Option<String>,
+) -> Option<SupervisorEvent> {
+    (healthy && !default_changed).then_some(SupervisorEvent::Running { endpoint_id })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,5 +1023,17 @@ mod tests {
         assert!(!stream_state_is_available(&pw::stream::StreamState::Error(
             "fault".to_string()
         )));
+    }
+
+    #[test]
+    fn healthy_wake_emits_running_event_to_clear_power_resume_rebinding() {
+        let event = wake_recovery_event(true, false, Some("alsa_output.speakers".into()));
+        assert!(matches!(
+            event,
+            Some(SupervisorEvent::Running { endpoint_id: Some(ref id) })
+                if id == "alsa_output.speakers"
+        ));
+        assert!(wake_recovery_event(false, false, None).is_none());
+        assert!(wake_recovery_event(true, true, None).is_none());
     }
 }

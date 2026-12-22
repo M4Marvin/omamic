@@ -24,6 +24,7 @@ use crate::server::CaptureRoute;
 const MAX_SINKS: usize = 256;
 pub(crate) const MAX_REBIND_ATTEMPTS: u32 = 5;
 const REBIND_COALESCE_DELAY: Duration = Duration::from_millis(15);
+const REBIND_CONNECT_SETTLE: Duration = Duration::from_secs(2);
 
 pub(crate) const fn rebind_backoff(attempt: u32) -> Duration {
     match attempt {
@@ -62,6 +63,7 @@ pub(crate) enum CaptureStateAction {
 pub(crate) struct CaptureRebindTracker {
     phase: CaptureStreamPhase,
     rebinding: bool,
+    settling: bool,
     attempts: u32,
 }
 
@@ -87,6 +89,7 @@ impl CaptureRebindTracker {
                 self.phase = CaptureStreamPhase::Connected;
                 if self.rebinding {
                     self.rebinding = false;
+                    self.settling = false;
                     self.attempts = 0;
                     CaptureStateAction::Recovered
                 } else {
@@ -178,11 +181,31 @@ impl CaptureRebindTracker {
         }
         let delay = rebind_backoff(self.attempts);
         self.attempts = self.attempts.saturating_add(1);
+        self.settling = false;
         Some(delay)
+    }
+
+    pub(crate) fn mark_connected(&mut self) -> bool {
+        if !self.rebinding {
+            return false;
+        }
+        self.settling = true;
+        true
+    }
+
+    pub(crate) fn take_settlement_timeout(&mut self) -> bool {
+        let was_settling = self.settling;
+        self.settling = false;
+        was_settling
+    }
+
+    pub(crate) fn is_settling(&self) -> bool {
+        self.settling
     }
 
     pub(crate) fn cancel(&mut self) {
         self.rebinding = false;
+        self.settling = false;
         self.attempts = 0;
     }
 }
@@ -680,6 +703,7 @@ impl CaptureInner {
 
     fn expedite_timer(&mut self, delay: Duration) {
         if !self.expedited
+            && !self.rebind.is_settling()
             && let Some(timer) = &self.rebind_timer
         {
             self.expedited = true;
@@ -941,12 +965,24 @@ fn resolve_rebind_target(graph: &Graph, route: &Route) -> Option<RebindTarget> {
 }
 
 fn on_rebind_timer(controller: &Rc<RefCell<CaptureInner>>) {
-    let (old_stream, core, graph, route, producer_slot, fault, gap, wake, resolved, want_active) = {
+    let settlement_timeout = {
         let mut inner = controller.borrow_mut();
         inner.expedited = false;
         if inner.closing || !inner.rebind.is_rebinding() {
             return;
         }
+        inner.rebind.take_settlement_timeout()
+    };
+    if settlement_timeout {
+        let schedule = {
+            let mut inner = controller.borrow_mut();
+            schedule_rebind_locked(&mut inner, "capture_route_disconnected")
+        };
+        schedule.notify();
+        return;
+    }
+    let (old_stream, core, graph, route, producer_slot, fault, gap, wake, resolved, want_active) = {
+        let mut inner = controller.borrow_mut();
         (
             inner.active_stream.take(),
             inner.core.clone(),
@@ -1082,17 +1118,25 @@ fn on_rebind_timer(controller: &Rc<RefCell<CaptureInner>>) {
 
     if let Err(error) = connect_result {
         warning!("capture rebind connect to '{sink_name}' failed: {error}");
+        let schedule = {
+            let mut inner = controller.borrow_mut();
+            if inner.rebind.is_rebinding() {
+                schedule_rebind_locked(&mut inner, "capture_route_disconnected")
+            } else {
+                RebindSchedule::Skip
+            }
+        };
+        schedule.notify();
+        return;
     }
 
-    let schedule = {
+    // Wait for this attempt to reach Paused/Streaming before spending another attempt.
+    {
         let mut inner = controller.borrow_mut();
-        if inner.rebind.is_rebinding() {
-            schedule_rebind_locked(&mut inner, "capture_route_disconnected")
-        } else {
-            RebindSchedule::Skip
+        if inner.rebind.mark_connected() {
+            inner.arm_timer(REBIND_CONNECT_SETTLE);
         }
-    };
-    schedule.notify();
+    }
 }
 
 pub struct Capture {
@@ -1123,11 +1167,11 @@ impl Capture {
         Ok(())
     }
 
-    pub(crate) fn revalidate_follow(&mut self, graph: &Graph, _active: bool) -> Result<()> {
-        let schedule = {
+    pub(crate) fn revalidate_follow(&mut self, graph: &Graph, _active: bool) -> Result<bool> {
+        let (healthy, schedule) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.is_follow || inner.closing {
-                return Ok(());
+                return Ok(true);
             }
             let needs_rebind = inner.active_stream.as_ref().is_none_or(|active| {
                 matches!(
@@ -1137,7 +1181,7 @@ impl Capture {
             });
             if needs_rebind {
                 let closing = inner.closing;
-                match inner.rebind.start_manual_rebind(closing) {
+                let schedule = match inner.rebind.start_manual_rebind(closing) {
                     CaptureStateAction::StartRebind => schedule_rebind_with_delay_locked(
                         &mut inner,
                         REBIND_COALESCE_DELAY,
@@ -1150,14 +1194,15 @@ impl Capture {
                     CaptureStateAction::Ignore | CaptureStateAction::Recovered => {
                         RebindSchedule::Skip
                     }
-                }
+                };
+                (false, schedule)
             } else {
-                RebindSchedule::Skip
+                (true, RebindSchedule::Skip)
             }
         };
         schedule.notify();
         graph.republish_follow();
-        Ok(())
+        Ok(healthy)
     }
 
     pub fn commit_watch(&mut self, graph: &Graph) {
@@ -1661,5 +1706,63 @@ mod tests {
 
         state.default_sink = None;
         assert_eq!(state.followed().as_deref(), Some("alsa_output.speakers"));
+    }
+
+    #[test]
+    fn fifth_rebind_attempt_can_recover_without_exhausting() {
+        let mut tracker = CaptureRebindTracker::default();
+        assert_eq!(
+            tracker.on_state_change(false, CaptureStreamTransition::Unconnected),
+            CaptureStateAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_state_change(false, CaptureStreamTransition::Streaming),
+            CaptureStateAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_state_change(false, CaptureStreamTransition::Unconnected),
+            CaptureStateAction::StartRebind
+        );
+
+        let mut fault = false;
+        // Four attempts fail to connect; each failure schedules only the next attempt.
+        for attempt in 1..=4 {
+            if tracker.begin_attempt().is_none() {
+                fault = true;
+            }
+            assert!(!fault, "attempt {attempt} must be scheduled");
+        }
+        // Attempt 5 is scheduled and connects successfully.
+        if tracker.begin_attempt().is_none() {
+            fault = true;
+        }
+        assert!(!fault);
+        assert_eq!(tracker.attempts(), MAX_REBIND_ATTEMPTS);
+        assert!(tracker.mark_connected());
+        assert_eq!(
+            tracker.on_state_change(false, CaptureStreamTransition::Streaming),
+            CaptureStateAction::Recovered
+        );
+        assert!(!tracker.is_rebinding());
+        assert_eq!(tracker.attempts(), 0);
+        assert!(!fault, "fifth connected attempt must recover without fault");
+    }
+
+    #[test]
+    fn exhaustion_triggers_only_after_fifth_attempt_settlement_times_out() {
+        let mut tracker = CaptureRebindTracker::default();
+        tracker.on_state_change(false, CaptureStreamTransition::Streaming);
+        tracker.on_state_change(false, CaptureStreamTransition::Unconnected);
+        for _ in 0..MAX_REBIND_ATTEMPTS {
+            assert!(tracker.begin_attempt().is_some());
+        }
+        assert!(tracker.mark_connected());
+        // The connected fifth attempt is still awaiting Paused/Streaming.
+        assert!(tracker.take_settlement_timeout());
+        assert!(
+            tracker.begin_attempt().is_none(),
+            "exhaustion is signalled only after the fifth attempt times out"
+        );
+        assert!(tracker.is_rebinding());
     }
 }

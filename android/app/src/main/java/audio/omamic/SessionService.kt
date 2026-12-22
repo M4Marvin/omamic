@@ -36,6 +36,20 @@ class SessionService : Service() {
     private var destroying = false
     private var lastNotification: Notification? = null
     private var lastTypes: Int = 0
+
+    private data class NotificationKey(
+        val state: ServiceState,
+        val microphoneRunning: Boolean,
+        val micWanted: Boolean,
+        val muted: Boolean,
+        val listeningRunning: Boolean,
+        val desktop: String,
+    )
+
+    private var lastNotificationKey: NotificationKey? = null
+    internal var postedNotifications: Int = 0
+        private set
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var desktop = ""
 
@@ -174,6 +188,7 @@ class SessionService : Service() {
         releaseLocks()
         foreground = false
         lastNotification = null
+        lastNotificationKey = null
         controller.detachServiceIf(this)
         controllerOverride = null
         super.onDestroy()
@@ -212,6 +227,7 @@ class SessionService : Service() {
             else startForeground(NOTIFICATION, n)
             lastNotification = n
             lastTypes = types
+            lastNotificationKey = null
             true
         } catch (e: SecurityException) {
             Log.w(TAG, "startForeground denied types=$types", e)
@@ -276,6 +292,7 @@ class SessionService : Service() {
             foreground = false
         }
         lastNotification = null
+        lastNotificationKey = null
     }
 
     private fun notificationManager(): NotificationManager? =
@@ -308,6 +325,18 @@ class SessionService : Service() {
         desktop: String,
     ) {
         if (!foreground) return
+        // Meter and RTT telemetry arrive many times per second. Only real state
+        // changes may post a notification update, or Android sheds the channel.
+        val key =
+            NotificationKey(
+                state = state,
+                microphoneRunning = microphoneRunning,
+                micWanted = micWanted,
+                muted = muted,
+                listeningRunning = listeningRunning,
+                desktop = desktop,
+            )
+        if (key == lastNotificationKey) return
         this.desktop = desktop
         val microphone =
             when {
@@ -327,6 +356,8 @@ class SessionService : Service() {
                 if (listeningRunning) R.string.diagnostics_on else R.string.diagnostics_off,
             )
         notificationManager()?.notify(NOTIFICATION, notification)
+        lastNotificationKey = key
+        postedNotifications++
     }
 
     @StringRes

@@ -20,6 +20,8 @@
     <string name="notification_unmute">Unmute microphone</string>
 
     <string name="message_local_network_needed">Allow local network access to find nearby computers.</string>
+    <string name="local_network_rationale_title">Local network access</string>
+    <string name="local_network_rationale_body">omamic uses your local network to find and connect to your computer. Audio stays on your local network and goes directly to your computer.</string>
     <string name="identity_unavailable">Your saved phone identity is temporarily unavailable. Tap Retry.</string>
     <string name="message_permission_denied">Permission denied. Allow local network access and, for the microphone, microphone access in Android settings, then try again.</string>
     <string name="discovery_failed">Nearby discovery failed (%1$d). Check network permissions and tap Refresh.</string>
@@ -65,6 +67,7 @@
     <string name="failure_internal">Something went wrong internally.</string>
 
     <string name="action_cancel">Cancel</string>
+    <string name="action_not_now">Not now</string>
     <string name="action_done">Done</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_pair">Pair</string>
@@ -291,6 +294,7 @@
     <string name="theme_filter_dark">Dark</string>
     <string name="theme_filter_light">Light</string>
     <string name="control_behavior">Console</string>
+    <string name="control_privacy_policy">Privacy policy</string>
     <string name="keep_screen_awake">Keep screen awake while live</string>
     <string name="keep_screen_awake_description">Prevents sleep during active audio</string>
     <string name="haptic_feedback">Haptic feedback</string>

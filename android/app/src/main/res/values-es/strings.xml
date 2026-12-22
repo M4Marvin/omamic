@@ -18,6 +18,8 @@
     <string name="notification_unmute">Activar micrófono</string>
 
     <string name="message_local_network_needed">Permite el acceso a la red local para encontrar computadoras cercanas.</string>
+    <string name="local_network_rationale_title">Acceso a la red local</string>
+    <string name="local_network_rationale_body">omamic usa tu red local para encontrar y conectar con tu computadora. El audio se queda en tu red local y se envía directamente a tu computadora.</string>
     <string name="identity_unavailable">La identidad guardada del teléfono no está disponible temporalmente. Toca Reintentar.</string>
     <string name="message_permission_denied">Permiso denegado. Permite el acceso a la red local y, para el micrófono, el acceso al micrófono en los ajustes de Android; luego inténtalo de nuevo.</string>
     <string name="discovery_failed">La búsqueda de computadoras cercanas falló (%1$d). Revisa los permisos de red y toca Actualizar.</string>
@@ -63,6 +65,7 @@
     <string name="failure_internal">Algo salió mal internamente.</string>
 
     <string name="action_cancel">Cancelar</string>
+    <string name="action_not_now">Ahora no</string>
     <string name="action_done">Listo</string>
     <string name="action_refresh">Actualizar</string>
     <string name="action_pair">Vincular</string>
@@ -289,6 +292,7 @@
     <string name="theme_filter_dark">Oscuros</string>
     <string name="theme_filter_light">Claros</string>
     <string name="control_behavior">Consola</string>
+    <string name="control_privacy_policy">Política de privacidad</string>
     <string name="keep_screen_awake">Mantener pantalla encendida en vivo</string>
     <string name="keep_screen_awake_description">Evita la suspensión durante el audio activo</string>
     <string name="haptic_feedback">Respuesta háptica</string>

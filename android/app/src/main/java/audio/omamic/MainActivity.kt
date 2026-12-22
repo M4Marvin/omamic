@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -23,14 +24,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import audio.omamic.design.components.OmamicDialog
+import audio.omamic.design.components.PrimaryButton
+import audio.omamic.design.components.SecondaryButton
 import audio.omamic.design.theme.AppTheme
 import audio.omamic.design.theme.AppThemeController
 import audio.omamic.design.theme.LocalThemeColors
 import audio.omamic.design.tokens.ColorTokens
 import audio.omamic.design.tokens.ThemeMode
+import audio.omamic.design.tokens.TypeTokens
 import audio.omamic.ui.console.ConsoleScreen
 import audio.omamic.ui.console.isMicActive
 import audio.omamic.ui.console.isPcAudioActive
@@ -86,6 +92,16 @@ class MainActivity : ComponentActivity() {
                         permissions.launch(needed.toTypedArray())
                     }
                 onDispose { clear() }
+            }
+            var localNetworkDecision by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
+            fun showPermissionRationale(onAllow: () -> Unit, onDeny: () -> Unit) {
+                localNetworkDecision = { allow -> if (allow) onAllow() else onDeny() }
+            }
+            DisposableEffect(controller) {
+                controller.localNetworkRationale = { onAllow, onDeny ->
+                    showPermissionRationale(onAllow, onDeny)
+                }
+                onDispose { controller.localNetworkRationale = null }
             }
             DisposableEffect(controller) {
                 val observer = LifecycleEventObserver { _, event ->
@@ -165,6 +181,42 @@ class MainActivity : ComponentActivity() {
                             null
                         },
                 )
+                val decision = localNetworkDecision
+                if (decision != null) {
+                    OmamicDialog(
+                        visible = true,
+                        title = stringResource(R.string.local_network_rationale_title),
+                        onDismissRequest = {
+                            localNetworkDecision = null
+                            decision(false)
+                        },
+                        content = {
+                            Text(
+                                text = stringResource(R.string.local_network_rationale_body),
+                                style = TypeTokens.bodySmall,
+                                color = colors.fg.secondary,
+                            )
+                        },
+                        actions = {
+                            SecondaryButton(
+                                text = stringResource(R.string.action_not_now),
+                                fillWidth = false,
+                                onClick = {
+                                    localNetworkDecision = null
+                                    decision(false)
+                                },
+                            )
+                            PrimaryButton(
+                                text = stringResource(R.string.action_allow),
+                                fillWidth = false,
+                                onClick = {
+                                    localNetworkDecision = null
+                                    decision(true)
+                                },
+                            )
+                        },
+                    )
+                }
             }
         }
     }

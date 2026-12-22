@@ -136,6 +136,7 @@ internal constructor(
     private var awaitingActiveSnapshot = false
     private var trustedMode: Boolean = false
     private var service: SessionService? = null
+    internal var localNetworkRationale: ((onAllow: () -> Unit, onDeny: () -> Unit) -> Unit)? = null
     private var visible = false
     private var headphonesConnected = false
     private var lastSent: Settings? = null
@@ -693,19 +694,32 @@ internal constructor(
     }
 
     fun startDiscovery() {
-        _view.value = _view.value.copy(discovering = true, message = null)
-        PermissionGate.request(app, listOf(PermissionGate.LOCAL_NETWORK)) { results ->
-            if (results[PermissionGate.LOCAL_NETWORK] == true) {
-                startDiscoveryNow()
-            } else {
-                _view.value =
-                    _view.value.copy(
-                        discovering = false,
-                        message = UiText(R.string.message_local_network_needed),
-                        messageKind = NoteKind.LOCAL_NETWORK_NEEDED,
-                    )
+        fun unavailable() {
+            _view.value =
+                _view.value.copy(
+                    discovering = false,
+                    message = UiText(R.string.message_local_network_needed),
+                    messageKind = NoteKind.LOCAL_NETWORK_NEEDED,
+                )
+        }
+        fun request() {
+            _view.value = _view.value.copy(discovering = true, message = null)
+            PermissionGate.request(app, listOf(PermissionGate.LOCAL_NETWORK)) { results ->
+                if (results[PermissionGate.LOCAL_NETWORK] == true) {
+                    startDiscoveryNow()
+                } else {
+                    unavailable()
+                }
             }
         }
+        if (PermissionGate.needsLocalNetwork(app)) {
+            val rationale = localNetworkRationale
+            if (rationale != null) {
+                rationale({ request() }, { unavailable() })
+                return
+            }
+        }
+        request()
     }
 
     fun refreshDiscovery() {

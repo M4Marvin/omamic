@@ -1,0 +1,26 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "audio.omamic",
+      "sha256_cert_fingerprints": [
+        "61:47:DF:A7:2D:3F:95:7B:DD:66:A8:78:AE:9A:46:B8:75:82:A0:C9:00:BF:89:CF:A5:C5:41:22:25:46:12:1C"
+      ]
+    }
+  },
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "audio.omamic",
+      "sha256_cert_fingerprints": [
+        "REPLACE_WITH_GOOGLE_PLAY_APP_SIGNING_SHA256"
+      ]
+    }
+  }
+]

@@ -520,6 +520,83 @@ class SessionServiceTest {
     }
 
     @Test
+    fun micOnlyUsesMicrophoneForegroundType() {
+        val engine = FakePhoneEngine()
+        val controller = controller(engine)
+        val (service, serviceController) = attachService(controller)
+        try {
+            start(service, controller, Settings(mic = true, playback = false))
+            assertEquals(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                service.foregroundServiceType,
+            )
+        } finally {
+            serviceController.destroy()
+        }
+    }
+
+    @Test
+    fun pcAudioWithoutRecordAudioStartsMediaPlaybackOnly() {
+        val engine = FakePhoneEngine()
+        val controller = controller(engine)
+        val (service, serviceController) = attachService(controller)
+        try {
+            shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
+            controller.authorize(Settings(mic = false, playback = true))
+            shadowOf(Looper.getMainLooper()).idle()
+            val intent = requireNotNull(shadowOf(app).nextStartedService)
+            service.onStartCommand(intent, 0, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(service.foregroundActive)
+            assertTrue(service.locksHeld())
+            assertEquals(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                service.foregroundServiceType,
+            )
+            assertEquals(1, engine.starts.size)
+            assertFalse(engine.starts.single().mic)
+            assertTrue(engine.starts.single().playback)
+        } finally {
+            serviceController.destroy()
+        }
+    }
+
+    @Test
+    fun rapidTelemetrySnapshotsDoNotRepostNotification() {
+        val fingerprint = "a".repeat(64)
+        val engine = FakePhoneEngine(activeSnapshot(fingerprint, 1uL))
+        val controller = controller(engine)
+        await("active snapshot projected") { controller.view.value.microphoneRunning }
+        val (service, serviceController) = attachService(controller)
+        try {
+            start(service, controller, Settings(mic = true, playback = true))
+            val baseline = service.postedNotifications
+            for (i in 1..64) {
+                engine.snapshotValue =
+                    activeSnapshot(fingerprint, (i + 1).toULong())
+                        .copy(microphoneLevel = i / 64f, rttMs = i.toDouble())
+                await("telemetry $i") { controller.view.value.version == (i + 1).toULong() }
+            }
+            assertEquals(
+                "unchanged state from meter and RTT telemetry must post once",
+                1,
+                service.postedNotifications - baseline,
+            )
+            engine.snapshotValue =
+                activeSnapshot(fingerprint, 66uL).copy(intent = AudioIntentView.Duplex(true))
+            await("muted transition") { controller.view.value.version == 66uL }
+            assertEquals(
+                "a real state transition must post a new notification",
+                2,
+                service.postedNotifications - baseline,
+            )
+        } finally {
+            serviceController.destroy()
+        }
+    }
+
+    @Test
     @Config(sdk = [29])
     fun foregroundServiceTypesOnApi29() {
         val engine = FakePhoneEngine()

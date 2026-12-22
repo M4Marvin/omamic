@@ -3,6 +3,8 @@ package audio.omamic.ui.sheets
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -81,6 +83,8 @@ import audio.omamic.ui.suppressionLabelRes
 import audio.omamic.ui.voiceRuntimeLabel
 import java.util.Locale
 import kotlinx.coroutines.delay
+
+private const val privacyPolicyUrl = "https://omamic.m4marvin.com/privacy"
 
 private enum class ThemeFilter {
     ALL,
@@ -215,6 +219,25 @@ internal fun ControlCenterSheet(
                     onClick = { onHapticsChange(!hapticsEnabled) },
                     trailing = {
                         OmamicSwitch(checked = hapticsEnabled, onCheckedChange = onHapticsChange)
+                    },
+                )
+                GroupedListDivider()
+                ListRow(
+                    title = stringResource(R.string.control_privacy_policy),
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(privacyPolicyUrl))
+                            )
+                        }
+                    },
+                    trailing = {
+                        Icon(
+                            imageVector = OmamicIcons.CaretRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(GeometryTokens.size.iconSm),
+                            tint = colors.fg.muted,
+                        )
                     },
                 )
             }

@@ -1,0 +1,23 @@
+{
+  "build": "0.7.0 (7) playRelease",
+  "checked_on": "2026-12-23",
+  "enforce": false,
+  "checks": {
+    "demo_account": "pending_human",
+    "live_backend": "n/a",
+    "review_notes": "pass",
+    "screenshots_match_build": "pending_human",
+    "account_deletion_device_test": "n/a",
+    "privacy_labels_match_runtime": "pass",
+    "iap_reachable_by_reviewer": "n/a"
+  },
+  "notes": {
+    "demo_account": "No account or login exists. Play Console App access declaration (No login required) remains pending_human.",
+    "live_backend": "No backend. The app connects directly to the user's paired desktop over the local network; Play Console submission remains pending_human.",
+    "review_notes": "docs/play-store/REVIEW_NOTES.md is written; replacing the unlisted demo video placeholder and pasting notes into Play Console remain pending_human.",
+    "screenshots_match_build": "512x512 icon and 1024x500 feature graphic present. Phase 5A captures are 1080x2392 and fastlane screenshots are 540x1200; 9:16 Play crop/capture and upload remain pending_human. Physical A059P 60-second signed playRelease logcat proof was not captured because A059P was unreachable over ADB; local unit tests cover notification dedupe.",
+    "account_deletion_device_test": "No accounts or server-side data exist; local pairing data is removed by Forget/uninstall/clear storage. Console status pending_human.",
+    "privacy_labels_match_runtime": "Audited playReleaseRuntimeClasspath: zero analytics/ads/billing/telemetry SDKs and manifest makes no data collection claim. Play Console Data Safety form submission remains pending_human.",
+    "iap_reachable_by_reviewer": "No in-app purchases, subscriptions, or paid content."
+  }
+}

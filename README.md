@@ -73,7 +73,7 @@ Open a terminal and paste this line to install for your user account and start i
 curl -fsSL https://github.com/M4Marvin/omamic/releases/latest/download/install.sh | sh
 ```
 
-Prefer an installer package? `.deb` and `.rpm` downloads are on [GitHub Releases](https://github.com/M4Marvin/omamic/releases).
+Prefer a package? `.deb`, `.rpm`, `.tar.gz`, and AppImage downloads for x86_64 and aarch64 are on [GitHub Releases](https://github.com/M4Marvin/omamic/releases).
 
 </details>
 

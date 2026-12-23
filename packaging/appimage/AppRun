@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export OMAMIC_DATA_DIR="$HERE/usr/share/omamic"
+if [ "$#" -eq 0 ]; then
+  set -- daemon
+fi
+exec "$HERE/usr/bin/omamic" "$@"

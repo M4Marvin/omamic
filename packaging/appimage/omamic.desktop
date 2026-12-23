@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=omamic
+Comment=Local-only wireless microphone and PC audio bridge
+Exec=omamic
+Icon=omamic
+Terminal=true
+Categories=AudioVideo;Audio;

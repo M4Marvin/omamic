@@ -2,7 +2,7 @@ pkgname=omamic-bin
 pkgver=0.9.0
 pkgrel=1
 pkgdesc='Use your Android phone as a microphone and listen to your computer'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/M4Marvin/omamic'
 license=('GPL-3.0-or-later')
 depends=('pipewire' 'libpulse' 'glibc' 'gcc-libs')
@@ -10,6 +10,8 @@ provides=('omamic')
 conflicts=('omamic')
 source_x86_64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-x86_64.tar.gz")
 sha256sums_x86_64=('cf06b4e86cb130ccc502a32ebf3392713d7ef4c039d774ac66eaca65aef61359')
+source_aarch64=("https://github.com/M4Marvin/omamic/releases/download/v$pkgver/omamic-$pkgver-linux-aarch64.tar.gz")
+sha256sums_aarch64=('f969cb5c3c766ae4bcf2b3d0f8b82f0bcbf10a4a41da6c2f4ee6dcfef0ccdabd')
 
 package() {
   cd "omamic-$pkgver-linux-$CARCH"

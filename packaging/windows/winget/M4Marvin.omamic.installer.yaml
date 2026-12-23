@@ -17,7 +17,7 @@ Installers:
   - Architecture: x64
     InstallerType: wix
     InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.9.0/omamic-x64.msi
-    InstallerSha256: e4a77d561d00755c696cd081b74d91ea6e4ceae122cdbea0cfbb6955f4be6f82
+    InstallerSha256: 6bff29bff8fd0b0beaef88cda4dc5a0e6a204778f38a55b9f249a48fa01aed34
     ProductCode: "{8915E56F-1115-459D-B339-58A78D9E9D73}"
     InstallerSwitches:
       Silent: /qn INSTALL_VBCABLE=0
@@ -31,7 +31,7 @@ Installers:
   - Architecture: x64
     InstallerType: burn
     InstallerUrl: https://github.com/M4Marvin/omamic/releases/download/v0.9.0/omamic-setup-x64.exe
-    InstallerSha256: 124b43c6d48c475395d985467ff26ab653aafdeced7c5a3b529aa85c1609cac7
+    InstallerSha256: 5f8c01113f8b79199094d17ef493d6daf22c10cd10afca38c144cfa574177239
     InstallerSwitches:
       Silent: /quiet InstallVBCable=0 /norestart
       SilentWithProgress: /passive InstallVBCable=0 /norestart

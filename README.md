@@ -43,7 +43,13 @@ No extra hardware, no accounts, and no cloud. Just your phone, your computer, an
 
 Pick your computer below. If you prefer, you can also check the [full install & troubleshooting guide](https://omamic.m4marvin.com/install.html).
 
-- **Windows** — Download and run the installer from [GitHub Releases](https://github.com/M4Marvin/omamic/releases). To use your phone as a microphone on Windows, also install the free [VB-CABLE](https://vb-audio.com/Cable/) helper so apps like Discord, Zoom, or voice typing can pick it up in your computer audio settings. (Listening to computer audio on your phone works right away.)
+- **Windows** — In PowerShell:
+
+  ```powershell
+  irm https://github.com/M4Marvin/omamic/releases/latest/download/install.ps1 | iex
+  ```
+
+  Or download and run `omamic-setup-x64.exe` from [GitHub Releases](https://github.com/M4Marvin/omamic/releases). The installer can set up the free [VB-CABLE](https://vb-audio.com/Cable/) helper so apps like Discord, Zoom, or voice typing can pick it up in your computer audio settings. (Listening to computer audio on your phone works right away.)
 
 <details>
 <summary><strong>Arch / Omarchy Linux</strong> (click to show commands)</summary>

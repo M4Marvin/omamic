@@ -417,7 +417,15 @@
         </section>
         <section class="card" id="windows">
           <h2>Windows</h2>
-          <p>Download the installer (<code>omamic-setup-x64.exe</code> or MSI) from the <a href="https://github.com/M4Marvin/omamic/releases">releases page</a>. To use the phone as a microphone you also need <a href="https://vb-audio.com/Cable/">VB-CABLE</a>.</p>
+          <p>Install from PowerShell:</p>
+          <div class="codeblock">
+            <pre><code>irm https://github.com/M4Marvin/omamic/releases/latest/download/install.ps1 | iex</code></pre>
+            <button class="copy" data-label="Copy Windows install command" aria-label="Copy Windows install command">
+              <svg class="icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>
+              <svg class="icon-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 8.5 3.5 3.5 6.5-7"/></svg>
+            </button>
+          </div>
+          <p class="note">Or download <code>omamic-setup-x64.exe</code> or the MSI from <a href="https://github.com/M4Marvin/omamic/releases">GitHub Releases</a>. To use the phone as a microphone you need <a href="https://vb-audio.com/Cable/">VB-CABLE</a>; the installer offers to set it up.</p>
         </section>
       </div>
 

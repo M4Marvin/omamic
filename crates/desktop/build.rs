@@ -3,6 +3,7 @@ fn main() {
     use std::path::PathBuf;
 
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-env-changed=CARGO_PKG_VERSION");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -21,7 +22,7 @@ fn main() {
         numeric_parts
             .next()
             .unwrap_or("0")
-            .split('-')
+            .split(['-', '+'])
             .next()
             .unwrap_or("0")
     );
@@ -31,7 +32,10 @@ fn main() {
     resource.set("ProductName", "omamic");
     resource.set("FileDescription", "omamic desktop agent");
     resource.set("CompanyName", "omamic contributors");
-    resource.set("LegalCopyright", "GPL-3.0-or-later");
+    resource.set(
+        "LegalCopyright",
+        "Copyright (c) omamic contributors (GPL-3.0-or-later)",
+    );
     resource.set("FileVersion", &file_version);
     resource.set("ProductVersion", &version);
     resource

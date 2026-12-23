@@ -184,6 +184,8 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
     let title = wide("omamic");
     // SAFETY: queries current module HINSTANCE.
     let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let icon = crate::windows::load_app_icon(false);
+    let icon_sm = crate::windows::load_app_icon(true);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -192,12 +194,12 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: std::ptr::null_mut(),
+        hIcon: icon,
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: class_name.as_ptr(),
-        hIconSm: std::ptr::null_mut(),
+        hIconSm: icon_sm,
     };
     // SAFETY: registers hidden tray message window class.
     unsafe { RegisterClassExW(&wc) };
@@ -285,8 +287,15 @@ fn run_loop(ui: Arc<UiState>, open_initial_qr: bool, on_quit: Box<dyn Fn() + Sen
 fn add_or_update_tray(hwnd: HWND, state: &TrayState, add: bool) -> bool {
     let icon = match state.custom_icon {
         Some(custom) => custom,
-        // SAFETY: loads shared stock application icon; must not be passed to `DestroyIcon`.
-        None => unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) },
+        None => {
+            let embedded = crate::windows::load_app_icon(true);
+            if embedded.is_null() {
+                // SAFETY: loads shared stock application icon; must not be passed to `DestroyIcon`.
+                unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
+            } else {
+                embedded
+            }
+        }
     };
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,

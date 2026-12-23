@@ -183,6 +183,8 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
     let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
     // SAFETY: loads standard arrow cursor.
     let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
+    let icon = crate::windows::load_app_icon(false);
+    let icon_sm = crate::windows::load_app_icon(true);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -191,12 +193,12 @@ pub fn show_or_focus(ui: &Arc<UiState>) {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: std::ptr::null_mut(),
+        hIcon: icon,
         hCursor: cursor,
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: class_name.as_ptr(),
-        hIconSm: std::ptr::null_mut(),
+        hIconSm: icon_sm,
     };
     // SAFETY: `RegisterClassExW` is idempotent if already registered.
     unsafe { RegisterClassExW(&wc) };

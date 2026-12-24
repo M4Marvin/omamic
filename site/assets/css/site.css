@@ -330,7 +330,8 @@ img {
 }
 
 .hero-headline {
-  max-width: 920px;
+  max-width: 1080px;
+  text-wrap: balance;
   font-family: var(--font-sans);
   font-size: clamp(2.4rem, 4.4vw, 3.6rem);
   font-weight: 500;
@@ -341,6 +342,7 @@ img {
 .hero-headline .headline-primary,
 .hero-headline .headline-secondary {
   display: block;
+  text-wrap: balance;
 }
 
 .headline-primary {

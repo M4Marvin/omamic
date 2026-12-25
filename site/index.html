@@ -77,7 +77,9 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
-        <a href="#demo">Live Desk</a>
+        <a href="#desk">Live Desk</a>
+        <a href="#film">How it works</a>
+        <a href="#architecture">Under the hood</a>
         <a href="#themes">Themes</a>
         <a href="#install">Install</a>
       </nav>
@@ -99,12 +101,13 @@
 
   <main>
     <!-- 1. HERO & INTERACTIVE TWO-PLANE STAGE -->
-    <section class="hero" id="demo">
+    <section class="hero" id="desk">
       <div class="container">
         <h1 class="hero-headline">
           <span class="headline-primary">Turn your phone into a studio mic.</span>
           <span class="headline-secondary">And hear your PC through it.</span>
         </h1>
+        <p class="hero-sub">No extra hardware, no accounts, no cloud — works over Wi-Fi or USB on Windows, Linux, and Android.</p>
 
         <div class="hero-action-row">
           <div class="hero-cta-group">
@@ -159,7 +162,7 @@
         </div>
 
         <!-- TWO-PLANE INTERACTIVE STAGE (RISES DIRECTLY OFF PURE CANVAS) -->
-        <div class="stage-grid">
+        <div class="stage-grid" id="benchStage">
           <!-- LEFT: SLEEK MATTE ANDROID PHONE -->
           <div class="phone-unit" aria-label="Interactive Android phone console">
             <div class="phone-screen">
@@ -438,20 +441,58 @@
       <div class="container">
         <div class="proof-grid">
           <div class="proof-item">
-            <div class="proof-val mono">4.8 ms</div>
-            <div class="proof-label">Encrypted local QUIC</div>
+            <div class="proof-val">Instant wireless audio</div>
+            <div class="proof-label mono">4.8 ms encrypted local QUIC</div>
           </div>
           <div class="proof-item">
-            <div class="proof-val mono">RNNoise + DFN3</div>
-            <div class="proof-label">Real-time neural DSP</div>
+            <div class="proof-val">Studio-clean voice</div>
+            <div class="proof-label mono">On-device RNNoise &amp; DFN3 noise removal</div>
           </div>
           <div class="proof-item">
-            <div class="proof-val mono">PipeWire &amp; WASAPI</div>
-            <div class="proof-label">Native system audio</div>
+            <div class="proof-val">Works like a real mic</div>
+            <div class="proof-label mono">Native PipeWire &amp; Windows WASAPI device</div>
           </div>
           <div class="proof-item">
-            <div class="proof-val mono">Zero accounts</div>
-            <div class="proof-label">100% on your LAN</div>
+            <div class="proof-val">Private by design</div>
+            <div class="proof-label mono">Zero accounts, zero cloud — 100% on your LAN</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2b. 30-SECOND LAUNCH FILM + EVERYDAY OUTCOMES -->
+    <section class="section" id="film">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-headline">
+            <span class="headline-primary">See it in 30 seconds.</span>
+            <span class="headline-secondary">Real phone, real desk, real PC audio.</span>
+          </h2>
+        </div>
+
+        <div class="film-grid">
+          <div class="film-left">
+            <div class="film-frame">
+              <video controls preload="metadata" playsinline poster="assets/media/hero-desk-landscape.webp" class="film-video">
+                <source src="https://files.m4marvin.com/omamic/omamic-v0.1-launch-1080p60.mp4" type="video/mp4" />
+              </video>
+            </div>
+            <div class="film-caption mono">30-second launch film · 1080p60 · recorded over omamic</div>
+          </div>
+
+          <div class="film-rows">
+            <div class="film-row">
+              <h3 class="film-row-title">Calls, Discord &amp; Gaming</h3>
+              <p class="film-row-copy">Clear voice without a boom arm, with a desk-readable mute toggle you can trust at a glance.</p>
+            </div>
+            <div class="film-row">
+              <h3 class="film-row-title">Private AI Voice Typing</h3>
+              <p class="film-row-copy">Dictate to local Whisper or coding assistants with zero cloud upload and zero monthly fees.</p>
+            </div>
+            <div class="film-row">
+              <h3 class="film-row-title">Wireless PC Audio on Earbuds</h3>
+              <p class="film-row-copy">Hear games, music, and calls through your phone over Wi-Fi or USB with no Bluetooth delay.</p>
+            </div>
           </div>
         </div>
       </div>
@@ -490,8 +531,8 @@
           </figure>
           <div class="hw-copy">
             <h2 class="section-headline">
-              <span class="headline-primary">60 / 40 hardware console.</span>
-              <span class="headline-secondary">Unmistakable live and muted polarity from across your desk. Zero scrolling, zero chrome.</span>
+              <span class="headline-primary">Designed like a desk instrument.</span>
+              <span class="headline-secondary">Live and muted states are unmistakable from across your desk. Zero tiny menus, zero scrolling.</span>
             </h2>
           </div>
         </div>
@@ -508,7 +549,7 @@
             >
             <figcaption class="photo-caption">
               <span class="cap-title">50 / 50 Landscape Desk-Stand</span>
-              <span class="cap-meta mono">Side-by-side mic and PC audio</span>
+              <span class="cap-meta">Turn your phone sideways for side-by-side mic and PC volume controls.</span>
             </figcaption>
           </figure>
 
@@ -522,10 +563,65 @@
               class="photo-frame"
             >
             <figcaption class="photo-caption">
-              <span class="cap-title">Dark &amp; Light Polarity</span>
-              <span class="cap-meta mono">25 semantic Omarchy token themes</span>
+              <span class="cap-title">25 Dark &amp; Light Themes</span>
+              <span class="cap-meta">Matches your desktop palette with one semantic token layer.</span>
             </figcaption>
           </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4b. UNDER THE HOOD — SYSTEMS ARCHITECTURE -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-headline">
+            <span class="headline-primary">Under the hood.</span>
+            <span class="headline-secondary">Engineered for real-time audio.</span>
+          </h2>
+        </div>
+
+        <div class="arch-surface">
+          <div class="arch-pipeline" role="list" aria-label="Audio signal pipeline">
+            <div class="arch-node" role="listitem">
+              <span class="arch-node-title">Android</span>
+              <span class="arch-node-meta mono">Kotlin + Oboe</span>
+            </div>
+            <span class="arch-arrow" aria-hidden="true">&rarr;</span>
+            <div class="arch-node" role="listitem">
+              <span class="arch-node-title">QUIC TLS 1.3</span>
+              <span class="arch-node-meta mono">mTLS pinned</span>
+            </div>
+            <span class="arch-arrow" aria-hidden="true">&rarr;</span>
+            <div class="arch-node" role="listitem">
+              <span class="arch-node-title">Rust Daemon</span>
+              <span class="arch-node-meta mono">PipeWire / WASAPI</span>
+            </div>
+            <span class="arch-arrow" aria-hidden="true">&rarr;</span>
+            <div class="arch-node" role="listitem">
+              <span class="arch-node-title">Local DSP</span>
+              <span class="arch-node-meta mono">RNNoise + DFN3</span>
+            </div>
+          </div>
+
+          <div class="arch-specs">
+            <div class="arch-spec">
+              <h3 class="arch-spec-label mono">Transport</h3>
+              <p class="arch-spec-copy">QUIC over UDP (Wi-Fi or USB tethering/ADB) with automatic mDNS discovery and zero-frame-drop wake reconnect.</p>
+            </div>
+            <div class="arch-spec">
+              <h3 class="arch-spec-label mono">Security</h3>
+              <p class="arch-spec-copy">6-digit SAS pairing with pinned self-signed TLS 1.3 certificates. Audio never leaves your local network.</p>
+            </div>
+            <div class="arch-spec">
+              <h3 class="arch-spec-label mono">Audio Clock</h3>
+              <p class="arch-spec-copy">48 kHz native virtual device with lock-free ring buffers and a PI clock-skew controller.</p>
+            </div>
+            <div class="arch-spec">
+              <h3 class="arch-spec-label mono">Open Source</h3>
+              <p class="arch-spec-copy">GPL-3.0-or-later Rust workspace + Kotlin Android client. Native installers for Windows, Arch, Debian, Fedora, and AppImage.</p>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -538,32 +634,62 @@
           <span class="headline-secondary">Linux, Windows, and Android.</span>
         </h2>
 
+        <ol class="install-steps" aria-label="Setup steps">
+          <li class="install-step">
+            <span class="step-num mono">01</span>
+            <span class="step-label">Install on your computer</span>
+          </li>
+          <li class="install-step">
+            <span class="step-num mono">02</span>
+            <span class="step-label">Install the Android app (Android 6+)</span>
+          </li>
+          <li class="install-step">
+            <span class="step-num mono">03</span>
+            <span class="step-label">Scan the QR code &amp; confirm 6 digits</span>
+          </li>
+        </ol>
+
         <div class="install-grid">
           <div class="install-left">
             <div class="os-tabs" role="tablist" aria-label="Operating system install options">
-              <button class="os-tab active" type="button" role="tab" aria-selected="true" data-os="arch">Arch / Omarchy</button>
+              <button class="os-tab active" type="button" role="tab" aria-selected="true" data-os="windows">Windows</button>
               <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="linux">Linux</button>
-              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="windows">Windows</button>
+              <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="arch">Arch / Omarchy</button>
               <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="agent">AI Agent</button>
             </div>
 
-            <div class="cli-panel" id="cliPanelCode">
-              <div class="cli-block mono">
-                <pre><code id="cliCmd">echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' \
+            <div class="cli-panel" id="cliPanelCode" hidden>
+              <div class="cmd-box">
+                <div class="cmd-bar">
+                  <span class="cmd-bar-label mono">Terminal</span>
+                  <button class="pill pill-ghost pill-xs" id="copyCliBtn" type="button">Copy</button>
+                </div>
+                <div class="cli-block mono">
+                  <pre><code id="cliCmd">echo -e '\n[omamic]\nServer = https://files.m4marvin.com/repo/x86_64\nSigLevel = Optional TrustAll' \
   | sudo tee -a /etc/pacman.conf
 sudo pacman -Sy omamic-bin
 systemctl --user enable --now omamic</code></pre>
+                </div>
               </div>
-              <div class="cli-bar">
-                <span class="cli-hint mono" id="cliHint">pacman repo · systemd user service</span>
-                <button class="pill pill-ghost pill-xs" id="copyCliBtn" type="button">Copy</button>
-              </div>
+              <span class="cli-hint mono" id="cliHint">pacman repo · systemd user service</span>
             </div>
 
-            <div class="cli-panel" id="cliPanelWindows" hidden>
+            <div class="cli-panel" id="cliPanelWindows">
               <div class="win-block">
-                <p>Download the latest Windows installer (EXE or MSI) from GitHub Releases. Uses WASAPI loopback and pairs with VB-Cable for virtual microphone input.</p>
-                <a href="https://github.com/M4Marvin/omamic/releases" target="_blank" rel="noreferrer" class="pill pill-ghost pill-sm">Download from GitHub Releases</a>
+                <p>Download the Windows installer, or run the one-line PowerShell setup. Uses WASAPI loopback and pairs with VB-Cable for virtual microphone input.</p>
+                <div class="win-actions">
+                  <a href="https://github.com/M4Marvin/omamic/releases/latest/download/omamic-setup-x64.exe" class="pill pill-ink pill-md">Download omamic-setup-x64.exe</a>
+                  <a href="https://github.com/M4Marvin/omamic/releases" target="_blank" rel="noreferrer" class="pill pill-ghost pill-sm">GitHub Releases</a>
+                </div>
+              </div>
+              <div class="cmd-box">
+                <div class="cmd-bar">
+                  <span class="cmd-bar-label mono">PowerShell · one line</span>
+                  <button class="pill pill-ghost pill-xs" id="copyWinBtn" type="button">Copy</button>
+                </div>
+                <div class="cli-block mono">
+                  <pre><code id="winCmd">irm https://github.com/M4Marvin/omamic/releases/latest/download/install.ps1 | iex</code></pre>
+                </div>
               </div>
             </div>
 
@@ -581,6 +707,41 @@ systemctl --user enable --now omamic</code></pre>
             <div class="tofu-code mono">093 · 977</div>
             <p class="tofu-copy">Auto-discovers over LAN via mDNS or USB. Confirm once to pin the encrypted QUIC certificate.</p>
           </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. QUICK ANSWERS -->
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-headline">
+            <span class="headline-primary">Quick answers.</span>
+            <span class="headline-secondary">The details, without the fine print.</span>
+          </h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Do I need an account, subscription, or internet connection?</summary>
+            <p class="faq-answer">No. omamic is free and open source under GPL-3.0-or-later. It needs no account, no subscription, and no cloud service. Your phone and computer talk directly over your local Wi-Fi or a USB cable.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Which operating systems and phones are supported?</summary>
+            <p class="faq-answer">The desktop app runs on Windows 10/11 and Linux (Arch / Omarchy, Debian, Fedora, and AppImage). The phone app runs on Android 6 and newer.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Is there noticeable audio delay in calls or games?</summary>
+            <p class="faq-answer">No. Local Wi-Fi adds about 4.8 ms, and USB tethering is lower still. That is far below Bluetooth latency and comfortable for calls, gaming, and live monitoring.</p>
+          </details>
+          <details class="faq-item">
+            <summary>How does it filter out fan and keyboard noise?</summary>
+            <p class="faq-answer">On-device RNNoise and DFN3 neural denoisers remove steady room noise and keyboard clicks before the audio leaves your phone. A 3-band EQ shapes the final voice tone.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Should I use Wi-Fi or a USB cable?</summary>
+            <p class="faq-answer">Use USB tethering or ADB when you want the lowest latency and the most stable link. Use Wi-Fi when you want to move around untethered; 5 GHz or Wi-Fi 6 gives the cleanest result.</p>
+          </details>
         </div>
       </div>
     </section>

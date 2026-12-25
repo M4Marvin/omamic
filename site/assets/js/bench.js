@@ -148,6 +148,8 @@
     cliCmd: $('cliCmd'),
     cliHint: $('cliHint'),
     copyCliBtn: $('copyCliBtn'),
+    winCmd: $('winCmd'),
+    copyWinBtn: $('copyWinBtn'),
   };
 
   var phoneCtx = els.phoneCanvas ? els.phoneCanvas.getContext('2d') : null;
@@ -835,27 +837,41 @@
     });
   }
 
-  /* Install OS tabs + clipboard copy with fallback */
+  /* Install OS tabs + OS auto-detection + clipboard copy with fallback */
+  function selectOs(os) {
+    if (os !== 'windows' && !OS_CONFIG[os]) return;
+    for (var k = 0; k < osTabs.length; k++) {
+      var active = osTabs[k].getAttribute('data-os') === os;
+      osTabs[k].classList.toggle('active', active);
+      osTabs[k].setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    if (os === 'windows') {
+      if (els.cliPanelCode) els.cliPanelCode.hidden = true;
+      if (els.cliPanelWindows) els.cliPanelWindows.hidden = false;
+    } else {
+      if (els.cliPanelCode) els.cliPanelCode.hidden = false;
+      if (els.cliPanelWindows) els.cliPanelWindows.hidden = true;
+      if (els.cliCmd) els.cliCmd.textContent = OS_CONFIG[os].text;
+      if (els.cliHint) els.cliHint.textContent = OS_CONFIG[os].hint;
+    }
+    if (els.copyCliBtn) els.copyCliBtn.textContent = 'Copy';
+  }
+
+  function detectOs() {
+    var ua = String(navigator.userAgent || '').toLowerCase();
+    var platform = String(navigator.platform || '').toLowerCase();
+    if (ua.indexOf('android') !== -1) return 'windows';
+    if (ua.indexOf('windows') !== -1 || platform.indexOf('win') === 0) return 'windows';
+    if (ua.indexOf('linux') !== -1 || platform.indexOf('linux') !== -1) return 'linux';
+    return 'windows';
+  }
+
   for (var o = 0; o < osTabs.length; o++) {
     osTabs[o].addEventListener('click', function () {
-      var os = this.getAttribute('data-os');
-      for (var k = 0; k < osTabs.length; k++) {
-        var active = osTabs[k] === this;
-        osTabs[k].classList.toggle('active', active);
-        osTabs[k].setAttribute('aria-selected', active ? 'true' : 'false');
-      }
-      if (os === 'windows') {
-        if (els.cliPanelCode) els.cliPanelCode.hidden = true;
-        if (els.cliPanelWindows) els.cliPanelWindows.hidden = false;
-      } else if (OS_CONFIG[os]) {
-        if (els.cliPanelCode) els.cliPanelCode.hidden = false;
-        if (els.cliPanelWindows) els.cliPanelWindows.hidden = true;
-        if (els.cliCmd) els.cliCmd.textContent = OS_CONFIG[os].text;
-        if (els.cliHint) els.cliHint.textContent = OS_CONFIG[os].hint;
-      }
-      if (els.copyCliBtn) els.copyCliBtn.textContent = 'Copy';
+      selectOs(this.getAttribute('data-os'));
     });
   }
+  selectOs(detectOs());
 
   function fallbackCopy(text) {
     var ta = document.createElement('textarea');
@@ -875,13 +891,14 @@
     return ok;
   }
 
-  if (els.copyCliBtn && els.cliCmd) {
-    els.copyCliBtn.addEventListener('click', function () {
-      var text = els.cliCmd.textContent || '';
+  function wireCopy(button, source) {
+    if (!button || !source) return;
+    button.addEventListener('click', function () {
+      var text = source.textContent || '';
       var done = function (ok) {
-        els.copyCliBtn.textContent = ok ? 'Copied' : 'Select';
+        button.textContent = ok ? 'Copied' : 'Select';
         window.setTimeout(function () {
-          if (els.copyCliBtn) els.copyCliBtn.textContent = 'Copy';
+          button.textContent = 'Copy';
         }, 1600);
       };
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -898,6 +915,9 @@
       }
     });
   }
+
+  wireCopy(els.copyCliBtn, els.cliCmd);
+  wireCopy(els.copyWinBtn, els.winCmd);
 
   window.addEventListener('omamic-theme', function (event) {
     syncThemeLabels(event && event.detail);

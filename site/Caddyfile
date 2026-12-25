@@ -4,9 +4,13 @@
 		rewrite * /privacy.html
 		file_server
 	}
+	handle /pair {
+		rewrite * /pair.html
+		file_server
+	}
 	file_server
 
-	header / {
+	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"

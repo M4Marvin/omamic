@@ -483,6 +483,9 @@
       } else {
         els.gameMicHud.className = 'game-pill game-comms live';
         els.gameMicHudText.textContent = 'COMMS LIVE';
+        els.squadMarv.className = 'squad-row';
+        els.squadMarvBadge.textContent = 'LIVE';
+        if (els.squadMarvMeter) els.squadMarvMeter.style.transform = 'scaleX(0.100)';
       }
     }
 
@@ -514,7 +517,7 @@
       state.mode === 'ai'
         ? 'System & Voice Audio'
         : state.mode === 'gaming'
-          ? 'Cyberpunk 2077 · Game Audio'
+          ? 'VALORANT · Game Audio'
           : 'OBS Monitor & Alerts';
     if (els.monitorRxContext) els.monitorRxContext.textContent = contextLabel;
     if (els.rxGameThumb) els.rxGameThumb.hidden = state.mode !== 'gaming';

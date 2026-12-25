@@ -1346,6 +1346,9 @@
       pickerState.modal.classList.remove('is-open');
       pickerState.modal.hidden = true;
     }
+    if (typeof document !== 'undefined') {
+      document.documentElement.style.overflow = '';
+    }
     var restore = pickerState.restoreFocus;
     pickerState.restoreFocus = null;
     if (restore && typeof restore.focus === 'function') {
@@ -1384,6 +1387,7 @@
 
     modal.hidden = false;
     modal.classList.add('is-open');
+    document.documentElement.style.overflow = 'hidden';
     renderDeck();
 
     var centerCard = modal.querySelector('.otp-card[data-depth="0"]');
@@ -1413,6 +1417,31 @@
 
   function onGlobalKeydown(event) {
     if (pickerState.isOpen) {
+      if (event.key === 'Tab') {
+        var modal = pickerState.modal;
+        if (!modal) return;
+        var candidates = modal.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        var focusables = [];
+        for (var i = 0; i < candidates.length; i++) {
+          if (candidates[i].getClientRects().length > 0) focusables.push(candidates[i]);
+        }
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        var active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !modal.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !modal.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         closePicker();

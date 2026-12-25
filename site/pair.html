@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en" data-theme="osaka-jade">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pair with omamic</title>
+<meta name="description" content="Pair your Android phone with your computer over encrypted local QUIC. Install the omamic Android app, scan the QR code, and confirm the 6-digit code.">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#111c18">
+<link rel="icon" type="image/svg+xml" data-theme-icon href="favicon.svg">
+<link rel="icon" type="image/png" href="assets/media/omamic-icon.png">
+<link rel="canonical" href="https://omamic.m4marvin.com/pair">
+<meta property="og:title" content="Pair with omamic">
+<meta property="og:url" content="https://omamic.m4marvin.com/pair">
+<meta property="og:image" content="https://omamic.m4marvin.com/assets/media/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="assets/css/themes.css?v=@VERSION@">
+<link rel="stylesheet" href="assets/css/site.css?v=@VERSION@">
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem('omamic-site-theme');
+      document.documentElement.dataset.theme = saved || 'osaka-jade';
+    } catch (e) {
+      document.documentElement.dataset.theme = 'osaka-jade';
+    }
+  })();
+</script>
+<script src="assets/js/themes.js?v=@VERSION@" defer></script>
+</head>
+<body id="top">
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="/" class="brand" aria-label="omamic home">
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="7" fill="var(--bg-canvas)" stroke="var(--hairline-strong)" stroke-width="1"/>
+          <g transform="translate(16 16) scale(0.46) translate(-32 -32)">
+            <circle cx="32" cy="32" r="22.75" fill="none" stroke="var(--fg-primary)" stroke-width="5.5"/>
+            <g transform="rotate(-35 32 32)">
+              <rect x="10" y="29.75" width="9" height="4.5" fill="var(--fg-primary)"/>
+              <path d="M 29 24 H 21 A 3.5 3.5 0 0 0 17.5 27.5 V 36.5 A 3.5 3.5 0 0 0 21 40 H 29 Z" fill="var(--fg-primary)"/>
+              <path d="M 32.5 24 H 40.5 A 8 8 0 0 1 40.5 40 H 32.5 Z" fill="var(--accent-primary)"/>
+            </g>
+          </g>
+        </svg>
+        <span class="brand-name">omamic</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="/#desk">Live Desk</a>
+        <a href="/#themes">Themes</a>
+        <a href="/install.html">Install</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="theme-trigger" id="openThemePickerBtn" type="button" aria-label="Open theme deck (shortcut T)">
+          <span class="theme-swatch" aria-hidden="true">
+            <span class="swatch-bg"></span>
+            <span class="swatch-accent"></span>
+          </span>
+          <span class="theme-trigger-name" id="navThemeName">Osaka Jade</span>
+          <span class="theme-trigger-key" aria-hidden="true">T</span>
+        </button>
+        <a href="https://github.com/M4Marvin/omamic" target="_blank" rel="noreferrer" class="nav-text-link">GitHub</a>
+        <a href="/install.html" class="pill pill-ink pill-sm">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main" id="content">
+    <header class="subpage-header">
+      <h1 class="subpage-title">Pair with omamic</h1>
+      <p class="subpage-lead">This link pairs your Android phone with your computer over encrypted local QUIC. Nothing leaves your local network.</p>
+    </header>
+
+    <section class="doc-section doc-card">
+      <ol class="doc-list pair-steps">
+        <li>
+          <h2>Install the omamic Android app</h2>
+          <p>Download the signed APK on your phone, tap it, and allow installs from your browser or file app if Android asks.</p>
+          <div class="pair-actions">
+            <a class="pill pill-ink pill-md" href="https://github.com/M4Marvin/omamic/releases/download/v@VERSION@/omamic-@VERSION@.apk">Download signed APK</a>
+            <a class="pill pill-ghost pill-md" href="/install.html">Full install guide</a>
+          </div>
+        </li>
+        <li>
+          <h2>Open omamic and scan the QR code</h2>
+          <p>Open omamic on your phone and scan the QR code from inside the app. If you already installed the app, tap the pairing link again to open it directly.</p>
+        </li>
+        <li>
+          <h2>Confirm the 6-digit code</h2>
+          <p>Check that the 6-digit verification code matches on both screens, then confirm. The phone reconnects automatically after that.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="doc-section doc-card doc-callout">
+      <h2>Your pairing data stays in your browser</h2>
+      <p>This page never reads, logs, or transmits the pairing data in your URL fragment.</p>
+    </section>
+  </main>
+
+  <footer class="footer site-footer">
+    <div class="container footer-inner">
+      <a href="/" class="brand footer-brand" aria-label="omamic home">
+        <svg class="brand-mark" width="20" height="20" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="7" fill="var(--bg-canvas)" stroke="var(--hairline-strong)" stroke-width="1"/>
+          <g transform="translate(16 16) scale(0.46) translate(-32 -32)">
+            <circle cx="32" cy="32" r="22.75" fill="none" stroke="var(--fg-primary)" stroke-width="5.5"/>
+            <g transform="rotate(-35 32 32)">
+              <rect x="10" y="29.75" width="9" height="4.5" fill="var(--fg-primary)"/>
+              <path d="M 29 24 H 21 A 3.5 3.5 0 0 0 17.5 27.5 V 36.5 A 3.5 3.5 0 0 0 21 40 H 29 Z" fill="var(--fg-primary)"/>
+              <path d="M 32.5 24 H 40.5 A 8 8 0 0 1 40.5 40 H 32.5 Z" fill="var(--accent-primary)"/>
+            </g>
+          </g>
+        </svg>
+        <span class="brand-name footer-wordmark">omamic</span>
+      </a>
+
+      <nav class="footer-links mono" aria-label="Footer">
+        <a href="/install.html">Install</a>
+        <a href="https://omamic.m4marvin.com/install.html">Agent Playbook</a>
+        <a href="https://omamic.m4marvin.com/privacy">Privacy</a>
+        <a href="https://github.com/M4Marvin/omamic" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://git.m4marvin.com/m4marvin/omamic" target="_blank" rel="noreferrer">Source</a>
+        <a href="https://github.com/M4Marvin/omamic/blob/main/DESIGN_PHILOSOPHY.md" target="_blank" rel="noreferrer">Design Philosophy</a>
+        <button class="footer-link-btn mono" id="footerThemeBtn" type="button">Themes (T)</button>
+      </nav>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var btn = document.getElementById('openThemePickerBtn');
+      var footerBtn = document.getElementById('footerThemeBtn');
+      function open() {
+        if (window.OmamicThemes && window.OmamicThemes.openPicker) window.OmamicThemes.openPicker();
+      }
+      if (btn) btn.addEventListener('click', open);
+      if (footerBtn) footerBtn.addEventListener('click', open);
+      function syncName() {
+        var nameEl = document.getElementById('navThemeName');
+        if (!nameEl || !window.OmamicThemes) return;
+        var id = document.documentElement.dataset.theme;
+        var theme = window.OmamicThemes.getTheme ? window.OmamicThemes.getTheme(id) : null;
+        if (theme && theme.name) nameEl.textContent = theme.name;
+      }
+      window.addEventListener('omamic-theme', syncName);
+      syncName();
+    })();
+  </script>
+</body>
+</html>

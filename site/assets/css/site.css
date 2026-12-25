@@ -325,7 +325,7 @@ img {
    ========================================================================== */
 
 .hero {
-  padding: 60px 0 96px;
+  padding: 42px 0 96px;
   scroll-margin-top: 56px;
 }
 
@@ -374,8 +374,8 @@ img {
    ========================================================================== */
 
 .stage-bar {
-  margin-top: 36px;
-  margin-bottom: 18px;
+  margin-top: 24px;
+  margin-bottom: 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1834,6 +1834,162 @@ img {
 }
 
 /* ==========================================================================
+   6b. SUBPAGE / DOC PRIMITIVES (install, privacy, pair)
+   ========================================================================== */
+
+.subpage-main {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 56px 24px 88px;
+}
+
+.subpage-header {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.subpage-title {
+  font-family: var(--font-sans);
+  font-size: clamp(1.8rem, 3.4vw, 2.4rem);
+  font-weight: 500;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: var(--fg-primary);
+}
+
+.subpage-lead {
+  font-size: 16px;
+  line-height: 1.65;
+  color: var(--fg-secondary);
+  max-width: 620px;
+}
+
+.doc-section {
+  margin-top: 40px;
+  padding-top: 32px;
+  border-top: 1px solid var(--hairline);
+}
+
+.doc-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg, 14px);
+  padding: 24px;
+}
+
+.cmd-box {
+  border: 1px solid var(--hairline-strong);
+  border-radius: 10px;
+  background-color: var(--bg-app, var(--bg-canvas));
+  overflow: hidden;
+  margin: 14px 0;
+}
+
+.cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.cmd-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline);
+  background-color: transparent;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  transition: color var(--t-fast) var(--ease-out),
+              border-color var(--t-fast) var(--ease-out),
+              background-color var(--t-fast) var(--ease-out),
+              transform var(--t-tap) var(--ease-out);
+}
+
+.cmd-copy:active {
+  transform: scale(0.97);
+}
+
+.cmd-copy.copied {
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+
+.cmd-pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg-primary);
+}
+
+.subpage-nav-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  margin-top: 40px;
+  padding-top: 24px;
+  border-top: 1px solid var(--hairline);
+  font-size: 13.5px;
+  color: var(--fg-secondary);
+}
+
+.subpage-nav-links a {
+  transition: color var(--t-fast) var(--ease-out);
+}
+
+.pair-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 24px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-md);
+  background-color: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: clamp(1.6rem, 3vw, 2rem);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--fg-primary);
+}
+
+.doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-left: 20px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--fg-secondary);
+}
+
+.doc-callout {
+  padding: 16px 18px;
+  border: 1px solid var(--hairline);
+  border-left: 2px solid var(--accent-primary);
+  border-radius: var(--r-sm);
+  background-color: var(--bg-surface-subtle);
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--fg-secondary);
+}
+
+/* ==========================================================================
    7. HOVER STATES (Gated for fine-pointer hover devices)
    ========================================================================== */
 
@@ -1841,8 +1997,14 @@ img {
   .nav-links a:hover,
   .nav-text-link:hover,
   .android-guide-link:hover,
+  .subpage-nav-links a:hover,
   .footer-links a:hover,
   .footer-link-btn:hover {
+    color: var(--fg-primary);
+  }
+
+  .cmd-copy:hover {
+    border-color: var(--hairline-strong);
     color: var(--fg-primary);
   }
 

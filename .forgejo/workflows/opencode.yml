@@ -92,7 +92,8 @@ jobs:
             }
           }
           JSON
-          env -i PATH="$PATH" HOME="$HOME" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+          env -i PATH="$PATH" HOME="$HOME" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 CI=true \
+            MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$HOME/.config/mise:$PWD" \
             XDG_CONFIG_HOME="$xdg/config" XDG_DATA_HOME="$xdg/data" \
             XDG_STATE_HOME="$xdg/state" XDG_CACHE_HOME="$xdg/cache" \
             OPENCODE_API_KEY="$OPENCODE_API_KEY" \
@@ -207,7 +208,8 @@ jobs:
             }
           }
           JSON
-          env -i PATH="$PATH" HOME="$HOME" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+          env -i PATH="$PATH" HOME="$HOME" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 CI=true \
+            MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$HOME/.config/mise:$PWD" \
             XDG_CONFIG_HOME="$xdg/config" XDG_DATA_HOME="$xdg/data" \
             XDG_STATE_HOME="$xdg/state" XDG_CACHE_HOME="$xdg/cache" \
             OPENCODE_API_KEY="$OPENCODE_API_KEY" \

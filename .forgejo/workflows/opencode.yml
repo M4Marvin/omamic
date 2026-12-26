@@ -24,20 +24,20 @@ env:
 jobs:
   review:
     if: |
-      forgejo.event_name == 'pull_request' &&
-      forgejo.event.pull_request.head.repo.full_name == forgejo.repository
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: beast
     env:
-      PR_NUMBER: ${{ forgejo.event.pull_request.number }}
-      PR_TITLE: ${{ forgejo.event.pull_request.title }}
-      BASE_SHA: ${{ forgejo.event.pull_request.base.sha }}
-      HEAD_SHA: ${{ forgejo.event.pull_request.head.sha }}
-      BASE_REF: ${{ forgejo.event.pull_request.base.ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
     steps:
       - name: Checkout pull request
-        uses: https://code.forgejo.org/actions/checkout@v4
+        uses: https://code.github.org/actions/checkout@v4
         with:
-          ref: ${{ forgejo.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -122,22 +122,22 @@ jobs:
 
   mention:
     if: |
-      (forgejo.event_name == 'issues' && forgejo.actor == 'm4marvin' && (
-        contains(forgejo.event.issue.body, '/opencode') ||
-        contains(forgejo.event.issue.body, '@pullfrog')
+      (github.event_name == 'issues' && github.actor == 'm4marvin' && (
+        contains(github.event.issue.body, '/opencode') ||
+        contains(github.event.issue.body, '@pullfrog')
       )) ||
-      (forgejo.event_name == 'issue_comment' && forgejo.actor == 'm4marvin' && (
-        contains(forgejo.event.comment.body, '/opencode') ||
-        contains(forgejo.event.comment.body, '@pullfrog')
+      (github.event_name == 'issue_comment' && github.actor == 'm4marvin' && (
+        contains(github.event.comment.body, '/opencode') ||
+        contains(github.event.comment.body, '@pullfrog')
       )) ||
-      (forgejo.event_name == 'pull_request_review_comment' && forgejo.actor == 'm4marvin' && (
-        contains(forgejo.event.comment.body, '/opencode') ||
-        contains(forgejo.event.comment.body, '@pullfrog')
+      (github.event_name == 'pull_request_review_comment' && github.actor == 'm4marvin' && (
+        contains(github.event.comment.body, '/opencode') ||
+        contains(github.event.comment.body, '@pullfrog')
       ))
     runs-on: beast
     steps:
       - name: Checkout repository
-        uses: https://code.forgejo.org/actions/checkout@v4
+        uses: https://code.github.org/actions/checkout@v4
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -172,7 +172,7 @@ jobs:
             --slurpfile issue "$RUNNER_TEMP/issue.json" \
             --slurpfile comments "$RUNNER_TEMP/comments.json" \
             --arg trigger "$TRIGGER_BODY" \
-            --arg actor "${{ forgejo.actor }}" \
+            --arg actor "${{ github.actor }}" \
             '{issue: $issue[0], comments: $comments[0], triggering_request: $trigger, actor: $actor}' \
             > .opencode-context.json
 
